@@ -111,17 +111,17 @@ Each app is an SwapOS **package** (§10): OCI image digest + manifest + health c
   of truth for "where it stopped", independent of the model.
 
 ### 6.3 Limit handling and auto-switch
-1. Detect: proactive (usage ≥ threshold, default 90 %) or reactive (limit message
-   / HTTP 429 in the stream).
+Full policy (triggers, filters, strategies, guards, config): **ADR-0005**.
+
+1. Detect: soft `threshold` (global or per account, per window) stops new work on
+   the account; `hard_threshold`, a limit message / HTTP 429 or a per-model limit
+   moves running sessions too. Switches happen only at a turn boundary.
 2. Checkpoint: flush ledger, mark the session `suspended(limit)`.
-3. Pick the next account by strategy:
-   - `best` — most quota left
-   - `next-available` — first account not rate-limited, in priority order
-   - `weekly-first` — spend the weekly quota that resets soonest
-   - `fill-first` — drain one account before touching the next
-   - `cost-aware` — subscriptions first, API keys only when allowed and within a
-     budget cap
-   - pinning: per-project or per-model account restrictions
+3. Pick the next account: filters (quota, model, expiry, schedule, concurrency,
+   project pin) then a chain of strategies as tie-breakers — `best`,
+   `reset-soonest` (5h / weekly / any), `expiring-first`, `fill-first`,
+   `next-available`, `round-robin`, `cost-aware`. Guards: hysteresis, cooldown,
+   reserve, dry run (`swapos policy test`).
 4. Resume: `--resume <id>` under the new account with a generated continuation
    prompt built from the ledger ("done: …; next: …; do not redo").
 5. **Sub-agents:** every suspended sub-agent/delegate is re-queued and resumed
