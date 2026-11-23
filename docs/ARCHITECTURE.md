@@ -145,6 +145,10 @@ into a scheduler.
   YAML workflows (intake → plan → approve → dispatch → review → merge → deploy),
   run by swaposd. Approval steps are real gates in the UI/CLI, not prompt text.
 - Each sub-task gets its own git worktree and sandbox container.
+- **Scheduling is owned by swaposd (ADR-0006):** every task, delegate, sub-agent
+  and routine is a supervised job with its own cgroup and timers (stall, expected
+  duration, max runtime, limit-reset wake-up, parent watchdog). Events go to the
+  parent job, so a parent always learns that a child finished, stalled or overran.
 
 ### 6.6 Terms of service
 Pooling several *consumer subscription* accounts of one person to get around usage
