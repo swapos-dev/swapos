@@ -1,6 +1,6 @@
 # ADR-0003: Alpine-based VM image as the primary distribution
 
-- Status: accepted
+- Status: superseded by ADR-0008
 - Date: 2026-11-23
 
 ## Context

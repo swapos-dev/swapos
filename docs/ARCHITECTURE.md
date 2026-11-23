@@ -45,8 +45,8 @@ Non-goals (v1): a new kernel or init system; multi-node clustering; a hosted Saa
 │  VictoriaMetrics + vmagent · VictoriaLogs · headscale         │
 │  OpenBao (secrets)                                            │
 ├───────────────────────────────────────────────────────────────┤
-│ Base image: Alpine Linux, OpenRC, containerd/Docker,          │
-│  tailscaled, A/B-ready layout, cloud-init                     │
+│ Base image (ADR-0008): Alpine/OpenRC or Debian/systemd,       │
+│  containerd/Docker, tailscaled, A/B-ready, cloud-init         │
 └───────────────────────────────────────────────────────────────┘
 ```
 
@@ -67,12 +67,15 @@ the agent sandbox, not in the control plane.
 
 ## 4. Base image
 
-- Built with Alpine's `alpine-make-vm-image` / mkimage in CI; outputs qcow2,
-  raw, VMDK/OVA, plus cloud images (cloud-init) for common VPS providers.
+- Two variants of the same system (ADR-0008): `swapos-alpine` (default, CPU-only,
+  built with `alpine-make-vm-image` / mkimage) and `swapos-debian` (Debian 13,
+  systemd, NVIDIA GPU support, built with `mkosi` or `debos` after a spike).
+  Both output qcow2, raw, VMDK/OVA, plus cloud images (cloud-init).
+- Agent sandboxes are glibc (Debian slim) on both variants.
 - Read-only root, writable `/var/lib/swapos` for state, separate data volume.
 - First boot: `swapos init` wizard (TUI on console, Web UI on the tailnet) — admin
   user, tailnet join or new headscale, OpenBao init, accounts, GitHub.
-- OS updates: v1 via pinned `apk` repo snapshot + reboot; A/B root partitions are
+- OS updates: v1 via a pinned package snapshot (`apk` repo or `snapshot.debian.org`) + reboot; A/B root partitions are
   backlog (needed for the bare-metal installer).
 - **Backlog:** bare-metal installer ISO (standalone OS install).
 

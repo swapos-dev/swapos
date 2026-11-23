@@ -5,15 +5,15 @@
 
 ## Context
 
-SwapOS is an operating-system layer for agents on top of Alpine (ADR-0003). Mapping
+SwapOS is an operating-system layer for agents on top of a Linux base image (ADR-0003, now ADR-0008). Mapping
 the classic OS components onto it:
 
 | OS component | SwapOS | Covered by |
 | --- | --- | --- |
-| Kernel, bootloader, hardware drivers, low-level FS, physical memory | Alpine Linux | ADR-0003 (not ours to build) |
+| Kernel, bootloader, hardware drivers, low-level FS, physical memory | Alpine or Debian base | ADR-0008 (not ours to build) |
 | Process scheduler / supervisor | `swaposd` jobs, cgroup per job, timers | ADR-0006 |
 | CPU-time quotas | account pool and switching policy | ADR-0005 |
-| Init / service manager | OpenRC + `swaposd` | ADR-0003, ADR-0006 |
+| Init / service manager | OpenRC or systemd + `swaposd` | ADR-0006, ADR-0008 |
 | Persistent storage | shared `projects/` session store, Forgejo | ADR-0004 |
 | Security / access control | OpenBao, policy hook (`allow / deny / ask`) | ADR-0002, ARCHITECTURE §10 |
 | Package manager | signed skill/MCP/app packages with manifests | ARCHITECTURE §10 |
