@@ -28,7 +28,7 @@ and get a server that keeps agent work going:
 
 ## Build
 
-Requires Go 1.22 or newer.
+Requires Go 1.26 or newer.
 
 ```bash
 make build    # bin/swaposd and bin/swapos

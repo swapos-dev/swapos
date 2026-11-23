@@ -1,0 +1,112 @@
+// Package job defines supervised jobs (ADR-0006): their states, the allowed
+// transitions between them and a persistent store.
+package job
+
+import (
+	"fmt"
+	"time"
+)
+
+// State is the lifecycle state of a job.
+type State string
+
+// Job states. See ADR-0006 §1.
+const (
+	Queued         State = "queued"
+	Running        State = "running"
+	SuspendedLimit State = "suspended_limit"
+	WaitingReset   State = "waiting_reset"
+	Stalled        State = "stalled"
+	Overrun        State = "overrun"
+	Done           State = "done"
+	Failed         State = "failed"
+	Cancelled      State = "cancelled"
+)
+
+var transitions = map[State][]State{
+	Queued:         {Running, Cancelled},
+	Running:        {SuspendedLimit, Stalled, Overrun, Done, Failed, Cancelled},
+	SuspendedLimit: {WaitingReset, Running, Cancelled},
+	WaitingReset:   {Running, Cancelled},
+	Stalled:        {Running, SuspendedLimit, Failed, Cancelled},
+	Overrun:        {Running, SuspendedLimit, Stalled, Done, Failed, Cancelled},
+}
+
+// Terminal reports whether no further transition is possible.
+func (s State) Terminal() bool { return s == Done || s == Failed || s == Cancelled }
+
+// Active reports whether the job has a live agent process.
+func (s State) Active() bool { return s == Running || s == Stalled || s == Overrun }
+
+// CanTransition reports whether from → to is allowed.
+func CanTransition(from, to State) bool {
+	for _, s := range transitions[from] {
+		if s == to {
+			return true
+		}
+	}
+	return false
+}
+
+// Job is one supervised unit of agent work.
+type Job struct {
+	ID       string
+	ParentID string
+	Project  string
+	Session  string
+	Account  string
+
+	State  State
+	Reason string
+
+	CreatedAt    time.Time
+	StartedAt    time.Time
+	FinishedAt   time.Time
+	LastProgress time.Time
+
+	ExpectedDuration time.Duration // 0 = unknown
+	MaxRuntime       time.Duration // 0 = supervisor default
+	StallAfter       time.Duration // 0 = supervisor default
+
+	Restarts         int
+	Nudges           int
+	NudgedAt         time.Time
+	ResetAt          time.Time // when the account limit resets (waiting_reset)
+	ProbedAt         time.Time // last early-resume probe while waiting
+	ExpectedNotified bool      // parent already told about 1.5× expected
+}
+
+// Event is an entry in a job's timeline.
+type Event struct {
+	ID     int64
+	JobID  string
+	At     time.Time
+	Kind   string
+	Detail string
+}
+
+// Event kinds.
+const (
+	EvState      = "state"
+	EvNudge      = "nudge"
+	EvRestart    = "restart"
+	EvExpected   = "expected_exceeded"
+	EvChild      = "child"
+	EvReconciled = "reconciled"
+)
+
+// Transition moves j to state `to` at time now and returns the event to record.
+func (j *Job) Transition(to State, reason string, now time.Time) (Event, error) {
+	if !CanTransition(j.State, to) {
+		return Event{}, fmt.Errorf("job %s: transition %s → %s not allowed", j.ID, j.State, to)
+	}
+	from := j.State
+	j.State, j.Reason = to, reason
+	if to == Running && j.StartedAt.IsZero() {
+		j.StartedAt = now
+	}
+	if to.Terminal() {
+		j.FinishedAt = now
+	}
+	return Event{JobID: j.ID, At: now, Kind: EvState, Detail: fmt.Sprintf("%s → %s: %s", from, to, reason)}, nil
+}

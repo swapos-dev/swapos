@@ -4,7 +4,7 @@ LDFLAGS := -s -w \
 	-X github.com/swapos-dev/swapos/internal/version.Version=$(VERSION) \
 	-X github.com/swapos-dev/swapos/internal/version.Commit=$(COMMIT)
 
-.PHONY: build test vet scan clean
+.PHONY: build test vet fmt scan clean
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o bin/ ./cmd/...
@@ -14,6 +14,9 @@ test:
 
 vet:
 	go vet ./...
+
+fmt:
+	@test -z "$$(gofmt -l .)" || (gofmt -l . && false)
 
 scan:
 	gitleaks detect --source . --no-banner --redact
