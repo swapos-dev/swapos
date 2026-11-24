@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/swapos-dev/swapos/internal/account/pool"
 	"github.com/swapos-dev/swapos/internal/agent/claude"
 	"github.com/swapos-dev/swapos/internal/api"
 	"github.com/swapos-dev/swapos/internal/audit"
@@ -44,6 +45,10 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	if err := cfg.VerifyManaged(); err != nil {
 		return err
 	}
+	poolMode, err := cfg.PoolMode()
+	if err != nil {
+		return err
+	}
 	auditDir := filepath.Join(cfg.StateDir, "audit")
 	for _, d := range []string{cfg.StateDir, cfg.SessionStore, cfg.LogsDir, auditDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
@@ -73,7 +78,24 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	} else {
 		log.Warn("cgroups disabled: restarts cannot kill orphaned tools")
 	}
-	if cfg.Account.Name == "" {
+	// Account selection: the pool when accounts_file exists, else the one static
+	// account of the config (unchanged behaviour).
+	var (
+		picker claude.AccountPicker = claude.StaticAccount{Name: cfg.Account.Name, Dir: cfg.Account.ConfigDir}
+		ap     *accountPool
+	)
+	poolCtx, stopPool := context.WithCancel(ctx)
+	defer stopPool()
+	if poolMode {
+		if ap, err = newAccountPool(poolCtx, cfg, store, log); err != nil {
+			return err
+		}
+		picker = ap.pool
+		apiOpts = append(apiOpts, api.WithAccounts(poolAPI{p: ap.pool, usageSources: ap.pollerDone != nil}),
+			api.WithAccountAudit(ap.audit), api.WithLogger(log))
+		defer ap.stop(log)
+		defer stopPool()
+	} else if cfg.Account.Name == "" {
 		log.Warn("no account configured: queued jobs wait until one is set in the config")
 	}
 
@@ -86,7 +108,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 			}
 			return toClaudeSpec(rs), nil
 		},
-		Accounts:    claude.StaticAccount{Name: cfg.Account.Name, Dir: cfg.Account.ConfigDir},
+		Accounts:    picker,
 		Cgroups:     cgroups,
 		Store:       cfg.SessionStore,
 		Logs:        cfg.LogsDir,
@@ -103,7 +125,11 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 			HandoffFile: func(session string) (string, error) { return ctxguard.HandoffPath(cfg.StateDir, session) },
 			Clock:       clock.Real{},
 		}),
-		rt: rt,
+		rt:  rt,
+		log: log,
+	}
+	if ap != nil {
+		probe.pool = ap.pool
 	}
 	sup := supervisor.New(cfg.supervisorConfig(), store, clock.Real{}, probe, rt, logNotifier{log})
 
@@ -122,7 +148,11 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	}()
 	log.Info("serving", "socket", cfg.Socket, "state_dir", cfg.StateDir, "tick", cfg.Tick.String())
 
-	runErr := tickLoop(ctx, sup, cfg.Tick, log, apiDone)
+	var waiting func() (time.Time, string, bool)
+	if ap != nil {
+		waiting = ap.pool.Waiting
+	}
+	runErr := tickLoop(ctx, sup, cfg.Tick, log, apiDone, waiting)
 
 	log.Info("shutting down: running jobs are left running")
 	stopAPI()
@@ -142,10 +172,10 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 }
 
 // tickLoop ticks until ctx is done or the API server stops on its own.
-func tickLoop(ctx context.Context, sup *supervisor.Supervisor, every time.Duration, log *slog.Logger, apiDone chan error) error {
+func tickLoop(ctx context.Context, sup *supervisor.Supervisor, every time.Duration, log *slog.Logger, apiDone chan error, waiting func() (time.Time, string, bool)) error {
 	t := time.NewTicker(every)
 	defer t.Stop()
-	w := &tickLogger{log: log, now: time.Now}
+	w := &tickLogger{log: log, now: time.Now, waiting: waiting}
 	for {
 		select {
 		case <-ctx.Done():
@@ -179,6 +209,8 @@ type tickLogger struct {
 	log      *slog.Logger
 	now      func() time.Time
 	lastWarn time.Time
+	// waiting (pool mode only) says when the pool expects an account to be free.
+	waiting func() (until time.Time, reason string, ok bool)
 }
 
 func (w *tickLogger) report(err error) {
@@ -188,7 +220,13 @@ func (w *tickLogger) report(err error) {
 		case errors.Is(e, claude.ErrNoAccount):
 			if now := w.now(); w.lastWarn.IsZero() || now.Sub(w.lastWarn) >= noAccountWarnEvery {
 				w.lastWarn = now
-				w.log.Warn("jobs are waiting: no account available")
+				msg := "jobs are waiting: no account available"
+				if w.waiting != nil {
+					if until, _, ok := w.waiting(); ok && !until.IsZero() {
+						msg += " until " + until.UTC().Format(time.RFC3339)
+					}
+				}
+				w.log.Warn(msg)
 			}
 		default:
 			w.log.Error("tick", "error", e)
@@ -273,20 +311,54 @@ func toClaudeSpec(rs job.RunSpec) claude.RunSpec {
 	}
 }
 
-// exitProbe adds "the agent exited with status 0" to the claude probe's view.
+// exitProbe adds "the agent exited with status 0" to the claude probe's view
+// and, in pool mode, feeds the account pool: a job seen running (switch
+// bookkeeping), a limit hit (the account is limited until its reset) and an
+// exited process (credentials are synced back).
 type exitProbe struct {
 	*claude.Probe
-	rt *claude.Runtime
+	rt   *claude.Runtime
+	pool *pool.Pool // nil in static account mode
+	log  *slog.Logger
 }
 
 func (p *exitProbe) Observe(ctx context.Context, j *job.Job) (supervisor.Observation, error) {
 	obs, err := p.Probe.Observe(ctx, j)
+	if err == nil && p.pool != nil {
+		p.feedPool(ctx, j, obs)
+	}
 	if err == nil && !obs.ProcessAlive {
 		if exited, exitErr := p.rt.Exit(j); exited && exitErr == nil {
 			obs.ExitedOK = true
 		}
 	}
 	return obs, err
+}
+
+// feedPool tells the account pool what this observation means for j.Account.
+// A limit counts only as an event parsed from the job's own main transcript
+// for the account it runs on (limitEventOf); the probe's observation alone never
+// reaches the usage poller.
+func (p *exitProbe) feedPool(ctx context.Context, j *job.Job, obs supervisor.Observation) {
+	// A start counts when the runtime has a process stamp for the job (the pool
+	// checks it is newer than its pick): a process that is alive, or one that
+	// ran and ended between two ticks, as a quick job does.
+	started := p.rt.StartedAt(j)
+	if obs.ProcessAlive || !started.IsZero() {
+		p.pool.Started(ctx, j, started)
+	}
+	if obs.LimitHit && j.Account != "" {
+		if ev, ok := limitEventOf(p.rt, j, time.Now()); ok {
+			if err := p.pool.Limited(j.Account, ev); err != nil {
+				p.log.Warn("record account limit", "account", j.Account, "job", j.ID, "error", err)
+			}
+		} else {
+			p.log.Debug("limit hit without a usable limit entry in the job's transcript", "account", j.Account, "job", j.ID)
+		}
+	}
+	if !obs.ProcessAlive {
+		p.pool.Exited(ctx, j, started) // once per process, not once per tick
+	}
 }
 
 // logNotifier logs job events. The supervisor has already stored them on the

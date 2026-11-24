@@ -59,6 +59,8 @@ type TreeNode struct {
 // Error is the body of every non-2xx response.
 type Error struct {
 	Error string `json:"error"`
+	// RetryAfter is set on 429 answers: seconds until the request may be repeated.
+	RetryAfter int64 `json:"retry_after,omitempty"`
 }
 
 // ActionRequest is the optional body of pause, resume, kill and retry.
@@ -96,4 +98,113 @@ func viewOf(j *job.Job) JobView {
 
 func eventView(e job.Event) EventView {
 	return EventView{ID: e.ID, JobID: e.JobID, At: e.At, Kind: e.Kind, Detail: e.Detail}
+}
+
+// WindowView is one usage window of an account.
+type WindowView struct {
+	UsedPct  float64   `json:"used_pct"`
+	ResetsAt time.Time `json:"resets_at,omitzero"`
+}
+
+// PollView is the usage poller's state for an account: error classes and times
+// only, never text from a server.
+type PollView struct {
+	LastError    string    `json:"last_error,omitempty"`
+	LastSuccess  time.Time `json:"last_success,omitzero"`
+	NextPoll     time.Time `json:"next_poll,omitzero"`
+	BlockedUntil time.Time `json:"blocked_until,omitzero"`
+}
+
+// AccountView is one row of GET /v1/accounts. It holds no credentials, no
+// token and nothing from the account profile.
+type AccountView struct {
+	Name     string   `json:"name"`
+	Kind     string   `json:"kind"`
+	Priority *int     `json:"priority,omitempty"`
+	Tags     []string `json:"tags,omitempty"`
+
+	// Usage is by window name: 5h, weekly, weekly:<model family>.
+	Usage       map[string]WindowView `json:"usage,omitempty"`
+	UsageSource string                `json:"usage_source,omitempty"`
+	FetchedAt   time.Time             `json:"fetched_at,omitzero"`
+	Stale       bool                  `json:"stale,omitempty"`
+	Poll        PollView              `json:"poll"`
+
+	ExpiresAt    time.Time `json:"expires_at,omitzero"`
+	Running      int       `json:"running"`
+	Drained      bool      `json:"drained"`
+	LimitedUntil time.Time `json:"limited_until,omitzero"`
+	// Unavailable: the account's credentials could not be prepared recently.
+	Unavailable bool `json:"unavailable,omitempty"`
+
+	// Eligible: the account could take a new job now; Reason says why not.
+	Eligible bool   `json:"eligible"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// ExpiresRequest is the body of POST /v1/accounts/{name}/expires. ExpiresAt is
+// a date (YYYY-MM-DD, start of that day in policy.timezone) or RFC 3339; empty
+// or "none" removes the override.
+type ExpiresRequest struct {
+	ExpiresAt string `json:"expires_at"`
+}
+
+// SwitchRequest is the body of POST /v1/jobs/{id}/switch. An empty Account lets
+// the policy choose; Strategy (comma separated chain) replaces the configured
+// one for that pick. Both empty clears an earlier request.
+type SwitchRequest struct {
+	Account  string `json:"account"`
+	Strategy string `json:"strategy,omitempty"`
+}
+
+// SwitchResponse answers a switch request.
+type SwitchResponse struct {
+	Job      JobView `json:"job"`
+	Account  string  `json:"account,omitempty"`
+	Strategy string  `json:"strategy,omitempty"`
+	Applies  string  `json:"applies"`
+}
+
+// PolicyQuery is the query of GET /v1/policy/test.
+type PolicyQuery struct {
+	Project string
+	Model   string
+	Long    bool
+}
+
+// PolicyScore is what one strategy gave an eligible account.
+type PolicyScore struct {
+	Strategy string  `json:"strategy"`
+	Value    float64 `json:"value"`
+	Known    bool    `json:"known"`
+	Note     string  `json:"note,omitempty"`
+}
+
+// PolicyAccount is the dry-run result for one account.
+type PolicyAccount struct {
+	Account       string        `json:"account"`
+	Eligible      bool          `json:"eligible"`
+	Picked        bool          `json:"picked"`
+	Reasons       []string      `json:"reasons,omitempty"`
+	Trigger       string        `json:"trigger,omitempty"`
+	TriggerReason string        `json:"trigger_reason,omitempty"`
+	TriggerHard   bool          `json:"trigger_hard,omitempty"`
+	Scores        []PolicyScore `json:"scores,omitempty"`
+}
+
+// PolicyTestResponse is the body of GET /v1/policy/test: what the policy would
+// pick now for the request, and why for every account.
+type PolicyTestResponse struct {
+	Project  string          `json:"project,omitempty"`
+	Model    string          `json:"model,omitempty"`
+	Long     bool            `json:"long,omitempty"`
+	Picked   string          `json:"picked,omitempty"`
+	Wait     bool            `json:"wait,omitempty"`
+	Until    time.Time       `json:"until,omitzero"`
+	Reason   string          `json:"reason"`
+	Chain    []string        `json:"chain,omitempty"`
+	Accounts []PolicyAccount `json:"accounts"`
+	// Offline is set by the CLI when it evaluated accounts.yaml itself: usage,
+	// running sessions and limits are then unknown.
+	Offline bool `json:"offline,omitempty"`
 }

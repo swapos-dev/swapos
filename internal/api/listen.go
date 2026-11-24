@@ -123,7 +123,7 @@ func removeStale(path string) error {
 // Serve serves h on l until ctx is cancelled, then shuts down gracefully. It
 // returns nil after a clean shutdown.
 func Serve(ctx context.Context, l net.Listener, h http.Handler) error {
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ConnContext: withPeer}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

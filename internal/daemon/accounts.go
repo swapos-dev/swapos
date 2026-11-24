@@ -1,0 +1,223 @@
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/swapos-dev/swapos/internal/account"
+	"github.com/swapos-dev/swapos/internal/account/creds"
+	"github.com/swapos-dev/swapos/internal/account/pool"
+	"github.com/swapos-dev/swapos/internal/account/usage"
+	"github.com/swapos-dev/swapos/internal/agent/claude"
+	"github.com/swapos-dev/swapos/internal/audit"
+	"github.com/swapos-dev/swapos/internal/clock"
+	"github.com/swapos-dev/swapos/internal/job"
+	"github.com/swapos-dev/swapos/internal/version"
+)
+
+const (
+	// prepareTimeout bounds the one-time Prepare of an account at start.
+	prepareTimeout = 30 * time.Second
+	// maxLimitScan is how much of the end of a transcript is searched for the
+	// limit entry of a job that just hit a limit.
+	maxLimitScan = 256 << 10
+	// limitStartSlack is how much earlier than the runtime's start stamp a limit
+	// entry of the new process may be dated.
+	limitStartSlack = 2 * time.Second
+	// pollerStopTimeout is how long shutdown waits for the usage poller.
+	pollerStopTimeout = 5 * time.Second
+)
+
+// accountPool is the pool and what runs beside it.
+type accountPool struct {
+	pool   *pool.Pool
+	poller *usage.Poller
+	// audit logs the operator calls on the account routes.
+	audit *audit.AccountLog
+	// pollerDone is closed when the poller's Run has returned; nil when no
+	// usage source is configured (limit events still work).
+	pollerDone chan struct{}
+}
+
+// newAccountPool loads accounts.yaml and builds the pool with its credential
+// materializer and usage poller. ctx bounds the poller's life.
+func newAccountPool(ctx context.Context, cfg *Config, store *job.Store, log *slog.Logger) (*accountPool, error) {
+	acfg, err := account.LoadConfig(cfg.AccountsFile)
+	if err != nil {
+		return nil, err
+	}
+	mat := &creds.Materializer{
+		RunDir:       cfg.AccountsRunDir,
+		Source:       &creds.FileSource{Dir: cfg.CredentialsDir},
+		RequireTmpfs: cfg.RequireTmpfs,
+	}
+	// The usage poller reads each token from the account's config dir and must
+	// not create dirs itself, so every account gets its dir once, here.
+	for _, a := range acfg.Accounts {
+		if _, err := os.Lstat(mat.ConfigDir(a.Name)); err == nil {
+			continue
+		}
+		pctx, cancel := context.WithTimeout(ctx, prepareTimeout)
+		_, err := mat.Prepare(pctx, a.Name)
+		cancel()
+		if err != nil {
+			log.Warn("account has no config dir yet; usage stays unknown until its credentials are in place", "account", a.Name, "error", err)
+		}
+	}
+
+	sources := usageSources(cfg, mat.ConfigDir)
+	poller := &usage.Poller{Sources: sources, Clock: clock.Real{}}
+
+	p, err := pool.New(pool.Options{
+		Config:       acfg,
+		Materializer: mat,
+		Poller:       poller,
+		Clock:        clock.Real{},
+		Jobs: func(ctx context.Context) ([]*job.Job, error) {
+			return store.List(ctx, job.Queued, job.Running, job.Stalled, job.Overrun, job.SuspendedLimit, job.WaitingReset, job.Paused)
+		},
+		Spec: func(id string) (string, string, error) {
+			rs, err := store.Spec(context.Background(), id)
+			return rs.Dir, rs.Model, err
+		},
+		Event: func(ctx context.Context, id, kind, detail string) {
+			e := job.Event{JobID: id, At: time.Now(), Kind: kind, Detail: detail}
+			if err := store.AddEvents(ctx, e); err != nil {
+				log.Error("store job event", "job", id, "kind", kind, "error", err)
+			}
+		},
+		StateDir: cfg.StateDir,
+		Logger:   log,
+	})
+	if err != nil {
+		return nil, err
+	}
+	// Operator calls on the account routes are logged; without that log the pool
+	// does not start (a drain or a limit override nobody can trace is not wanted).
+	alog, err := audit.OpenAccounts(filepath.Join(cfg.StateDir, "audit"))
+	if err != nil {
+		return nil, fmt.Errorf("account audit log: %w", err)
+	}
+	ap := &accountPool{pool: p, poller: poller, audit: alog}
+	if len(sources) > 0 {
+		ap.pollerDone = make(chan struct{})
+		go func() {
+			defer close(ap.pollerDone)
+			if err := poller.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				log.Error("usage poller stopped", "error", err)
+			}
+		}()
+	} else {
+		log.Warn("no usage source enabled: account usage comes from limit events only")
+	}
+	log.Info("account pool enabled", "accounts_file", cfg.AccountsFile, "accounts", len(acfg.Accounts),
+		"pooling", acfg.Pool.Enabled, "usage_endpoint", cfg.Usage.Endpoint, "header_probe", cfg.Usage.HeaderProbe)
+	return ap, nil
+}
+
+// usageSources builds the sources the config enables, best first: the usage
+// endpoint, then the opt-in header probe. Both read the token from the
+// account's config dir at request time and never create it.
+func usageSources(cfg *Config, configDir func(account string) string) []usage.Source {
+	token := func(name string) (string, error) { return usage.TokenFromConfigDir(configDir(name)) }
+	ua := "swapos/" + version.Version
+	var sources []usage.Source
+	if cfg.Usage.Endpoint {
+		sources = append(sources, &usage.EndpointSource{Token: token, UserAgent: ua})
+	}
+	if cfg.Usage.HeaderProbe {
+		sources = append(sources, &usage.HeaderSource{Token: token, UserAgent: ua, Model: cfg.Usage.HeaderProbeModel})
+	}
+	return sources
+}
+
+// stop waits for the poller to return after ctx was cancelled.
+func (a *accountPool) stop(log *slog.Logger) {
+	if a == nil {
+		return
+	}
+	defer a.audit.Close()
+	if a.pollerDone == nil {
+		return
+	}
+	select {
+	case <-a.pollerDone:
+	case <-time.After(pollerStopTimeout):
+		log.Warn("usage poller did not stop in time")
+	}
+}
+
+// limitEventOf returns the newest rate-limit event in the job's own main
+// transcript that belongs to the job's current process: ParseLimitEvent on
+// lines of rt.Transcript(j) only (never a sub-agent transcript or any other
+// path), and not older than the process start, so an event of the account the
+// session used before cannot be charged to the account it runs on now (ADR-0012).
+func limitEventOf(rt *claude.Runtime, j *job.Job, now time.Time) (claude.LimitEvent, bool) {
+	started := rt.StartedAt(j)
+	if started.IsZero() {
+		return claude.LimitEvent{}, false
+	}
+	path, err := rt.Transcript(j)
+	if err != nil {
+		return claude.LimitEvent{}, false
+	}
+	b, err := readTail(path, maxLimitScan)
+	if err != nil {
+		return claude.LimitEvent{}, false
+	}
+	lines := bytes.Split(b, []byte("\n"))
+	for i := len(lines) - 1; i >= 0; i-- {
+		ev, ok := claude.ParseLimitEvent(lines[i], now)
+		if !ok {
+			continue
+		}
+		// The runtime stamps the start after the process was spawned, so a fast
+		// process can write its entry slightly before that stamp.
+		if ev.At.Before(started.Add(-limitStartSlack)) {
+			return claude.LimitEvent{}, false
+		}
+		return ev, true
+	}
+	return claude.LimitEvent{}, false
+}
+
+// readTail returns the last n bytes of a regular file (a partial first line
+// included; it simply fails to parse).
+//
+// A job can replace its transcript with a FIFO or a symlink, so the path is
+// Lstat'ed, opened with O_NOFOLLOW|O_NONBLOCK (a FIFO would block the daemon
+// otherwise) and the open file is checked again.
+func readTail(path string, n int64) ([]byte, error) {
+	li, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !li.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|noFollow|noBlock, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	off := max(fi.Size()-n, 0)
+	buf := make([]byte, fi.Size()-off)
+	if _, err := f.ReadAt(buf, off); err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	return buf, nil
+}

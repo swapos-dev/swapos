@@ -58,6 +58,17 @@ func fakeClaude(t *testing.T, dir string, exit int) (bin, argsFile string) {
 
 func start(t *testing.T, withAccount bool, exit int) *rig {
 	t.Helper()
+	return startWith(t, exit, func(cfg *Config, work string) {
+		if withAccount {
+			cfg.Account = Account{Name: "acct", ConfigDir: filepath.Join(work, "claude-config")}
+		}
+	})
+}
+
+// startWith starts a daemon on temp dirs; mut adjusts the config before it is
+// validated (work is the test's temp dir).
+func startWith(t *testing.T, exit int, mut func(cfg *Config, work string)) *rig {
+	t.Helper()
 	work := t.TempDir()
 	short, err := os.MkdirTemp("", "sw")
 	if err != nil {
@@ -73,9 +84,8 @@ func start(t *testing.T, withAccount bool, exit int) *rig {
 	cfg.ClaudeBinary = bin
 	cfg.SwaposBinary = "/usr/bin/swapos"
 	cfg.CgroupRoot = CgroupOff
-	if withAccount {
-		cfg.Account = Account{Name: "acct", ConfigDir: filepath.Join(work, "claude-config")}
-	}
+	cfg.AccountsFile = filepath.Join(work, "no-accounts.yaml") // static mode; never look at /etc
+	mut(&cfg, work)
 	if err := cfg.resolve(); err != nil {
 		t.Fatal(err)
 	}

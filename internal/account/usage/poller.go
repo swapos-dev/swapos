@@ -212,8 +212,10 @@ func (p *Poller) Get(name string) (account.Usage, Status) {
 	return p.effective(a, now), p.status(a, now)
 }
 
-// effective computes the visible usage; the caller holds p.mu.
-func (p *Poller) effective(a *acct, now time.Time) account.Usage {
+// baseUsage is the last poll reading without limit events: zero when there is
+// none or it is older than StaleAfter; elapsed windows read 0 % with no reset.
+// The caller holds p.mu.
+func (p *Poller) baseUsage(a *acct, now time.Time) account.Usage {
 	var out account.Usage
 	if !a.base.FetchedAt.IsZero() && now.Sub(a.base.FetchedAt) <= p.StaleAfter {
 		out = account.Usage{Windows: make(map[string]account.WindowUsage, len(a.base.Windows)), FetchedAt: a.base.FetchedAt, Source: a.base.Source}
@@ -224,6 +226,54 @@ func (p *Poller) effective(a *acct, now time.Time) account.Usage {
 			out.Windows[k] = w
 		}
 	}
+	return out
+}
+
+// Base returns the last reading of a source (endpoint or header probe) without
+// any limit event: what the account's own usage says, which a job cannot write
+// to. The zero Usage means no reading or a stale one.
+func (p *Poller) Base(name string) account.Usage {
+	p.init()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	a := p.accts[name]
+	if a == nil {
+		return account.Usage{}
+	}
+	return p.baseUsage(a, p.Clock.Now())
+}
+
+// HasSources reports whether the poller has a source to read usage from.
+func (p *Poller) HasSources() bool { return len(p.Sources) > 0 }
+
+// ClearLimit drops the limit events of an account for the given windows, or all
+// of them when none is given, and returns the windows it dropped.
+func (p *Poller) ClearLimit(name string, windows ...string) []string {
+	p.init()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	a := p.accts[name]
+	if a == nil {
+		return nil
+	}
+	if len(windows) == 0 {
+		for k := range a.events {
+			windows = append(windows, k)
+		}
+	}
+	var dropped []string
+	for _, w := range windows {
+		if _, ok := a.events[w]; ok {
+			delete(a.events, w)
+			dropped = append(dropped, w)
+		}
+	}
+	return dropped
+}
+
+// effective computes the visible usage; the caller holds p.mu.
+func (p *Poller) effective(a *acct, now time.Time) account.Usage {
+	out := p.baseUsage(a, now)
 	evActive := false
 	for k, w := range a.events {
 		if !now.Before(w.ResetsAt) {

@@ -36,6 +36,27 @@ type Account struct {
 	ConfigDir string `yaml:"config_dir"` // CLAUDE_CONFIG_DIR of the account
 }
 
+// Defaults of the account pool paths (docs/swaposd.md).
+const (
+	DefaultAccountsFile   = "/etc/swapos/accounts.yaml"
+	DefaultCredentialsDir = "/var/lib/swapos/accounts"
+	DefaultAccountsRunDir = "/run/swapos/accounts"
+	// DefaultHeaderProbeModel is the cheap model of the opt-in header probe.
+	DefaultHeaderProbeModel = "claude-haiku-5-5"
+)
+
+// Usage selects where account usage comes from (ADR-0012). Limit events from
+// job transcripts are always on. It belongs here, not in accounts.yaml: it is
+// about this daemon's requests, not about the policy.
+type Usage struct {
+	// Endpoint polls the OAuth usage endpoint with each account's token.
+	Endpoint bool `yaml:"endpoint"`
+	// HeaderProbe sends one 1-token request per poll to read the rate-limit
+	// headers; it spends quota, so it is off by default.
+	HeaderProbe      bool   `yaml:"header_probe"`
+	HeaderProbeModel string `yaml:"header_probe_model"`
+}
+
 // Hooks selects the SwapOS hooks installed into every job's Claude Code run.
 type Hooks struct {
 	Policy   bool `yaml:"policy"`   // PreToolUse policy gate
@@ -67,6 +88,19 @@ type Config struct {
 	LogsDir      string        `yaml:"logs_dir"`
 	CgroupRoot   string        `yaml:"cgroup_root"` // "" = auto, "none" = disabled
 	Account      Account       `yaml:"account"`
+
+	// AccountsFile is accounts.yaml (docs/accounts.md). When it exists the
+	// daemon runs the account pool and `account:` must be empty; when it does
+	// not, the static `account:` is used.
+	AccountsFile string `yaml:"accounts_file"`
+	// CredentialsDir is the credential store (creds.FileSource).
+	CredentialsDir string `yaml:"credentials_dir"`
+	// AccountsRunDir holds the materialised CLAUDE_CONFIG_DIR of every account.
+	AccountsRunDir string `yaml:"accounts_run_dir"`
+	// RequireTmpfs refuses a run dir that is not on tmpfs.
+	RequireTmpfs bool  `yaml:"require_tmpfs"`
+	Usage        Usage `yaml:"usage"`
+
 	// ManagedSettings is the managed settings file checked when
 	// hooks.delivery is "managed".
 	ManagedSettings string `yaml:"managed_settings"`
@@ -100,6 +134,10 @@ func Defaults() Config {
 		ClaudeBinary:    "claude",
 		Hooks:           Hooks{Policy: true, Outstore: true, Ctxguard: true, Delivery: DeliveryFlag},
 		ManagedSettings: DefaultManagedSettings,
+		AccountsFile:    DefaultAccountsFile,
+		CredentialsDir:  DefaultCredentialsDir,
+		AccountsRunDir:  DefaultAccountsRunDir,
+		Usage:           Usage{Endpoint: true, HeaderProbeModel: DefaultHeaderProbeModel},
 	}
 }
 
@@ -188,6 +226,7 @@ func (c *Config) Validate() error {
 	for _, p := range []struct{ name, val string }{
 		{"state_dir", c.StateDir}, {"socket", c.Socket}, {"session_store", c.SessionStore},
 		{"logs_dir", c.LogsDir}, {"managed_settings", c.ManagedSettings}, {"cgroup_root", c.CgroupRoot}, {"account.config_dir", c.Account.ConfigDir},
+		{"accounts_file", c.AccountsFile}, {"credentials_dir", c.CredentialsDir}, {"accounts_run_dir", c.AccountsRunDir},
 	} {
 		if p.val != "" && !filepath.IsAbs(p.val) && !(p.name == "cgroup_root" && p.val == CgroupOff) {
 			bad("%s must be an absolute path, got %q", p.name, p.val)
@@ -241,7 +280,31 @@ func (c *Config) Validate() error {
 	if c.Account.Name != "" && !nameRe.MatchString(c.Account.Name) {
 		bad("account.name %q must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}", c.Account.Name)
 	}
+	if c.Usage.HeaderProbe && strings.TrimSpace(c.Usage.HeaderProbeModel) == "" {
+		bad("usage.header_probe_model must not be empty when usage.header_probe is on")
+	}
 	return errors.Join(errs...)
+}
+
+// PoolMode reports whether the account pool runs: accounts_file exists. A
+// static `account:` beside it is a config error naming both, so a half-migrated
+// config is never started. A file that cannot be inspected is an error too.
+func (c *Config) PoolMode() (bool, error) {
+	if c.AccountsFile == "" {
+		return false, nil
+	}
+	_, err := os.Stat(c.AccountsFile)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("config: accounts_file %s: %w", c.AccountsFile, err)
+	}
+	if c.Account.Name != "" || c.Account.ConfigDir != "" {
+		return false, fmt.Errorf("config: both accounts_file (%s exists) and the static account block are set; "+
+			"remove `account:` to use the pool, or move accounts_file away to keep the static account", c.AccountsFile)
+	}
+	return true, nil
 }
 
 // ResolveCgroupRoot returns the directory under which per-job cgroups are made,

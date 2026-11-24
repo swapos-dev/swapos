@@ -24,6 +24,15 @@ type Writer struct {
 // NewWriter opens path for appending (O_APPEND|O_CREATE|O_WRONLY, mode 0600),
 // creating the parent directory with mode 0700. A symlink at path is refused.
 func NewWriter(path string) (*Writer, error) {
+	f, err := openAppend(path)
+	if err != nil {
+		return nil, err
+	}
+	return &Writer{f: f}, nil
+}
+
+// openAppend opens path for appending as NewWriter does.
+func openAppend(path string) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
@@ -36,7 +45,7 @@ func NewWriter(path string) (*Writer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("audit: open %s: %w", path, err)
 	}
-	return &Writer{f: f}, nil
+	return f, nil
 }
 
 // Write appends r as one line, in a single write call. The time is stored in UTC.

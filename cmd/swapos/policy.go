@@ -20,14 +20,19 @@ func init() {
 
 func runPolicy(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: swapos policy check | swapos policy test --tool NAME --input JSON [--cwd DIR]")
+		fmt.Fprintln(os.Stderr, "usage: swapos policy check | swapos policy test --tool NAME --input JSON [--cwd DIR]\n"+
+			"       swapos policy test [--project DIR] [--model M] [--long] [--json]   (account policy dry run)")
 		return 2
 	}
 	switch args[0] {
 	case "check":
 		return policyCheck(args[1:])
 	case "test":
-		return policyTest(args[1:])
+		// --tool/--input/--cwd: the tool-call gate; otherwise the account policy.
+		if policyTestKind(args[1:]) {
+			return policyTest(args[1:])
+		}
+		return accountPolicyTest(args[1:], os.Stdout, os.Stderr)
 	}
 	fmt.Fprintf(os.Stderr, "swapos policy: unknown subcommand %q\n", args[0])
 	return 2

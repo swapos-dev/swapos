@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/swapos-dev/swapos/internal/audit"
 )
@@ -40,6 +41,8 @@ func (c *Client) Close() { c.http.CloseIdleConnections() }
 type StatusError struct {
 	Status  int
 	Message string
+	// RetryAfter is set on a 429: how long to wait before repeating the request.
+	RetryAfter time.Duration
 }
 
 func (e *StatusError) Error() string { return e.Message }
@@ -79,7 +82,8 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, body
 		if json.Unmarshal(data, &e) != nil || e.Error == "" {
 			e.Error = fmt.Sprintf("daemon answered %s", resp.Status)
 		}
-		return nil, &StatusError{Status: resp.StatusCode, Message: e.Error}
+		return nil, &StatusError{Status: resp.StatusCode, Message: e.Error,
+			RetryAfter: time.Duration(max(e.RetryAfter, 0)) * time.Second}
 	}
 	return data, nil
 }
@@ -193,3 +197,62 @@ func (c *Client) AuditList(ctx context.Context, q AuditQuery) (AuditResponse, er
 }
 
 func jobPath(id, suffix string) string { return "/v1/jobs/" + url.PathEscape(id) + suffix }
+
+// Accounts returns the account table (501 when swaposd has no account pool).
+func (c *Client) Accounts(ctx context.Context) ([]AccountView, error) {
+	var v []AccountView
+	return v, c.doJSON(ctx, http.MethodGet, "/v1/accounts", nil, nil, &v)
+}
+
+// Drain stops an account from taking new work.
+func (c *Client) Drain(ctx context.Context, name string) (AccountView, error) {
+	return c.accountAction(ctx, name, "drain", nil)
+}
+
+// Undrain reverses Drain.
+func (c *Client) Undrain(ctx context.Context, name string) (AccountView, error) {
+	return c.accountAction(ctx, name, "undrain", nil)
+}
+
+// Unlimit drops an account's limit hold (a limit event that is not real).
+func (c *Client) Unlimit(ctx context.Context, name string) (AccountView, error) {
+	return c.accountAction(ctx, name, "unlimit", nil)
+}
+
+// RefreshAccount polls the account's usage now. A *StatusError with Status 429
+// and RetryAfter says the poller is blocked or was asked too soon.
+func (c *Client) RefreshAccount(ctx context.Context, name string) (AccountView, error) {
+	return c.accountAction(ctx, name, "refresh", nil)
+}
+
+// SetExpires sets expires_at of an account ("" or "none" removes the override).
+func (c *Client) SetExpires(ctx context.Context, name, expiresAt string) (AccountView, error) {
+	return c.accountAction(ctx, name, "expires", ExpiresRequest{ExpiresAt: expiresAt})
+}
+
+func (c *Client) accountAction(ctx context.Context, name, verb string, body any) (AccountView, error) {
+	var v AccountView
+	return v, c.doJSON(ctx, http.MethodPost, "/v1/accounts/"+url.PathEscape(name)+"/"+verb, nil, body, &v)
+}
+
+// Switch asks that a job's next start or resume uses an account (or strategy).
+func (c *Client) Switch(ctx context.Context, jobID string, req SwitchRequest) (SwitchResponse, error) {
+	var v SwitchResponse
+	return v, c.doJSON(ctx, http.MethodPost, jobPath(jobID, "/switch"), nil, req, &v)
+}
+
+// PolicyTest asks the daemon what the account policy would pick now.
+func (c *Client) PolicyTest(ctx context.Context, q PolicyQuery) (PolicyTestResponse, error) {
+	v := url.Values{}
+	if q.Project != "" {
+		v.Set("project", q.Project)
+	}
+	if q.Model != "" {
+		v.Set("model", q.Model)
+	}
+	if q.Long {
+		v.Set("long", "true")
+	}
+	var out PolicyTestResponse
+	return out, c.doJSON(ctx, http.MethodGet, "/v1/policy/test", v, nil, &out)
+}

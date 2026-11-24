@@ -30,7 +30,14 @@ All keys are optional. Durations are Go durations (`30s`, `10m`). Unknown keys a
 | `session_store` | `<state_dir>/sessions` | shared session store (ADR-0004) |
 | `logs_dir` | `<state_dir>/logs` | per-job `stdout.jsonl` and `stderr.log` |
 | `cgroup_root` | auto | per-job cgroups below this directory. Empty = `/sys/fs/cgroup/swapos` if it exists and is writable, else cgroups are off. `none` = off. |
-| `account.name`, `account.config_dir` | empty | the one static account (`CLAUDE_CONFIG_DIR`); both or neither |
+| `account.name`, `account.config_dir` | empty | the one static account (`CLAUDE_CONFIG_DIR`); both or neither. Must be empty when `accounts_file` exists. |
+| `accounts_file` | `/etc/swapos/accounts.yaml` | the account policy (`docs/accounts.md`). If the file exists swaposd runs the account pool; if not, the static `account` above is used (unchanged behaviour) |
+| `credentials_dir` | `/var/lib/swapos/accounts` | the credential store, `<dir>/<account>/.credentials.json` and `.claude.json` (owner-only; `docs/accounts.md`, "Credentials") |
+| `accounts_run_dir` | `/run/swapos/accounts` | where each account's `CLAUDE_CONFIG_DIR` is materialised, one directory per account |
+| `require_tmpfs` | `false` | refuse a run dir that is not on tmpfs (the image sets it) |
+| `usage.endpoint` | `true` | poll the OAuth usage endpoint with each account's token (ADR-0012) |
+| `usage.header_probe` | `false` | also send a 1-token request to read the rate-limit headers; **spends quota** |
+| `usage.header_probe_model` | `claude-haiku-5-5` | the model of that request |
 | `stall_after`, `tool_timeout`, `max_runtime`, `reset_margin`, `handoff_grace` | `0` = supervisor default (10m, 30m, 4h, 2m, 10m) | timers of ADR-0006 |
 | `context_soft`, `context_hard` | `0` = default (0.70, 0.90) | fractions of the model window (`docs/context-guard.md`); also exported to the hooks as `SWAPOS_CONTEXT_SOFT` / `SWAPOS_CONTEXT_HARD` |
 | `context_windows` | none | map of exact model id to window in tokens |
@@ -50,6 +57,34 @@ account:
 stall_after: 15m
 ```
 
+### Static account or account pool
+
+Which one runs is decided at start by one fact: does `accounts_file` exist?
+
+- **No** (the default on a fresh host): the single static `account:` is used for every job, as
+  before. Without it, queued jobs wait. The account routes of the API answer `501`.
+- **Yes**: the account pool runs (`docs/accounts.md`, "The pool in swaposd"). `account:` must be
+  empty; if both are set the daemon refuses to start and the message names `accounts_file` and
+  the static account. At start it loads `accounts_file` (an invalid file stops the start),
+  prepares a config dir under `accounts_run_dir` for every account that has none yet (an account
+  without credentials only logs a warning; its usage stays unknown), and starts the usage poller
+  for the life of the daemon. With `usage.endpoint` and `usage.header_probe` both off there is no
+  poller loop; usage then comes from limit events only, and `swapos account ls --refresh`
+  answers `501`.
+
+```yaml
+# swaposd.yaml, pool mode: no account: block
+accounts_file: /etc/swapos/accounts.yaml
+credentials_dir: /var/lib/swapos/accounts
+accounts_run_dir: /run/swapos/accounts
+usage:
+  endpoint: true
+  header_probe: false
+```
+
+`usage.*` is a property of this daemon (which requests it sends), so it lives here and not in
+`accounts.yaml`.
+
 ## Files and modes
 
 | Path | Mode | Content |
@@ -57,6 +92,8 @@ stall_after: 15m
 | `<state_dir>/` | `0700` | everything below |
 | `<state_dir>/jobs.db` | | jobs, events, run specs (SQLite) |
 | `<state_dir>/sessions/` | `0700` | shared Claude session store, `locks/` per session |
+| `<state_dir>/accounts-state.json` | `0600` | pool mode: drains and `expires_at` overrides set with `swapos account` (`docs/accounts.md`) |
+| `<state_dir>/audit/accounts.jsonl` | `0600` | pool mode: one line per call of a mutating account route, with the peer's uid and pid (`docs/accounts.md`) |
 | `<state_dir>/logs/<job>/` | dirs `0700`, files `0600` | agent stdout (stream JSON, contains account details) and stderr |
 | `<state_dir>/handoff/` | | agent-written handoffs (context guard) |
 | `<state_dir>/audit/` | dir `0700`, files `0600` | policy audit log: `policy.jsonl` (written by the daemon), `policy-fallback.jsonl` (written by hooks while the daemon was unreachable); see `docs/policies.md` |
@@ -79,8 +116,9 @@ socket, then tick every `tick`.
   the resumed one. Keep cgroups enabled on any host where the daemon can be restarted while jobs
   run.
 - A tick error is logged and never fatal; a panic in a tick is logged and recovered. With no
-  account configured, queued jobs stay queued and the daemon logs one warning at most every
-  10 minutes.
+  account configured (or, in pool mode, none eligible), queued jobs stay queued and the daemon
+  logs one warning at most every 10 minutes; in pool mode it adds the time an account is
+  expected to be free when that is known.
 - A job whose agent exits with status 0 and leaves nothing running becomes `done`. Any other
   exit (or a vanished process) is treated as a crash and the job is restarted, at most
   `MaxRestarts` (3) times, the same cap as for stalls. After that the job is `failed` with the

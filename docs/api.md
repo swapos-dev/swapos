@@ -41,8 +41,9 @@ Clients (`swapos job`) pick the socket in this order: `--socket PATH`, the
 | 405 | wrong method for the route |
 | 409 | the job's state does not allow it, or the id already exists |
 | 413 | request body over 1 MiB |
+| 429 | a usage refresh was asked too soon or the poller is blocked; `Retry-After` header and `retry_after` (seconds) in the body |
 | 500 | anything else |
-| 501 | the daemon has no log source, or no audit log |
+| 501 | the daemon has no log source, no audit log, no account pool (static account mode) or no usage source |
 
 ## Routes
 
@@ -59,6 +60,14 @@ Clients (`swapos job`) pick the socket in this order: `--socket PATH`, the
 | `POST /v1/jobs/{id}/resume` | `paused` → `queued`; the next tick starts it and resumes the session |
 | `POST /v1/jobs/{id}/kill` | cancel the job |
 | `POST /v1/jobs/{id}/retry` | `failed` or `cancelled` → `queued`; keeps the session, resets restarts, nudges and the runtime clock |
+| `POST /v1/jobs/{id}/switch` | account pool: ask that the job's next start or resume uses an account (or strategy); a `SwitchResponse` |
+| `GET /v1/accounts` | account pool: the account table, an array of `AccountView` |
+| `POST /v1/accounts/{name}/drain` | stop the account taking new work; answers its `AccountView` |
+| `POST /v1/accounts/{name}/undrain` | reverse `drain` |
+| `POST /v1/accounts/{name}/unlimit` | drop the limit hold of the account (a limit event from a transcript that is not real) |
+| `POST /v1/accounts/{name}/refresh` | poll the account's usage now; `429` with `retry_after` when blocked, too soon, or over 4 per account and hour |
+| `POST /v1/accounts/{name}/expires` | body `{"expires_at": "2026-12-18"}`; override `expires_at` |
+| `GET /v1/policy/test?project=&model=&long=` | what the account policy would pick now; a `PolicyTestResponse` |
 
 | `POST /v1/audit` | append one policy audit record (an `AuditRecord`); `204` |
 | `GET /v1/audit?session=&decision=&since=&limit=` | audit records, oldest first: `{"records": […], "skipped": n}` |
@@ -112,6 +121,60 @@ three are left out when unset), `restarts`, `nudges`.
 
 `TreeNode`: `{"job": JobView, "children": [TreeNode…]}`.
 
+### Accounts
+
+The account routes need the account pool (`docs/accounts.md`, "The pool in swaposd"); in static
+account mode every one of them, including `/v1/jobs/{id}/switch` and `/v1/policy/test`, answers
+`501` with a message naming `accounts_file`. Account names match `[a-z0-9][a-z0-9_-]{0,31}`
+(`400` otherwise); an unknown account is `404`. They use the same socket, peer check and body
+rules as the job routes; the mutating ones (`drain`, `undrain`, `unlimit`, `refresh`, `expires`,
+`switch`) are as open to the socket's peers as `kill`. Nothing in these answers is a token, a path
+to or content of a credentials file, or part of the account profile. An error the daemon did not
+expect is answered `500 {"error": "internal error"}`; the detail is only in the daemon log. A
+failing usage source is `502` with its error class (`unauthorized`, `timeout`, …) and nothing else.
+
+**Audit.** Every call of the mutating account routes is appended to
+`<state_dir>/audit/accounts.jsonl` (`0600`, directory `0700`, `O_NOFOLLOW`), also when it was
+refused: `time`, `route` (the pattern, e.g. `POST /v1/accounts/{name}/drain`), `account` or `job`,
+`peer_uid` and `peer_pid` (SO_PEERCRED; `-1` if unknown), `result` (`ok`/`error`), `status` and
+`detail` (the request's own parameters, e.g. the requested account and strategy of a `switch`). A
+failed write is logged and does not undo the call.
+
+**Known limit.** The socket is open to every process of the daemon's own uid (and root), and the
+jobs run as that uid. A job can therefore call these routes (drain an account, unlimit, switch
+jobs) today. The audit log shows the pid but does not stop it. Follow-up: keep the socket out of
+the job sandboxes (a separate user or mount namespace for jobs).
+
+`AccountView`: `name`, `kind`, `priority` (left out when unset), `tags`, `usage` (a map from
+window name, `5h`, `weekly` or `weekly:<model family>`, to `{"used_pct", "resets_at"}`; empty
+when the usage is unknown or stale), `usage_source`, `fetched_at`, `stale`, `poll`
+(`last_error` class, `last_success`, `next_poll`, `blocked_until`), `expires_at`, `running`
+(sessions on the account), `drained`, `limited_until`, `unavailable` (its credentials could not
+be prepared recently), `eligible` (it could take a new job now, for an empty request) and
+`reason` (why not).
+
+`POST /v1/accounts/{name}/expires` takes `{"expires_at": "…"}`: a date (start of that day in
+`policy.timezone`), an RFC 3339 time, or `""`/`"none"` to remove the override (`400` for
+anything else).
+
+`POST /v1/accounts/{name}/refresh` polls the account's usage now. The poller keeps its spacing
+(30 s after any attempt) and any backoff or `429` block of the source: then the answer is `429`
+with the number of seconds to wait in `retry_after` and the `Retry-After` header. `409` when a
+poll for the account is already running; `501` when no usage source is enabled.
+
+`POST /v1/jobs/{id}/switch` takes `{"account": "second", "strategy": "best"}`. `account` empty
+means "let the policy choose", `strategy` (a comma separated chain, e.g.
+`reset-soonest:weekly,best`) replaces the configured chain for that one pick, both empty clears an
+earlier request. Unknown job `404`, finished job `409`, bad strategy `400`. It does **not**
+interrupt a running process: it applies when the job is next started or resumed. The answer is
+`{"job": JobView, "account", "strategy", "applies": "…"}`.
+
+`GET /v1/policy/test` evaluates the policy for a new job: `project` (absolute path, optional),
+`model`, `long` (`true`/`false`). `PolicyTestResponse`: `project`, `model`, `long`, `picked`,
+`wait` and `until` (the policy would wait; `until` when known), `reason`, `chain` (strategies
+consulted), `accounts` (per account: `eligible`, `picked`, `reasons`, `trigger`,
+`trigger_reason`, `trigger_hard`, `scores`).
+
 ## Examples
 
 ```sh
@@ -130,6 +193,13 @@ curl --unix-socket $S -X POST http://swaposd/v1/jobs/demo/pause -d '{"reason":"l
 curl --unix-socket $S -X POST http://swaposd/v1/jobs/demo/resume
 curl --unix-socket $S -X POST http://swaposd/v1/jobs/demo/kill
 curl --unix-socket $S -X POST http://swaposd/v1/jobs/demo/retry
+
+# account pool
+curl --unix-socket $S http://swaposd/v1/accounts
+curl --unix-socket $S -X POST http://swaposd/v1/accounts/main/drain
+curl --unix-socket $S -X POST http://swaposd/v1/accounts/main/expires -d '{"expires_at":"2026-12-18"}'
+curl --unix-socket $S -X POST http://swaposd/v1/jobs/demo/switch -d '{"account":"second"}'
+curl --unix-socket $S 'http://swaposd/v1/policy/test?model=claude-opus-5-5&long=true'
 ```
 
 The host name in the URL is ignored; any name works.
@@ -146,7 +216,25 @@ swapos job logs demo -n 200
 swapos job tree demo
 swapos job pause|resume|kill|retry demo [--reason "…"]
 swapos audit [--session ID] [--decision deny] [--since 1h] [--limit 100] [--json]
+swapos account ls [--json] [--refresh]
+swapos account drain|undrain|unlimit main
+swapos account set main --expires 2026-12-18      # or RFC 3339, or none
+swapos switch demo [second] [--strategy reset-soonest:weekly,best]
+swapos policy test [--project DIR] [--model M] [--long] [--json]
 ```
+
+`swapos account ls` prints `NAME KIND 5H WEEKLY MODEL-WEEKLY RESETS EXPIRES RUN STATE REASON`.
+`?` is an unknown usage reading, `RESETS` the time left of the 5h and weekly windows, `RUN` the
+running sessions, `STATE` one of `ok`, `drained`, `limited`, `no-creds`, `expired`, `wait` (not
+eligible for another reason, see `REASON`). `--refresh` asks every account's poller first and
+prints which ones are blocked and for how long on stderr. `swapos switch` applies at the job's
+next start or resume (see above); without an account or a strategy it clears the request.
+
+`swapos policy test` without `--tool` is the account policy dry run: it asks the daemon, and if
+the daemon is not running it evaluates `accounts.yaml` itself (`--accounts FILE`,
+`$SWAPOS_ACCOUNTS_FILE`, else `/etc/swapos/accounts.yaml`) with usage, running sessions and
+limits unknown, and says so. With `--tool`, `--input` or `--cwd` it is the tool-call policy gate
+test of `docs/policies.md`, as before.
 
 `swapos audit` prints a table (time, decision, tool, rule ids, summary cut to 80 characters).
 If the daemon cannot be reached it reads the audit files in the state directory and says so

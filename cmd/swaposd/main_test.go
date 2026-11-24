@@ -70,7 +70,7 @@ func TestRunStartsAndStops(t *testing.T) {
 	defer os.RemoveAll(short)
 	cfg := filepath.Join(short, "c.yaml")
 	body := "state_dir: " + filepath.Join(short, "st") + "\nsocket: " + filepath.Join(short, "s.sock") +
-		"\ncgroup_root: none\nswapos_binary: /usr/bin/swapos\n"
+		"\ncgroup_root: none\nswapos_binary: /usr/bin/swapos\naccounts_file: " + filepath.Join(short, "no-accounts.yaml") + "\n"
 	os.WriteFile(cfg, []byte(body), 0o600)
 
 	ctx, cancel := context.WithCancel(context.Background())

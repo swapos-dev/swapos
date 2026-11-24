@@ -11,6 +11,9 @@ import (
 // SourceLimitEvent is the Usage.Source of readings made by ApplyLimit.
 const SourceLimitEvent = "limit-event"
 
+// LimitWindows is the policy windows a transcript rateLimitType limits.
+func LimitWindows(rateLimitType string) []string { return limitWindows(rateLimitType) }
+
 // limitWindows maps a transcript rateLimitType to policy window names. An
 // unknown type limits both the 5h and the weekly window (the safe side).
 func limitWindows(rateLimitType string) []string {

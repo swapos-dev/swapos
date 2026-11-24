@@ -218,10 +218,12 @@ keeps them current per account (ADR-0012). Three sources feed it, best first:
    It is applied at once, is
    replaced by a newer poll for the windows that poll reports, and holds until
    its reset, not only for `usage_stale_after`.
-3. **Header probe** (opt-in, `usage.header_probe: true`). One 1-token request
-   to a cheap model, reading the `anthropic-ratelimit-unified-*` headers. It
-   spends quota, so it is off by default and only asked when the endpoint
-   cannot answer.
+3. **Header probe** (opt-in). One 1-token request to a cheap model, reading
+   the `anthropic-ratelimit-unified-*` headers. It spends quota, so it is off
+   by default and only asked when the endpoint cannot answer. Turn it on in
+   **`swaposd.yaml`** (`usage: {header_probe: true, header_probe_model: …}`,
+   see [swaposd.md](swaposd.md)). It is not an `accounts.yaml` key: that file
+   is the policy and, as everywhere in it, an unknown key is an error.
 
 Cadence: one poll per account at most every 180 s (jitter plus or minus 10 %),
 one request in flight per account. After a failure a source waits 30 s,
@@ -232,3 +234,120 @@ good reading until it is older than `usage_stale_after` (15 min, then unknown)
 or its window resets (then that window reads 0 % with no reset time).
 `swapos account ls --refresh` asks for an immediate poll; it still waits 30 s
 after the last attempt and honours any active block.
+
+## The pool in swaposd
+
+`internal/account/pool` joins the three packages above into the account picker
+of the Claude Code runtime. It is on when `accounts_file` of `swaposd.yaml`
+exists (default `/etc/swapos/accounts.yaml`; see [swaposd.md](swaposd.md)). If
+the file does not exist, swaposd keeps using the one static `account:` of its
+config, exactly as before. Both together are a startup error.
+
+**Every start and resume.** The supervisor asks the pool for an account when it
+starts a queued job, restarts one, or resumes one after a limit. The pool builds
+the engine's table (usage from the poller; running sessions from the job store,
+counting jobs in `running`, `stalled` and `overrun`; last use; drain; limits;
+hysteresis memory) and the request (the job's session, project directory and
+model, its current account and the time of its last switch). It calls
+`account.Pick`, and then prepares the chosen account's config dir
+(`creds.Materializer.Prepare`). If preparing fails, the account counts as
+unavailable for 5 minutes and the pool picks again without it, at most 3 times;
+then the job waits. A decision to wait is not an error: the job stays queued or
+in `waiting_reset`, and the daemon's "no account available" warning names the
+time the pool expects an account (when it knows it).
+
+**Reason of a pick.** A job whose reset time is in the future and whose current
+account the pool knows to be limited asks with `limit_hit`, which skips the
+cooldown. A pending manual request (below) asks with `manual`, which also skips
+it. Otherwise the cooldown applies.
+
+**When a switch counts.** `Runtime.CanResume` asks the pool too, only to see
+whether something is free. So a pick changes nothing by itself. It takes effect
+when the supervisor next observes a process that was started after the pick,
+running on that account (also one that has already ended, as a quick job has): the account's
+last-use time is set, the account it left is remembered for hysteresis (per
+window with a known reading: when, how full, when the window resets), the
+session's cooldown starts, and the job gets the event
+
+```
+account.switch   from=main to=second reason=<why the engine chose it> chain=<strategies>
+```
+
+A first start on an account is not a switch and has no such event.
+
+**Limits.** When a job's process hits a limit, swaposd reads the newest
+`rate_limit` entry from the end of the job's own main transcript, only if it is
+dated within the job's current process (`ParseLimitEvent`, ADR-0012; the file is
+opened with `O_NOFOLLOW|O_NONBLOCK` and checked to be a regular file). A job
+writes its own transcript, so the entry is **not trusted on its own**:
+
+- The event alone holds the job's account (never another) for **10 minutes**,
+  the poller's copy of it too, and starts a usage refresh.
+- A reading from a usage source (endpoint or header probe) taken after the event
+  that shows one of its windows at **99 % or more** extends the hold to the
+  event's reset time (at most 8 days). A reading that shows the windows below
+  99 % ends the hold and drops the event.
+- With **no usage source** enabled there is nothing to check against: the hold
+  lasts until the reset time, and swaposd logs that.
+- An event whose reset is more than 6 hours away while the account's latest
+  reading for that window is below 50 % is logged as a warning.
+- `swapos account unlimit <name>` drops the hold and the poller's events by
+  hand.
+
+A limit seen without such an entry is not recorded; the supervisor still waits
+for the reset as before. After a job's process has exited, swaposd syncs the
+account's config dir back to the credential store once per process (not on every
+tick), so a token Claude Code refreshed is kept.
+
+**Slots.** A pick that is not yet visible as a running session in the job store
+holds its slot for up to 10 minutes, so two jobs placed in one tick cannot both
+take the last slot of an account.
+
+**Manual refresh.** `swapos account ls --refresh` and the refresh route are
+limited to 4 per account and rolling hour (429 with `retry_after` beyond that),
+on top of the poller's own 30 s spacing and blocks.
+
+**Audit.** Every call of the routes that change something (drain, undrain,
+unlimit, refresh, expires, switch), allowed or not, is appended as a JSON line to
+`<state_dir>/audit/accounts.jsonl` (mode `0600`, directory `0700`, opened with
+`O_NOFOLLOW`): time, route, account or job, the peer's uid and pid, status and
+result. Without that log (it cannot be opened) the pool does not start.
+
+**State file.** `swapos account drain|undrain` and `swapos account set --expires`
+change the account for the running daemon and for later starts. They are kept in
+`<state_dir>/accounts-state.json` (mode `0600`, written atomically), loaded when
+swaposd starts and applied over `accounts.yaml`; the YAML file is never
+rewritten. `expires_at` from the state file wins over the one in the YAML file
+until it is cleared (`--expires none`). Entries for accounts that are no longer in
+`accounts.yaml` are ignored. A state file that is a symlink, not a regular file
+owned by the daemon's user with mode exactly `0600`, or not valid, stops the start: dropping a drain silently would put a drained account
+back to work. Limits, last use and hysteresis memory are not persisted; they are
+rebuilt from usage readings and new limit events after a restart.
+
+**Manual switch.** `swapos switch <job-id> [account] [--strategy S]` asks that the
+job's *next* start or resume tries that account first when it is eligible, or,
+with only a strategy, picks with that chain instead of the configured one. It
+does not touch a running process: the job moves when it is next started or
+resumed (after a usage limit, a pause and resume, a restart or a context
+handoff). If the requested account is not eligible then, the policy decides and
+the request stays until a pick can use it (it is dropped after 24 hours, or
+when the job is finished). A request is used up only by a real start on the
+account it led to, not by a `CanResume` probe. Manual state of finished jobs
+(requests, switch times, exit records) is dropped as the account table is read.
+
+**Known limits.**
+
+- Running sessions are not moved when their account reaches `hard_threshold`.
+  They move when they hit the limit or are restarted. (The engine reports the
+  trigger; acting on it for a live session needs a turn-boundary stop that the
+  supervisor does not have yet.)
+- Budgets (`budget.day_usd`, `month_usd`) need a spend ledger, which does not
+  exist yet. The pool passes zero spend, so budgets never block an account.
+  `api_key` accounts are still only used with `allow_paid: true`.
+- A usage reading is only as good as its source: with no usable token and no
+  header probe an account has unknown usage and ranks after known ones.
+
+**Security.** Credentials stay in `creds` (ADR-0004); the API, the logs and the
+CLI show account names, percentages, times and error classes, never a token, a
+credentials path's content or the account profile. Limit events come from the
+job's own transcript for the job's own account only.

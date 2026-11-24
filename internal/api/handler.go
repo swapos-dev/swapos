@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"regexp"
@@ -79,12 +80,16 @@ type handler struct {
 	logs    LogsFunc
 	version string
 	audit   AuditLog
+
+	accounts  Accounts
+	acctAudit AccountAuditor
+	log       *slog.Logger
 }
 
 // NewHandler returns the /v1 API. logs may be nil (the logs route then answers
 // 501), and so may the audit log (see WithAudit).
 func NewHandler(b Backend, logs LogsFunc, version string, opts ...Option) http.Handler {
-	h := &handler{b: b, logs: logs, version: version}
+	h := &handler{b: b, logs: logs, version: version, log: slog.New(slog.DiscardHandler)}
 	for _, o := range opts {
 		o(h)
 	}
@@ -102,6 +107,15 @@ func NewHandler(b Backend, logs LogsFunc, version string, opts ...Option) http.H
 		return b.Cancel(ctx, id, orReason(reason, "killed by user"))
 	}))
 	mux.HandleFunc("POST /v1/jobs/{id}/retry", h.action(func(ctx context.Context, id, _ string) error { return b.Retry(ctx, id) }))
+	// The mutating account routes are audited (accounts_audit.go).
+	mux.HandleFunc("POST /v1/jobs/{id}/switch", h.audited(h.switchJob))
+	mux.HandleFunc("GET /v1/accounts", h.listAccounts)
+	mux.HandleFunc("POST /v1/accounts/{name}/drain", h.audited(h.accountAction(func(ctx context.Context, n string) error { return h.accounts.Drain(ctx, n) })))
+	mux.HandleFunc("POST /v1/accounts/{name}/undrain", h.audited(h.accountAction(func(ctx context.Context, n string) error { return h.accounts.Undrain(ctx, n) })))
+	mux.HandleFunc("POST /v1/accounts/{name}/unlimit", h.audited(h.accountAction(func(ctx context.Context, n string) error { return h.accounts.Unlimit(ctx, n) })))
+	mux.HandleFunc("POST /v1/accounts/{name}/refresh", h.audited(h.accountAction(func(ctx context.Context, n string) error { return h.accounts.Refresh(ctx, n) })))
+	mux.HandleFunc("POST /v1/accounts/{name}/expires", h.audited(h.setExpires))
+	mux.HandleFunc("GET /v1/policy/test", h.policyTest)
 	mux.HandleFunc("POST /v1/audit", h.auditAppend)
 	mux.HandleFunc("GET /v1/audit", h.auditList)
 	return jsonErrors(mux)
@@ -131,7 +145,7 @@ func jsonErrors(mux *http.ServeMux) http.Handler {
 		if probe.code == http.StatusMethodNotAllowed {
 			msg = "method not allowed"
 		}
-		writeJSON(w, probe.code, Error{msg})
+		writeJSON(w, probe.code, Error{Error: msg})
 	})
 }
 
@@ -151,7 +165,7 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func writeErr(w http.ResponseWriter, code int, format string, a ...any) {
-	writeJSON(w, code, Error{fmt.Sprintf(format, a...)})
+	writeJSON(w, code, Error{Error: fmt.Sprintf(format, a...)})
 }
 
 // fail maps a backend error to a status.
