@@ -33,6 +33,10 @@ type Observation struct {
 	// HandoffReady reports that the agent has written its handoff file for the
 	// current session (the context guard asked it to at the soft threshold).
 	HandoffReady bool
+	// ExitedOK reports that the agent process ended with exit status 0 and left
+	// nothing running: the agent finished its work, so the job is done instead of
+	// being restarted. Only meaningful when ProcessAlive is false.
+	ExitedOK bool
 }
 
 // Probe observes a job.
@@ -258,6 +262,17 @@ func (s *Supervisor) tickActive(ctx context.Context, j *job.Job) error {
 		return err
 	}
 	if !obs.ProcessAlive {
+		if obs.ExitedOK && !obs.LimitHit {
+			// Best effort: release the job's cgroup. The job is done either way.
+			_ = s.rt.Stop(ctx, j)
+			return s.move(ctx, j, job.Done, "agent exited with status 0")
+		}
+		if !obs.LimitHit && j.Restarts >= s.cfg.MaxRestarts {
+			if err := s.rt.Stop(ctx, j); err != nil {
+				return err
+			}
+			return s.move(ctx, j, job.Failed, fmt.Sprintf("agent exited non-zero %d times", j.Restarts+1))
+		}
 		return s.restart(ctx, j, "process exited unexpectedly", job.EvRestart)
 	}
 	if obs.LastProgress.After(j.LastProgress) {

@@ -84,6 +84,9 @@ type RuntimeConfig struct {
 	Starter  Starter
 	// BaseEnv is the environment given to claude; nil means os.Environ().
 	BaseEnv []string
+	// Settings is inline JSON (or a file path) passed as `--settings` to every
+	// run: the SwapOS hooks. Empty means no flag.
+	Settings string
 	// Interrupted lists sub-agents of the job that ended early, to re-launch.
 	Interrupted func(jobID string) []string
 	// HandoffFile returns where the agent was asked to write its handoff for a
@@ -501,6 +504,9 @@ func (r *Runtime) argv(s RunSpec, prompt, session string, newSession bool) []str
 	}
 	if s.Effort != "" {
 		a = append(a, "--effort", s.Effort)
+	}
+	if r.cfg.Settings != "" {
+		a = append(a, "--settings", r.cfg.Settings)
 	}
 	return append(a, "--", prompt)
 }

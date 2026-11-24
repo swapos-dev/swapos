@@ -1,0 +1,254 @@
+// Package daemon wires swaposd: configuration, the job store, the supervisor,
+// the Claude Code runtime and the control API.
+package daemon
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+
+	"github.com/swapos-dev/swapos/internal/api"
+)
+
+// DefaultConfigPath is read when --config is not given. It may be missing.
+const DefaultConfigPath = "/etc/swapos/swaposd.yaml"
+
+// DefaultCgroupRoot is used for per-job cgroups when cgroup_root is empty and
+// this directory exists and is writable.
+const DefaultCgroupRoot = "/sys/fs/cgroup/swapos"
+
+// CgroupOff as cgroup_root disables per-job cgroups explicitly (no auto-detection).
+const CgroupOff = "none"
+
+// Account is the single static account jobs run under until the account pool
+// (SWAPOS-18) exists.
+type Account struct {
+	Name      string `yaml:"name"`
+	ConfigDir string `yaml:"config_dir"` // CLAUDE_CONFIG_DIR of the account
+}
+
+// Hooks selects the SwapOS hooks installed into every job's Claude Code run.
+type Hooks struct {
+	Policy   bool `yaml:"policy"`   // PreToolUse policy gate
+	Outstore bool `yaml:"outstore"` // PostToolUse output sandbox
+	Ctxguard bool `yaml:"ctxguard"` // PostToolUse context guard
+}
+
+// Config is the swaposd configuration file. It holds no secrets.
+type Config struct {
+	StateDir     string        `yaml:"state_dir"`
+	Socket       string        `yaml:"socket"`
+	Tick         time.Duration `yaml:"tick"`
+	ClaudeBinary string        `yaml:"claude_binary"`
+	SwaposBinary string        `yaml:"swapos_binary"`
+	SessionStore string        `yaml:"session_store"`
+	LogsDir      string        `yaml:"logs_dir"`
+	CgroupRoot   string        `yaml:"cgroup_root"` // "" = auto, "none" = disabled
+	Account      Account       `yaml:"account"`
+
+	// Supervisor timers; zero means the supervisor default (ADR-0006).
+	StallAfter   time.Duration `yaml:"stall_after"`
+	ToolTimeout  time.Duration `yaml:"tool_timeout"`
+	MaxRuntime   time.Duration `yaml:"max_runtime"`
+	ResetMargin  time.Duration `yaml:"reset_margin"`
+	ContextSoft  float64       `yaml:"context_soft"`
+	ContextHard  float64       `yaml:"context_hard"`
+	HandoffGrace time.Duration `yaml:"handoff_grace"`
+
+	ContextWindows map[string]int64 `yaml:"context_windows"`
+	Hooks          Hooks            `yaml:"hooks"`
+}
+
+var (
+	nameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	// safeCmdRe is what a swapos_binary may consist of: it is placed unquoted in
+	// a hook command string that Claude Code runs through a shell.
+	// No "=" (NAME=value would be a shell env assignment) and no leading "-".
+	safeCmdRe = regexp.MustCompile(`^[A-Za-z0-9_./+@:,][A-Za-z0-9_./+@:,-]*$`)
+)
+
+// Defaults returns the configuration with every default that does not depend on
+// the host filled in. Host-dependent defaults are applied by Load.
+func Defaults() Config {
+	return Config{
+		Tick:         30 * time.Second,
+		ClaudeBinary: "claude",
+		Hooks:        Hooks{Policy: true, Outstore: true, Ctxguard: true},
+	}
+}
+
+// Load reads the configuration. A missing file is fine when explicit is false
+// (every value is then a default); a missing explicit file, unknown keys or an
+// invalid value are errors.
+func Load(path string, explicit bool) (*Config, error) {
+	cfg := Defaults()
+	b, err := os.ReadFile(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist) && !explicit:
+		// all defaults
+	case err != nil:
+		return nil, fmt.Errorf("config: %w", err)
+	default:
+		dec := yaml.NewDecoder(bytes.NewReader(b))
+		dec.KnownFields(true)
+		if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("config %s: %w", path, err)
+		}
+	}
+	if err := cfg.resolve(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+// resolve fills the host-dependent defaults.
+func (c *Config) resolve() error {
+	if c.StateDir == "" {
+		d, err := defaultStateDir()
+		if err != nil {
+			return err
+		}
+		c.StateDir = d
+	}
+	if c.Socket == "" {
+		c.Socket = api.DefaultSocket()
+	}
+	if c.SwaposBinary == "" {
+		c.SwaposBinary = defaultSwaposBinary()
+	}
+	if c.SessionStore == "" {
+		c.SessionStore = filepath.Join(c.StateDir, "sessions")
+	}
+	if c.LogsDir == "" {
+		c.LogsDir = filepath.Join(c.StateDir, "logs")
+	}
+	return nil
+}
+
+func defaultStateDir() (string, error) {
+	if os.Getuid() == 0 {
+		return "/var/lib/swapos", nil
+	}
+	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
+		return filepath.Join(d, "swapos"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("config: no state_dir given and no home directory: %w", err)
+	}
+	return filepath.Join(home, ".local", "state", "swapos"), nil
+}
+
+// defaultSwaposBinary is the `swapos` next to this executable, else "swapos"
+// resolved through PATH by the hook's shell.
+func defaultSwaposBinary() string {
+	if exe, err := os.Executable(); err == nil {
+		p := filepath.Join(filepath.Dir(exe), "swapos")
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+			return p
+		}
+	}
+	return "swapos"
+}
+
+// Validate checks the (resolved) configuration.
+func (c *Config) Validate() error {
+	var errs []error
+	bad := func(format string, a ...any) { errs = append(errs, fmt.Errorf("config: "+format, a...)) }
+
+	for _, p := range []struct{ name, val string }{
+		{"state_dir", c.StateDir}, {"socket", c.Socket}, {"session_store", c.SessionStore},
+		{"logs_dir", c.LogsDir}, {"cgroup_root", c.CgroupRoot}, {"account.config_dir", c.Account.ConfigDir},
+	} {
+		if p.val != "" && !filepath.IsAbs(p.val) && !(p.name == "cgroup_root" && p.val == CgroupOff) {
+			bad("%s must be an absolute path, got %q", p.name, p.val)
+		}
+	}
+	if c.Tick <= 0 {
+		bad("tick must be a positive duration")
+	}
+	for _, d := range []struct {
+		name string
+		val  time.Duration
+	}{
+		{"stall_after", c.StallAfter}, {"tool_timeout", c.ToolTimeout}, {"max_runtime", c.MaxRuntime},
+		{"reset_margin", c.ResetMargin}, {"handoff_grace", c.HandoffGrace},
+	} {
+		if d.val < 0 {
+			bad("%s must not be negative", d.name)
+		}
+	}
+	for _, f := range []struct {
+		name string
+		val  float64
+	}{{"context_soft", c.ContextSoft}, {"context_hard", c.ContextHard}} {
+		if f.val < 0 || f.val > 1 {
+			bad("%s must be a fraction between 0 and 1", f.name)
+		}
+	}
+	if c.ContextSoft > 0 && c.ContextHard > 0 && c.ContextHard < c.ContextSoft {
+		bad("context_hard (%g) must not be below context_soft (%g)", c.ContextHard, c.ContextSoft)
+	}
+	for m, w := range c.ContextWindows {
+		if m == "" || w <= 0 {
+			bad("context_windows[%q] must be a positive token count", m)
+		}
+	}
+	if strings.TrimSpace(c.ClaudeBinary) == "" {
+		bad("claude_binary must not be empty")
+	}
+	if !safeCmdRe.MatchString(c.SwaposBinary) {
+		bad("swapos_binary %q must consist only of letters, digits and _ . / + @ : , - (no leading -, no =) (it is used in a shell command)", c.SwaposBinary)
+	}
+	if err := c.checkHooks(); err != nil {
+		errs = append(errs, err)
+	}
+	if (c.Account.Name == "") != (c.Account.ConfigDir == "") {
+		bad("account needs both name and config_dir, or neither")
+	}
+	if c.Account.Name != "" && !nameRe.MatchString(c.Account.Name) {
+		bad("account.name %q must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}", c.Account.Name)
+	}
+	return errors.Join(errs...)
+}
+
+// ResolveCgroupRoot returns the directory under which per-job cgroups are made,
+// or "" when cgroups are disabled. An empty cgroup_root means auto: the default
+// directory when it exists and is writable.
+func (c *Config) ResolveCgroupRoot() string {
+	if c.CgroupRoot == CgroupOff {
+		return ""
+	}
+	if c.CgroupRoot != "" {
+		return c.CgroupRoot
+	}
+	if fi, err := os.Stat(DefaultCgroupRoot); err == nil && fi.IsDir() && writable(DefaultCgroupRoot) {
+		return DefaultCgroupRoot
+	}
+	return ""
+}
+
+// Effective renders the configuration as YAML for --check-config.
+func (c *Config) Effective() ([]byte, error) {
+	b, err := yaml.Marshal(c)
+	if err != nil {
+		return nil, err
+	}
+	root := c.ResolveCgroupRoot()
+	if root == "" {
+		root = "(none: cgroups disabled)"
+	}
+	return append(b, []byte("# cgroup root in use: "+root+"\n")...), nil
+}

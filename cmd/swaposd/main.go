@@ -2,29 +2,74 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
 
+	"github.com/swapos-dev/swapos/internal/daemon"
 	"github.com/swapos-dev/swapos/internal/version"
 )
 
 func main() {
-	showVersion := flag.Bool("version", false, "print version and exit")
-	flag.Parse()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("swaposd", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	showVersion := fs.Bool("version", false, "print version and exit")
+	configPath := fs.String("config", daemon.DefaultConfigPath, "path of the YAML config file")
+	checkConfig := fs.Bool("check-config", false, "print the effective configuration and exit (0 = valid, 1 = invalid)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
 	if *showVersion {
-		fmt.Println(version.String("swaposd"))
-		return
+		fmt.Fprintln(stdout, version.String("swaposd"))
+		return 0
+	}
+	explicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "config" {
+			explicit = true
+		}
+	})
+
+	if *checkConfig {
+		cfg, err := daemon.Load(*configPath, explicit)
+		if err != nil {
+			fmt.Fprintln(stderr, "swaposd:", err)
+			return 1
+		}
+		out, err := cfg.Effective()
+		if err != nil {
+			fmt.Fprintln(stderr, "swaposd:", err)
+			return 1
+		}
+		stdout.Write(out)
+		return 0
 	}
 
-	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	log := slog.New(slog.NewJSONHandler(stderr, nil))
+	// The image smoke test waits for this line: keep it first, with this message.
 	log.Info("starting", "version", version.Version, "commit", version.Commit)
 
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	sig := <-stop
-	log.Info("stopping", "signal", sig.String())
+	cfg, err := daemon.Load(*configPath, explicit)
+	if err != nil {
+		log.Error("error", "error", err.Error())
+		return 1
+	}
+	if err := daemon.Run(ctx, cfg, log); err != nil {
+		log.Error("error", "error", err.Error())
+		return 1
+	}
+	log.Info("stopped")
+	return 0
 }
