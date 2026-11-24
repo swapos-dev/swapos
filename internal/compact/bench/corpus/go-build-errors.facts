@@ -1,0 +1,7 @@
+# go build ./... fails in three packages; the first error of each must survive.
+internal/store/cache.go:142:9: undefined: lruEntry
+internal/store/cache.go:203:3: too many return values
+./main.go:17:2: imported and not used: "os"
+internal/billing/invoice.go:88:12: invalid operation: total * rate (mismatched types int64 and float64)
+note: module requires Go 1.22, but the installed toolchain is go1.21.6
+make: *** [Makefile:14: build] Error 1

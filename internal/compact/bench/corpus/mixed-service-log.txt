@@ -1,0 +1,303 @@
+2026-11-20T08:12:40Z INFO  main: starting gateway build=7f3c2a1 go=go1.23.2
+2026-11-20T08:12:40Z INFO  config: loaded /etc/gateway/gateway.yaml (42 keys)
+2026-11-20T08:12:40Z INFO  config: profile=production region=eu-west
+2026-11-20T08:12:41Z INFO  store: opened sqlite /var/lib/gateway/state.db wal=on
+2026-11-20T08:12:41Z INFO  store: schema version 27, no migration needed
+2026-11-20T08:12:41Z INFO  cache: warm start, loading 1200 keys
+2026-11-20T08:12:42Z INFO  cache: warmed product:1001 in 3ms
+2026-11-20T08:12:42Z INFO  cache: warmed product:1002 in 2ms
+2026-11-20T08:12:42Z INFO  cache: warmed session:a91f in 1ms
+2026-11-20T08:12:42Z INFO  cache: warmed price:EUR:1001 in 2ms
+2026-11-20T08:12:42Z INFO  cache: warmed price:USD:1001 in 2ms
+2026-11-20T08:12:42Z INFO  cache: warmed tax:DE:standard in 1ms
+2026-11-20T08:12:43Z INFO  cache: warmed tax:FR:standard in 1ms
+2026-11-20T08:12:43Z INFO  cache: warmed tax:NL:reduced in 1ms
+2026-11-20T08:12:43Z INFO  cache: warm start done, 1200 keys in 2.1s
+2026-11-20T08:12:43Z INFO  ratelimit: buckets=4096 window=60s burst=120
+2026-11-20T08:12:43Z INFO  upstream: pool payments size=32 timeout=5s
+2026-11-20T08:12:43Z INFO  upstream: pool catalog size=16 timeout=2s
+2026-11-20T08:12:43Z INFO  upstream: pool search size=24 timeout=3s
+2026-11-20T08:12:44Z INFO  listen: http :8080 (public)
+2026-11-20T08:12:44Z INFO  listen: http :9090 (metrics, internal)
+2026-11-20T08:12:44Z INFO  listen: grpc :9443 (internal)
+2026-11-20T08:12:44Z INFO  health: ready after 4.1s
+2026-11-20T08:12:45Z INFO  http access GET /healthz 200 1ms
+2026-11-20T08:12:46Z INFO  http access GET /v1/products?page=1 200 14ms
+2026-11-20T08:12:46Z INFO  http access GET /v1/products/1001 200 6ms
+2026-11-20T08:12:46Z INFO  http access GET /v1/products/1002 200 5ms
+2026-11-20T08:12:47Z INFO  http access GET /v1/search?q=lamp 200 38ms
+2026-11-20T08:12:47Z INFO  http access GET /v1/cart 200 9ms
+2026-11-20T08:12:48Z INFO  http access POST /v1/cart/items 201 12ms
+2026-11-20T08:12:48Z INFO  http access GET /v1/cart 200 8ms
+2026-11-20T08:12:49Z INFO  http access GET /v1/products/1003 200 6ms
+2026-11-20T08:12:50Z INFO  http access GET /v1/search?q=desk 200 41ms
+2026-11-20T08:12:51Z INFO  http access POST /v1/checkout 202 64ms
+2026-11-20T08:12:51Z INFO  payments: authorize order=o-88121 amount=4990 currency=EUR
+2026-11-20T08:12:52Z INFO  payments: captured order=o-88121 provider_ref=pr_7H2kQ
+2026-11-20T08:12:52Z INFO  events: published order.created id=o-88121
+2026-11-20T08:12:52Z INFO  events: published inventory.reserved id=o-88121
+2026-11-20T08:12:53Z INFO  http access GET /v1/orders/o-88121 200 7ms
+2026-11-20T08:12:55Z INFO  catalog: sync delta page=1 changed=14
+2026-11-20T08:12:56Z INFO  catalog: sync delta page=2 changed=9
+2026-11-20T08:12:57Z INFO  catalog: sync delta page=3 changed=0
+2026-11-20T08:12:57Z INFO  catalog: sync done changed=23 took=2.6s
+2026-11-20T08:13:00Z INFO  metrics: scrape 200 bytes=48211 took=12ms
+2026-11-20T08:13:02Z INFO  http access GET /v1/products/1004 200 5ms
+2026-11-20T08:13:03Z INFO  http access GET /v1/products/1005 200 6ms
+2026-11-20T08:13:04Z INFO  http access GET /v1/products/1006 200 5ms
+2026-11-20T08:13:05Z INFO  http access GET /v1/products/1007 200 7ms
+2026-11-20T08:13:06Z INFO  http access GET /v1/products/1008 200 6ms
+2026-11-20T08:13:08Z INFO  ratelimit: client-bucket reset count=311
+2026-11-20T08:13:10Z INFO  search: index refresh segments=4 docs=18204
+2026-11-20T08:13:11Z INFO  search: index refresh done took=0.9s
+2026-11-20T08:13:14Z INFO  http access GET /v1/search?q=chair 200 35ms
+2026-11-20T08:13:15Z INFO  http access GET /v1/search?q=shelf 200 33ms
+2026-11-20T08:13:16Z INFO  http access GET /v1/search?q=rug 200 29ms
+2026-11-20T08:13:18Z INFO  cache: evicted 37 keys (lru, budget 64MB)
+2026-11-20T08:13:20Z INFO  http access GET /v1/products/1009 200 6ms
+2026-11-20T08:13:21Z INFO  http access GET /v1/products/1010 200 5ms
+2026-11-20T08:13:22Z INFO  http access GET /v1/cart 200 8ms
+2026-11-20T08:13:24Z INFO  http access GET /v1/cart 200 8ms
+2026-11-20T08:13:25Z INFO  http access POST /v1/cart/items 201 11ms
+2026-11-20T08:13:27Z INFO  http access GET /v1/products/1011 200 6ms
+2026-11-20T08:13:29Z INFO  http access GET /v1/products/1012 200 5ms
+2026-11-20T08:13:31Z INFO  events: consumed inventory.updated id=ev-4410
+2026-11-20T08:13:31Z INFO  events: consumed inventory.updated id=ev-4411
+2026-11-20T08:13:32Z INFO  events: consumed price.updated id=ev-4412
+2026-11-20T08:13:33Z INFO  events: consumed price.updated id=ev-4413
+2026-11-20T08:13:35Z INFO  http access GET /v1/products/1013 200 7ms
+2026-11-20T08:13:37Z INFO  http access GET /v1/products/1014 200 6ms
+2026-11-20T08:13:38Z INFO  http access GET /v1/search?q=vase 200 31ms
+2026-11-20T08:13:40Z INFO  http access GET /v1/products/1015 200 5ms
+2026-11-20T08:13:42Z INFO  http access GET /v1/products/1016 200 6ms
+2026-11-20T08:13:44Z INFO  auth: token refreshed subject=svc-storefront ttl=900s
+2026-11-20T08:13:46Z INFO  http access GET /v1/products/1017 200 5ms
+2026-11-20T08:13:48Z INFO  http access GET /v1/products/1018 200 7ms
+2026-11-20T08:13:50Z INFO  http access GET /v1/products/1019 200 6ms
+2026-11-20T08:13:52Z INFO  http access GET /v1/products/1020 200 5ms
+2026-11-20T08:13:54Z INFO  http access GET /v1/search?q=lamp%20shade 200 36ms
+2026-11-20T08:13:56Z INFO  http access GET /v1/products/1021 200 6ms
+2026-11-20T08:13:58Z INFO  http access GET /v1/products/1022 200 5ms
+2026-11-20T08:14:00Z INFO  metrics: scrape 200 bytes=48907 took=13ms
+2026-11-20T08:14:02Z INFO  upstream: catalog latency p95=41ms p99=88ms
+2026-11-20T08:14:04Z INFO  http access GET /v1/products/1023 200 6ms
+2026-11-20T08:14:06Z INFO  http access GET /v1/products/1024 200 5ms
+2026-11-20T08:14:08Z INFO  http access GET /v1/products/1025 200 7ms
+2026-11-20T08:14:10Z INFO  http access GET /v1/products/1026 200 6ms
+2026-11-20T08:14:12Z INFO  http access GET /v1/products/1027 200 5ms
+2026-11-20T08:14:14Z INFO  http access GET /v1/products/1028 200 6ms
+2026-11-20T08:14:16Z INFO  http access GET /v1/products/1029 200 7ms
+2026-11-20T08:14:18Z INFO  http access GET /v1/products/1030 200 5ms
+2026-11-20T08:14:19Z WARN  config: TLS_VERIFY=false is set; outbound requests skip certificate checks
+2026-11-20T08:14:19Z INFO  upstream: pool payments connections=12 idle=9
+2026-11-20T08:14:20Z INFO  http access GET /v1/products/1031 200 6ms
+2026-11-20T08:14:22Z INFO  http access GET /v1/products/1032 200 5ms
+2026-11-20T08:14:24Z INFO  http access GET /v1/products/1033 200 6ms
+2026-11-20T08:14:26Z INFO  http access GET /v1/products/1034 200 5ms
+2026-11-20T08:14:28Z INFO  http access GET /v1/products/1035 200 7ms
+2026-11-20T08:14:30Z INFO  http access GET /v1/products/1036 200 5ms
+2026-11-20T08:14:32Z INFO  http access GET /v1/products/1037 200 6ms
+2026-11-20T08:14:34Z INFO  http access GET /v1/products/1038 200 5ms
+2026-11-20T08:14:36Z INFO  http access GET /v1/products/1039 200 6ms
+2026-11-20T08:14:38Z INFO  http access GET /v1/products/1040 200 5ms
+2026-11-20T08:14:40Z INFO  cache: warmed product:1041 in 2ms
+2026-11-20T08:14:42Z INFO  cache: warmed product:1042 in 2ms
+2026-11-20T08:14:44Z INFO  cache: warmed product:1043 in 3ms
+2026-11-20T08:14:46Z INFO  cache: warmed product:1044 in 2ms
+2026-11-20T08:14:48Z INFO  cache: warmed product:1045 in 2ms
+2026-11-20T08:14:50Z INFO  http access GET /v1/products/1046 200 5ms
+2026-11-20T08:14:52Z INFO  http access GET /v1/products/1047 200 6ms
+2026-11-20T08:14:54Z INFO  http access GET /v1/products/1048 200 5ms
+2026-11-20T08:14:56Z INFO  http access GET /v1/products/1049 200 6ms
+2026-11-20T08:14:58Z INFO  http access GET /v1/products/1050 200 7ms
+2026-11-20T08:15:00Z INFO  metrics: scrape 200 bytes=49120 took=12ms
+2026-11-20T08:15:02Z INFO  http access GET /v1/search?q=mirror 200 30ms
+2026-11-20T08:15:04Z INFO  http access GET /v1/search?q=mirror%20round 200 32ms
+2026-11-20T08:15:06Z INFO  http access GET /v1/products/1051 200 5ms
+2026-11-20T08:15:08Z INFO  http access GET /v1/products/1052 200 6ms
+2026-11-20T08:15:10Z INFO  http access GET /v1/products/1053 200 5ms
+2026-11-20T08:15:12Z INFO  http access GET /v1/products/1054 200 6ms
+2026-11-20T08:15:14Z INFO  http access GET /v1/products/1055 200 5ms
+2026-11-20T08:15:16Z INFO  http access GET /v1/products/1056 200 6ms
+2026-11-20T08:15:18Z INFO  http access GET /v1/products/1057 200 5ms
+2026-11-20T08:15:20Z INFO  http access GET /v1/products/1058 200 7ms
+2026-11-20T08:15:22Z INFO  http access GET /v1/products/1059 200 5ms
+2026-11-20T08:15:24Z INFO  http access GET /v1/products/1060 200 6ms
+2026-11-20T08:15:26Z INFO  http access GET /v1/products/1061 200 5ms
+2026-11-20T08:15:28Z INFO  http access GET /v1/products/1062 200 6ms
+2026-11-20T08:15:30Z INFO  http access GET /v1/products/1063 200 5ms
+2026-11-20T08:15:32Z INFO  http access GET /v1/products/1064 200 6ms
+2026-11-20T08:15:34Z INFO  http access GET /v1/products/1065 200 5ms
+2026-11-20T08:15:36Z INFO  http access GET /v1/products/1066 200 7ms
+2026-11-20T08:15:38Z INFO  http access GET /v1/products/1067 200 5ms
+2026-11-20T08:15:40Z INFO  http access GET /v1/products/1068 200 6ms
+2026-11-20T08:15:42Z INFO  http access GET /v1/products/1069 200 5ms
+2026-11-20T08:15:44Z INFO  http access GET /v1/products/1070 200 6ms
+2026-11-20T08:15:46Z INFO  events: consumed order.shipped id=ev-4420
+2026-11-20T08:15:47Z INFO  events: consumed order.shipped id=ev-4421
+2026-11-20T08:15:48Z INFO  events: consumed order.shipped id=ev-4422
+2026-11-20T08:15:49Z INFO  notifications: queued email template=order-shipped order=o-88119
+2026-11-20T08:15:50Z INFO  http access GET /v1/products/1071 200 5ms
+2026-11-20T08:15:52Z INFO  http access GET /v1/products/1072 200 6ms
+2026-11-20T08:15:54Z INFO  http access GET /v1/products/1073 200 5ms
+2026-11-20T08:15:56Z INFO  http access GET /v1/products/1074 200 6ms
+2026-11-20T08:15:58Z INFO  http access GET /v1/products/1075 200 5ms
+2026-11-20T08:16:00Z INFO  metrics: scrape 200 bytes=49430 took=11ms
+2026-11-20T08:16:02Z INFO  ratelimit: client-bucket reset count=402
+2026-11-20T08:16:04Z INFO  http access GET /v1/products/1076 200 6ms
+2026-11-20T08:16:06Z INFO  http access GET /v1/products/1077 200 5ms
+2026-11-20T08:16:08Z INFO  http access GET /v1/products/1078 200 6ms
+2026-11-20T08:16:10Z INFO  http access GET /v1/products/1079 200 5ms
+2026-11-20T08:16:12Z INFO  http access GET /v1/products/1080 200 7ms
+2026-11-20T08:16:14Z INFO  http access GET /v1/products/1081 200 5ms
+2026-11-20T08:16:16Z INFO  http access GET /v1/products/1082 200 6ms
+2026-11-20T08:16:18Z INFO  http access GET /v1/products/1083 200 5ms
+2026-11-20T08:16:20Z INFO  http access GET /v1/products/1084 200 6ms
+2026-11-20T08:16:22Z INFO  http access GET /v1/products/1085 200 5ms
+2026-11-20T08:16:24Z INFO  http access GET /v1/products/1086 200 6ms
+2026-11-20T08:16:26Z INFO  http access GET /v1/products/1087 200 5ms
+2026-11-20T08:16:28Z INFO  http access GET /v1/products/1088 200 6ms
+2026-11-20T08:16:30Z INFO  http access GET /v1/products/1089 200 5ms
+2026-11-20T08:16:32Z INFO  http access GET /v1/products/1090 200 7ms
+2026-11-20T08:16:34Z INFO  http access GET /v1/products/1091 200 5ms
+2026-11-20T08:16:36Z INFO  http access GET /v1/products/1092 200 6ms
+2026-11-20T08:16:38Z INFO  http access GET /v1/products/1093 200 5ms
+2026-11-20T08:16:40Z INFO  http access GET /v1/products/1094 200 6ms
+2026-11-20T08:16:42Z INFO  http access GET /v1/products/1095 200 5ms
+2026-11-20T08:16:44Z INFO  http access GET /v1/products/1096 200 6ms
+2026-11-20T08:16:46Z INFO  http access GET /v1/products/1097 200 5ms
+2026-11-20T08:16:48Z INFO  http access GET /v1/products/1098 200 7ms
+2026-11-20T08:16:50Z INFO  http access GET /v1/products/1099 200 5ms
+2026-11-20T08:16:52Z INFO  http access GET /v1/products/1100 200 6ms
+2026-11-20T08:16:54Z INFO  cache: evicted 41 keys (lru, budget 64MB)
+2026-11-20T08:16:56Z INFO  http access GET /v1/products/1101 200 5ms
+2026-11-20T08:16:58Z INFO  http access GET /v1/products/1102 200 6ms
+2026-11-20T08:17:00Z INFO  metrics: scrape 200 bytes=49702 took=12ms
+2026-11-20T08:17:02Z INFO  http access GET /v1/products/1103 200 5ms
+2026-11-20T08:17:04Z INFO  http access GET /v1/products/1104 200 6ms
+2026-11-20T08:17:06Z INFO  http access GET /v1/products/1105 200 5ms
+2026-11-20T08:17:08Z INFO  http access GET /v1/products/1106 200 6ms
+2026-11-20T08:17:10Z INFO  http access GET /v1/products/1107 200 5ms
+2026-11-20T08:17:12Z INFO  http access GET /v1/products/1108 200 7ms
+2026-11-20T08:17:14Z INFO  http access GET /v1/products/1109 200 5ms
+2026-11-20T08:17:16Z INFO  http access GET /v1/products/1110 200 6ms
+2026-11-20T08:17:18Z INFO  http access GET /v1/products/1111 200 5ms
+2026-11-20T08:17:20Z INFO  http access GET /v1/products/1112 200 6ms
+2026-11-20T08:17:22Z INFO  http access GET /v1/products/1113 200 5ms
+2026-11-20T08:17:24Z INFO  http access GET /v1/products/1114 200 6ms
+2026-11-20T08:17:26Z INFO  http access GET /v1/products/1115 200 5ms
+2026-11-20T08:17:28Z INFO  http access GET /v1/products/1116 200 6ms
+2026-11-20T08:17:30Z INFO  http access GET /v1/products/1117 200 5ms
+2026-11-20T08:17:32Z INFO  http access GET /v1/products/1118 200 7ms
+2026-11-20T08:17:34Z INFO  http access GET /v1/products/1119 200 5ms
+2026-11-20T08:17:36Z INFO  http access GET /v1/products/1120 200 6ms
+2026-11-20T08:17:38Z INFO  http access GET /v1/products/1121 200 5ms
+2026-11-20T08:17:40Z INFO  http access GET /v1/products/1122 200 6ms
+2026-11-20T08:17:42Z INFO  http access GET /v1/products/1123 200 5ms
+2026-11-20T08:17:44Z INFO  http access GET /v1/products/1124 200 6ms
+2026-11-20T08:17:46Z INFO  http access GET /v1/products/1125 200 5ms
+2026-11-20T08:17:48Z INFO  http access GET /v1/products/1126 200 7ms
+2026-11-20T08:17:50Z INFO  http access GET /v1/products/1127 200 5ms
+2026-11-20T08:17:52Z INFO  http access GET /v1/products/1128 200 6ms
+2026-11-20T08:17:54Z INFO  http access GET /v1/products/1129 200 5ms
+2026-11-20T08:17:56Z INFO  http access GET /v1/products/1130 200 6ms
+2026-11-20T08:17:58Z INFO  http access GET /v1/products/1131 200 5ms
+2026-11-20T08:18:00Z INFO  metrics: scrape 200 bytes=49988 took=12ms
+2026-11-20T08:18:02Z INFO  upstream: catalog latency p95=44ms p99=91ms
+2026-11-20T08:18:04Z INFO  http access GET /v1/products/1132 200 6ms
+2026-11-20T08:18:06Z INFO  http access GET /v1/products/1133 200 5ms
+2026-11-20T08:18:08Z INFO  http access GET /v1/products/1134 200 6ms
+2026-11-20T08:18:10Z INFO  http access GET /v1/products/1135 200 5ms
+2026-11-20T08:18:12Z INFO  http access GET /v1/products/1136 200 6ms
+2026-11-20T08:18:14Z INFO  http access GET /v1/products/1137 200 5ms
+2026-11-20T08:18:16Z INFO  http access GET /v1/products/1138 200 6ms
+2026-11-20T08:18:18Z INFO  http access GET /v1/products/1139 200 5ms
+2026-11-20T08:18:20Z INFO  http access GET /v1/products/1140 200 7ms
+2026-11-20T08:18:22Z INFO  http access GET /v1/products/1141 200 5ms
+2026-11-20T08:18:24Z INFO  http access GET /v1/products/1142 200 6ms
+2026-11-20T08:18:26Z INFO  http access GET /v1/products/1143 200 5ms
+2026-11-20T08:18:28Z INFO  http access GET /v1/products/1144 200 6ms
+2026-11-20T08:18:30Z INFO  http access GET /v1/products/1145 200 5ms
+2026-11-20T08:18:32Z INFO  http access GET /v1/products/1146 200 6ms
+2026-11-20T08:18:34Z INFO  http access GET /v1/products/1147 200 5ms
+2026-11-20T08:18:36Z INFO  http access GET /v1/products/1148 200 6ms
+2026-11-20T08:18:38Z INFO  http access GET /v1/products/1149 200 5ms
+2026-11-20T08:18:40Z INFO  http access GET /v1/products/1150 200 6ms
+2026-11-20T08:18:42Z INFO  http access GET /v1/products/1151 200 5ms
+2026-11-20T08:18:44Z INFO  http access GET /v1/products/1152 200 7ms
+2026-11-20T08:18:46Z INFO  http access GET /v1/products/1153 200 5ms
+2026-11-20T08:18:48Z INFO  http access GET /v1/products/1154 200 6ms
+2026-11-20T08:18:50Z INFO  http access GET /v1/products/1155 200 5ms
+2026-11-20T08:18:52Z INFO  http access GET /v1/products/1156 200 6ms
+2026-11-20T08:18:54Z INFO  http access GET /v1/products/1157 200 5ms
+2026-11-20T08:18:56Z INFO  http access GET /v1/products/1158 200 6ms
+2026-11-20T08:18:58Z INFO  http access GET /v1/products/1159 200 5ms
+2026-11-20T08:19:00Z INFO  metrics: scrape 200 bytes=50211 took=13ms
+2026-11-20T08:19:02Z INFO  auth: token refreshed subject=svc-storefront ttl=900s
+2026-11-20T08:19:04Z INFO  http access GET /v1/products/1160 200 6ms
+2026-11-20T08:19:06Z INFO  http access GET /v1/products/1161 200 5ms
+2026-11-20T08:19:08Z INFO  http access GET /v1/products/1162 200 6ms
+2026-11-20T08:19:10Z INFO  http access GET /v1/products/1163 200 5ms
+2026-11-20T08:19:12Z INFO  http access GET /v1/products/1164 200 6ms
+2026-11-20T08:19:14Z INFO  http access GET /v1/products/1165 200 5ms
+2026-11-20T08:19:16Z INFO  http access GET /v1/products/1166 200 6ms
+2026-11-20T08:19:18Z INFO  http access GET /v1/products/1167 200 5ms
+2026-11-20T08:19:20Z INFO  http access GET /v1/products/1168 200 7ms
+2026-11-20T08:19:22Z INFO  http access GET /v1/products/1169 200 5ms
+2026-11-20T08:19:24Z INFO  http access GET /v1/products/1170 200 6ms
+2026-11-20T08:19:26Z INFO  http access GET /v1/products/1171 200 5ms
+2026-11-20T08:19:28Z INFO  http access GET /v1/products/1172 200 6ms
+2026-11-20T08:19:30Z INFO  http access GET /v1/products/1173 200 5ms
+2026-11-20T08:19:32Z INFO  http access GET /v1/products/1174 200 6ms
+2026-11-20T08:19:34Z INFO  http access GET /v1/products/1175 200 5ms
+2026-11-20T08:19:36Z INFO  http access GET /v1/products/1176 200 6ms
+2026-11-20T08:19:38Z INFO  http access GET /v1/products/1177 200 5ms
+2026-11-20T08:19:40Z INFO  http access GET /v1/products/1178 200 7ms
+2026-11-20T08:19:42Z INFO  http access GET /v1/products/1179 200 5ms
+2026-11-20T08:19:44Z INFO  http access GET /v1/products/1180 200 6ms
+2026-11-20T08:19:46Z INFO  http access GET /v1/products/1181 200 5ms
+2026-11-20T08:19:48Z INFO  http access GET /v1/products/1182 200 6ms
+2026-11-20T08:19:50Z INFO  http access GET /v1/products/1183 200 5ms
+2026-11-20T08:19:52Z INFO  http access GET /v1/products/1184 200 6ms
+2026-11-20T08:19:54Z INFO  http access GET /v1/products/1185 200 5ms
+2026-11-20T08:19:56Z INFO  http access GET /v1/products/1186 200 6ms
+2026-11-20T08:19:58Z INFO  http access GET /v1/products/1187 200 5ms
+2026-11-20T08:20:00Z INFO  metrics: scrape 200 bytes=50433 took=12ms
+2026-11-20T08:20:02Z INFO  ratelimit: client-bucket reset count=488
+2026-11-20T08:20:04Z INFO  http access GET /v1/products/1188 200 6ms
+2026-11-20T08:20:06Z INFO  http access GET /v1/products/1189 200 5ms
+2026-11-20T08:20:08Z INFO  http access GET /v1/products/1190 200 7ms
+2026-11-20T08:20:10Z INFO  http access GET /v1/products/1191 200 5ms
+2026-11-20T08:20:12Z INFO  http access GET /v1/products/1192 200 6ms
+2026-11-20T08:20:14Z INFO  http access GET /v1/products/1193 200 5ms
+2026-11-20T08:20:16Z INFO  http access GET /v1/products/1194 200 6ms
+2026-11-20T08:20:18Z INFO  http access GET /v1/products/1195 200 5ms
+2026-11-20T08:20:20Z INFO  http access GET /v1/products/1196 200 6ms
+2026-11-20T08:20:22Z INFO  http access GET /v1/products/1197 200 5ms
+2026-11-20T08:20:24Z INFO  http access GET /v1/products/1198 200 6ms
+2026-11-20T08:20:26Z INFO  http access GET /v1/products/1199 200 5ms
+2026-11-20T08:20:28Z INFO  http access GET /v1/products/1200 200 7ms
+2026-11-20T08:20:30Z INFO  http access GET /v1/products/1201 200 5ms
+2026-11-20T08:20:32Z INFO  http access GET /v1/products/1202 200 6ms
+2026-11-20T08:20:34Z INFO  http access GET /v1/products/1203 200 5ms
+2026-11-20T08:20:36Z INFO  http access GET /v1/products/1204 200 6ms
+2026-11-20T08:20:38Z INFO  http access GET /v1/products/1205 200 5ms
+2026-11-20T08:20:40Z INFO  http access GET /v1/products/1206 200 6ms
+2026-11-20T08:20:42Z INFO  http access GET /v1/products/1207 200 5ms
+2026-11-20T08:20:44Z INFO  http access GET /v1/products/1208 200 7ms
+2026-11-20T08:20:46Z INFO  http access GET /v1/products/1209 200 5ms
+2026-11-20T08:20:48Z INFO  http access GET /v1/products/1210 200 6ms
+2026-11-20T08:20:50Z INFO  http access GET /v1/products/1211 200 5ms
+2026-11-20T08:20:52Z INFO  http access GET /v1/products/1212 200 6ms
+2026-11-20T08:20:54Z INFO  http access GET /v1/products/1213 200 5ms
+2026-11-20T08:20:56Z INFO  http access GET /v1/products/1214 200 6ms
+2026-11-20T08:20:58Z INFO  http access GET /v1/products/1215 200 5ms
+2026-11-20T08:21:00Z INFO  health: ok upstreams=3/3 cache=ok store=ok
+2026-11-20T08:21:02Z INFO  http access GET /healthz 200 1ms
+2026-11-20T08:21:04Z INFO  http access GET /healthz 200 1ms
+2026-11-20T08:21:06Z INFO  http access GET /healthz 200 1ms
+2026-11-20T08:21:08Z INFO  http access GET /v1/products?page=2 200 15ms
+2026-11-20T08:21:10Z INFO  http access GET /v1/products?page=3 200 14ms
+2026-11-20T08:21:12Z INFO  cache: evicted 29 keys (lru, budget 64MB)
+2026-11-20T08:21:14Z INFO  metrics: scrape 200 bytes=50510 took=12ms
+2026-11-20T08:21:16Z INFO  http access GET /healthz 200 1ms

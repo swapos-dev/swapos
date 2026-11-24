@@ -1,0 +1,7 @@
+# docker buildx (BuildKit) fails at step 4/7 RUN npm ci with an integrity error.
+#8 [build 4/7] RUN npm ci
+npm ERR! code EINTEGRITY
+npm ERR! integrity checksum failed for @example.org/ui-kit@3.1.0
+#8 ERROR: process "/bin/sh -c npm ci" did not complete successfully: exit code: 1
+ERROR: failed to solve: process "/bin/sh -c npm ci" did not complete successfully: exit code: 1
+Dockerfile:9

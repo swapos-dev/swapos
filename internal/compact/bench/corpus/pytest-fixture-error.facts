@@ -1,0 +1,5 @@
+# pytest -v: one ERROR at setup (missing fixture) among 85 passing tests.
+ERROR tests/test_billing.py::test_invoice_total - fixture 'db_session' not found
+E       fixture 'db_session' not found
+tests/test_billing.py:12: in test_invoice_total
+==== 1 error, 85 passed, 2 skipped in 12.40s ====

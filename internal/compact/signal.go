@@ -10,7 +10,8 @@ var exitRe = regexp.MustCompile(`exit(?:ed)?(?: with)?(?: status| code)[ :=]*-?[
 //
 // A line is a signal when, ignoring case, it contains one of: error, fail
 // (so also failed, failure, "--- FAIL", "FAIL\t"), panic, fatal, exception,
-// traceback, assert, segfault, "segmentation fault", non-zero; when it reports
+// traceback, assert, segfault, "segmentation fault", non-zero, warn (so also
+// warning; the SWAPOS-44 gate showed the cap dropping a WARN that mattered); when it reports
 // an exit status or exit code other than 0; when it starts with the pytest
 // "E   " prefix; or when it begins with a compiler location "file.ext:LINE:COL:".
 func IsSignal(line string) bool {
@@ -48,6 +49,10 @@ func IsSignal(line string) bool {
 			}
 		case 'n':
 			if foldPrefix(line[i:], "non-zero") {
+				return true
+			}
+		case 'w':
+			if foldPrefix(line[i:], "warn") {
 				return true
 			}
 		}

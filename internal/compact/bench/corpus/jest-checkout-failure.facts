@@ -1,0 +1,7 @@
+# jest: one failing test in CheckoutPage among 62; the assertion and the summary must survive.
+FAIL src/pages/CheckoutPage.test.tsx
+● Checkout page › applies coupon once
+Expected: 900
+Received: 1000
+src/pages/CheckoutPage.test.tsx:74:47
+Tests:       1 failed, 61 passed, 62 total

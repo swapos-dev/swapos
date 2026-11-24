@@ -1,0 +1,7 @@
+# npm ci/install with 70 registry fetch lines and deprecation warnings, then an ERESOLVE failure.
+npm ERR! code ERESOLVE
+npm ERR! While resolving: admin-dashboard@1.4.0
+npm ERR! Found: react@17.0.2
+npm ERR! peer react@"^18.2.0" from @example.org/ui-kit@3.1.0
+npm ERR! Conflicting peer dependency: react@18.3.1
+npm ERR! this command with --force or --legacy-peer-deps

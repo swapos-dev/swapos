@@ -1,0 +1,93 @@
+npm WARN config production Use `--omit=dev` instead.
+npm http fetch GET 200 https://registry.example.org/@babel%2fcore 142ms (cache revalidated)
+npm http fetch GET 200 https://registry.example.org/@babel%2fgenerator 97ms (cache revalidated)
+npm http fetch GET 200 https://registry.example.org/@babel%2fparser 88ms (cache revalidated)
+npm http fetch GET 200 https://registry.example.org/@babel%2ftypes 91ms (cache revalidated)
+npm http fetch GET 200 https://registry.example.org/@emotion%2freact 110ms (cache revalidated)
+npm http fetch GET 200 https://registry.example.org/@emotion%2fstyled 102ms (cache revalidated)
+npm http fetch GET 200 https://registry.example.org/@emotion%2fcache 120ms (cache revalidated)
+npm http fetch GET 200 https://registry.example.org/@emotion%2fserialize 99ms (cache revalidated)
+npm http fetch GET 200 https://registry.example.org/@emotion%2futils 93ms (cache revalidated)
+npm http fetch GET 200 https://registry.example.org/@example.org%2fui-kit 201ms
+npm http fetch GET 200 https://registry.example.org/@example.org%2ftokens 77ms
+npm http fetch GET 200 https://registry.example.org/@example.org%2ficons 143ms
+npm http fetch GET 200 https://registry.example.org/@example.org%2fhooks 66ms
+npm http fetch GET 200 https://registry.example.org/left-pad 54ms
+npm http fetch GET 200 https://registry.example.org/lodash 61ms
+npm http fetch GET 200 https://registry.example.org/moment 73ms
+npm http fetch GET 200 https://registry.example.org/react 58ms
+npm http fetch GET 200 https://registry.example.org/react-dom 64ms
+npm http fetch GET 200 https://registry.example.org/react-router-dom 69ms
+npm http fetch GET 200 https://registry.example.org/recharts 82ms
+npm http fetch GET 200 https://registry.example.org/redux 51ms
+npm http fetch GET 200 https://registry.example.org/zod 47ms
+npm WARN deprecated core-js@2.6.12: core-js@<3.23.3 is no longer maintained and not recommended for usage due to the number of issues. Because of the V8 engine whims, feature detection in old core-js versions could cause a slowdown up to 100x even if nothing is broken. Please, upgrade your dependencies to the actual version of core-js.
+npm WARN deprecated request@2.88.2: request has been deprecated, see https://github.com/request/request/issues/3142
+npm WARN deprecated querystring@0.2.0: The querystring API is considered Legacy. new code should use the URLSearchParams API instead.
+npm WARN deprecated uuid@3.4.0: Please upgrade to version 7 or higher. Older versions may use Math.random() in certain circumstances, which is known to be insecure.
+npm WARN deprecated eslint@7.32.0: This version is no longer supported. Please see https://eslint.org/version-support for other options.
+npm http fetch GET 200 https://registry.example.org/react-scripts 133ms
+npm http fetch GET 200 https://registry.example.org/typescript 71ms
+npm http fetch GET 200 https://registry.example.org/vite 79ms
+npm http fetch GET 200 https://registry.example.org/vitest 84ms
+npm http fetch GET 200 https://registry.example.org/@testing-library%2freact 90ms
+npm http fetch GET 200 https://registry.example.org/@testing-library%2fjest-dom 88ms
+npm http fetch GET 200 https://registry.example.org/@testing-library%2fuser-event 92ms
+npm http fetch GET 200 https://registry.example.org/tailwindcss 102ms
+npm http fetch GET 200 https://registry.example.org/postcss 67ms
+npm http fetch GET 200 https://registry.example.org/autoprefixer 59ms
+npm http fetch GET 200 https://registry.example.org/prettier 63ms
+npm http fetch GET 200 https://registry.example.org/eslint 92ms
+npm http fetch GET 200 https://registry.example.org/eslint-plugin-react 71ms
+npm http fetch GET 200 https://registry.example.org/eslint-plugin-react-hooks 68ms
+npm http fetch GET 200 https://registry.example.org/eslint-plugin-jsx-a11y 74ms
+npm http fetch GET 200 https://registry.example.org/@typescript-eslint%2feslint-plugin 105ms
+npm http fetch GET 200 https://registry.example.org/@typescript-eslint%2fparser 98ms
+npm http fetch GET 200 https://registry.example.org/i18next 56ms
+npm http fetch GET 200 https://registry.example.org/react-i18next 60ms
+npm http fetch GET 200 https://registry.example.org/date-fns 65ms
+npm http fetch GET 200 https://registry.example.org/axios 53ms
+npm http fetch GET 200 https://registry.example.org/swr 57ms
+npm http fetch GET 200 https://registry.example.org/framer-motion 129ms
+npm http fetch GET 200 https://registry.example.org/react-hook-form 72ms
+npm http fetch GET 200 https://registry.example.org/@hookform%2fresolvers 69ms
+npm http fetch GET 200 https://registry.example.org/chart.js 96ms
+npm http fetch GET 200 https://registry.example.org/react-chartjs-2 83ms
+npm http fetch GET 200 https://registry.example.org/react-helmet-async 79ms
+npm http fetch GET 200 https://registry.example.org/@sentry%2freact 117ms
+npm http fetch GET 200 https://registry.example.org/@sentry%2fbrowser 112ms
+npm http fetch GET 200 https://registry.example.org/react-query 76ms
+npm http fetch GET 200 https://registry.example.org/@tanstack%2freact-query 85ms
+npm http fetch GET 200 https://registry.example.org/@tanstack%2fquery-core 81ms
+npm http fetch GET 200 https://registry.example.org/@mui%2fmaterial 150ms
+npm http fetch GET 200 https://registry.example.org/@mui%2ficons-material 138ms
+npm http fetch GET 200 https://registry.example.org/@mui%2fsystem 120ms
+npm http fetch GET 200 https://registry.example.org/@mui%2fstyles 115ms
+npm http fetch GET 200 https://registry.example.org/@mui%2futils 105ms
+npm ERR! code ERESOLVE
+npm ERR! ERESOLVE unable to resolve dependency tree
+npm ERR!
+npm ERR! While resolving: admin-dashboard@1.4.0
+npm ERR! Found: react@17.0.2
+npm ERR! node_modules/react
+npm ERR!   react@"17.0.2" from the root project
+npm ERR!   react@"^17.0.2" from react-router-dom@6.22.3
+npm ERR!
+npm ERR! Could not resolve dependency:
+npm ERR! peer react@"^18.2.0" from @example.org/ui-kit@3.1.0
+npm ERR! node_modules/@example.org/ui-kit
+npm ERR!   @example.org/ui-kit@"3.1.0" from the root project
+npm ERR!
+npm ERR! Conflicting peer dependency: react@18.3.1
+npm ERR! node_modules/react
+npm ERR!   peer react@"^18.2.0" from @example.org/ui-kit@3.1.0
+npm ERR!   node_modules/@example.org/ui-kit
+npm ERR!     @example.org/ui-kit@"3.1.0" from the root project
+npm ERR!
+npm ERR! Fix the upstream dependency conflict, or retry
+npm ERR! this command with --force or --legacy-peer-deps
+npm ERR! to accept an incorrect (and potentially broken) dependency resolution.
+npm ERR!
+npm ERR! For a full report see:
+npm ERR! /home/build/.npm/_logs/2026-11-20T09_12_44_118Z-eresolve-report.txt
+npm ERR! A complete log of this run can be found in: /home/build/.npm/_logs/2026-11-20T09_12_44_118Z-debug-0.log

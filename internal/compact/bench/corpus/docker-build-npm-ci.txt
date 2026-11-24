@@ -1,0 +1,74 @@
+#0 building with "default" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 774B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/node:20.11-alpine
+#2 DONE 1.3s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [build 1/7] FROM docker.io/library/node:20.11-alpine@sha256:0a1c4f9d6e3b2c8a7f5e1d4b9c0a3f2e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a
+#4 resolve docker.io/library/node:20.11-alpine@sha256:0a1c4f9d6e3b2c8a7f5e1d4b9c0a3f2e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a 0.0s done
+#4 DONE 0.0s
+
+#5 [internal] load build context
+#5 transferring context: 418.22kB 0.1s done
+#5 DONE 0.1s
+
+#6 [build 2/7] WORKDIR /app
+#6 CACHED
+
+#7 [build 3/7] COPY package.json package-lock.json ./
+#7 DONE 0.0s
+
+#8 [build 4/7] RUN npm ci
+#8 0.611 npm WARN config production Use `--omit=dev` instead.
+#8 0.812 npm http fetch GET 200 https://registry.example.org/@example.org%2fui-kit 201ms
+#8 0.934 npm http fetch GET 200 https://registry.example.org/react 58ms
+#8 1.021 npm http fetch GET 200 https://registry.example.org/react-dom 64ms
+#8 1.107 npm http fetch GET 200 https://registry.example.org/react-router-dom 69ms
+#8 1.233 npm http fetch GET 200 https://registry.example.org/recharts 82ms
+#8 1.301 npm http fetch GET 200 https://registry.example.org/zod 47ms
+#8 1.388 npm WARN deprecated inflight@1.0.6: This module is not supported, and leaks memory. Do not use it. Check out lru-cache if you want a good and tested way to coalesce async requests by a key value, which is much more comprehensive and powerful.
+#8 1.402 npm WARN deprecated glob@7.2.3: Glob versions prior to v9 are no longer supported
+#8 1.519 npm WARN deprecated @humanwhocodes/config-array@0.11.14: Use @eslint/config-array instead
+#8 1.611 npm WARN deprecated @humanwhocodes/object-schema@2.0.3: Use @eslint/object-schema instead
+#8 1.740 npm WARN deprecated eslint@8.57.0: This version is no longer supported. Please see https://eslint.org/version-support for other options.
+#8 2.118 npm http fetch GET 200 https://registry.example.org/@sentry%2freact 117ms
+#8 2.204 npm http fetch GET 200 https://registry.example.org/@sentry%2fbrowser 112ms
+#8 2.310 npm http fetch GET 200 https://registry.example.org/@tanstack%2freact-query 85ms
+#8 2.402 npm http fetch GET 200 https://registry.example.org/@tanstack%2fquery-core 81ms
+#8 2.511 npm http fetch GET 200 https://registry.example.org/@mui%2fmaterial 150ms
+#8 2.603 npm http fetch GET 200 https://registry.example.org/@mui%2ficons-material 138ms
+#8 2.698 npm http fetch GET 200 https://registry.example.org/@mui%2fsystem 120ms
+#8 2.790 npm http fetch GET 200 https://registry.example.org/@mui%2fstyles 115ms
+#8 2.901 npm http fetch GET 200 https://registry.example.org/@mui%2futils 105ms
+#8 3.044 npm http fetch GET 200 https://registry.example.org/@example.org%2ftokens 77ms
+#8 3.120 npm http fetch GET 200 https://registry.example.org/@example.org%2ficons 143ms
+#8 3.201 npm http fetch GET 200 https://registry.example.org/@example.org%2fhooks 66ms
+#8 3.377 npm ERR! code EINTEGRITY
+#8 3.379 npm ERR! sha512-integrity checksum failed when using sha512: wanted sha512 but got a different digest
+#8 3.381 npm ERR! Verification failed while extracting @example.org/ui-kit@3.1.0:
+#8 3.382 npm ERR! integrity checksum failed for @example.org/ui-kit@3.1.0
+#8 3.385 npm ERR! A complete log of this run can be found in: /root/.npm/_logs/2026-11-20T09_14_02_551Z-debug-0.log
+#8 ERROR: process "/bin/sh -c npm ci" did not complete successfully: exit code: 1
+------
+ > [build 4/7] RUN npm ci:
+3.385 npm ERR! code EINTEGRITY
+3.385 npm ERR! sha512-integrity checksum failed when using sha512: wanted sha512 but got a different digest
+3.387 npm ERR! Verification failed while extracting @example.org/ui-kit@3.1.0:
+3.388 npm ERR! integrity checksum failed for @example.org/ui-kit@3.1.0
+------
+Dockerfile:9
+--------------------
+   7 |     COPY package.json package-lock.json ./
+   8 |
+   9 | >>> RUN npm ci
+  10 |     COPY . .
+  11 |     RUN npm run build
+--------------------
+ERROR: failed to solve: process "/bin/sh -c npm ci" did not complete successfully: exit code: 1

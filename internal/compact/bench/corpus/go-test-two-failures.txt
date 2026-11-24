@@ -1,0 +1,168 @@
+go: downloading github.com/stretchr/testify v1.9.0
+go: downloading gopkg.in/yaml.v3 v3.0.1
+=== RUN   TestEncodeFrame
+--- PASS: TestEncodeFrame (0.00s)
+=== RUN   TestEncodeFrameEmptyPayload
+--- PASS: TestEncodeFrameEmptyPayload (0.00s)
+=== RUN   TestEncodeFrameMaxLen
+--- PASS: TestEncodeFrameMaxLen (0.00s)
+=== RUN   TestDecodeFrame
+--- PASS: TestDecodeFrame (0.00s)
+=== RUN   TestDecodeFrameTruncated
+--- PASS: TestDecodeFrameTruncated (0.00s)
+=== RUN   TestDecodeFrameBadMagic
+--- PASS: TestDecodeFrameBadMagic (0.00s)
+=== RUN   TestDecodeFrameVersion
+--- PASS: TestDecodeFrameVersion (0.00s)
+=== RUN   TestDecodeFrameChecksum
+--- PASS: TestDecodeFrameChecksum (0.00s)
+=== RUN   TestDecodeFrameChecksumMismatch
+--- PASS: TestDecodeFrameChecksumMismatch (0.00s)
+=== RUN   TestDecodeFrameTrailingBytes
+--- PASS: TestDecodeFrameTrailingBytes (0.00s)
+=== RUN   TestReadHeaderLine
+--- PASS: TestReadHeaderLine (0.00s)
+=== RUN   TestReadHeaderLineCRLF
+--- PASS: TestReadHeaderLineCRLF (0.00s)
+=== RUN   TestReadHeaderLineTooLong
+--- PASS: TestReadHeaderLineTooLong (0.00s)
+=== RUN   TestReadHeaderLineEOF
+--- PASS: TestReadHeaderLineEOF (0.00s)
+=== RUN   TestParseHeaderContentType
+--- PASS: TestParseHeaderContentType (0.00s)
+=== RUN   TestParseHeaderContentLength
+--- PASS: TestParseHeaderContentLength (0.00s)
+=== RUN   TestParseHeaderContentLengthNegative
+--- PASS: TestParseHeaderContentLengthNegative (0.00s)
+=== RUN   TestParseHeaderContentLengthOverflow
+--- PASS: TestParseHeaderContentLengthOverflow (0.00s)
+=== RUN   TestParseHeaderUnknownKey
+--- PASS: TestParseHeaderUnknownKey (0.00s)
+=== RUN   TestParseHeaderDuplicateKey
+--- PASS: TestParseHeaderDuplicateKey (0.00s)
+=== RUN   TestParseHeaderSpaces
+--- PASS: TestParseHeaderSpaces (0.00s)
+=== RUN   TestParseHeaderEmptyValueTable
+=== RUN   TestParseHeaderEmptyValueTable/valid_value
+--- PASS: TestParseHeaderEmptyValueTable/valid_value (0.00s)
+=== RUN   TestParseHeaderEmptyValueTable/missing_colon
+--- PASS: TestParseHeaderEmptyValueTable/missing_colon (0.00s)
+=== RUN   TestParseHeaderEmptyValueTable/empty_value
+=== RUN   TestParseHeaderEmptyValueTable/empty_value
+    parse_test.go:88: parseHeader("") = ("", nil), want ErrEmptyHeader
+--- FAIL: TestParseHeaderEmptyValueTable/empty_value (0.00s)
+--- FAIL: TestParseHeaderEmptyValueTable (0.00s)
+=== RUN   TestParseHeaderLowercase
+--- PASS: TestParseHeaderLowercase (0.00s)
+=== RUN   TestParseHeaderNoBody
+--- PASS: TestParseHeaderNoBody (0.00s)
+=== RUN   TestSessionOpen
+--- PASS: TestSessionOpen (0.01s)
+=== RUN   TestSessionOpenTwice
+--- PASS: TestSessionOpenTwice (0.00s)
+=== RUN   TestSessionClose
+--- PASS: TestSessionClose (0.00s)
+=== RUN   TestSessionCloseIdempotent
+--- PASS: TestSessionCloseIdempotent (0.00s)
+=== RUN   TestSessionTimeout
+--- PASS: TestSessionTimeout (0.20s)
+=== RUN   TestSessionKeepAlive
+--- PASS: TestSessionKeepAlive (0.10s)
+=== RUN   TestSessionSequenceWrap
+--- PASS: TestSessionSequenceWrap (0.00s)
+=== RUN   TestSessionReplayWindow
+--- PASS: TestSessionReplayWindow (0.00s)
+=== RUN   TestSessionReplayWindowEdge
+--- PASS: TestSessionReplayWindowEdge (0.00s)
+=== RUN   TestSessionRekey
+--- PASS: TestSessionRekey (0.00s)
+=== RUN   TestSessionRekeyAfterClose
+--- PASS: TestSessionRekeyAfterClose (0.00s)
+=== RUN   TestRetryBackoff
+=== RUN   TestRetryBackoff/first_attempt
+--- PASS: TestRetryBackoff/first_attempt (0.00s)
+=== RUN   TestRetryBackoff/second_attempt
+--- PASS: TestRetryBackoff/second_attempt (0.00s)
+=== RUN   TestRetryBackoff/third_attempt
+    retry_test.go:142: attempt 3: delay 400ms, want 800ms
+--- FAIL: TestRetryBackoff/third_attempt (0.00s)
+=== RUN   TestRetryBackoff/cap
+--- PASS: TestRetryBackoff/cap (0.00s)
+--- FAIL: TestRetryBackoff (0.31s)
+=== RUN   TestRetryJitterBounds
+--- PASS: TestRetryJitterBounds (0.00s)
+=== RUN   TestRetryGiveUp
+--- PASS: TestRetryGiveUp (0.00s)
+=== RUN   TestRetryContextCancel
+--- PASS: TestRetryContextCancel (0.00s)
+=== RUN   TestRetryNonRetryable
+--- PASS: TestRetryNonRetryable (0.00s)
+=== RUN   TestRetryAfterHeader
+--- PASS: TestRetryAfterHeader (0.00s)
+=== RUN   TestRetryAfterHeaderInvalid
+--- PASS: TestRetryAfterHeaderInvalid (0.00s)
+=== RUN   TestRetryAfterHeaderDate
+--- PASS: TestRetryAfterHeaderDate (0.00s)
+=== RUN   TestRetryCounterReset
+--- PASS: TestRetryCounterReset (0.00s)
+=== RUN   TestRetryCounterOverflow
+--- PASS: TestRetryCounterOverflow (0.00s)
+=== RUN   TestRetryLogging
+--- PASS: TestRetryLogging (0.00s)
+=== RUN   TestRetryMetrics
+--- PASS: TestRetryMetrics (0.00s)
+=== RUN   TestRetryMetricsLabels
+--- PASS: TestRetryMetricsLabels (0.00s)
+=== RUN   TestRetryMetricsReset
+--- PASS: TestRetryMetricsReset (0.00s)
+=== RUN   TestQueueEnqueue
+--- PASS: TestQueueEnqueue (0.00s)
+=== RUN   TestQueueDequeue
+--- PASS: TestQueueDequeue (0.00s)
+=== RUN   TestQueueEmpty
+--- PASS: TestQueueEmpty (0.00s)
+=== RUN   TestQueueFull
+--- PASS: TestQueueFull (0.00s)
+=== RUN   TestQueueFairness
+--- PASS: TestQueueFairness (0.02s)
+=== RUN   TestQueueConcurrent
+--- PASS: TestQueueConcurrent (0.05s)
+=== RUN   TestQueueConcurrentStress
+--- PASS: TestQueueConcurrentStress (0.48s)
+=== RUN   TestQueueDrain
+--- PASS: TestQueueDrain (0.00s)
+=== RUN   TestQueueDrainTimeout
+--- PASS: TestQueueDrainTimeout (0.10s)
+=== RUN   TestQueuePeek
+--- PASS: TestQueuePeek (0.00s)
+=== RUN   TestQueueLen
+--- PASS: TestQueueLen (0.00s)
+=== RUN   TestQueueGrow
+--- PASS: TestQueueGrow (0.00s)
+=== RUN   TestQueueShrink
+--- PASS: TestQueueShrink (0.00s)
+=== RUN   TestQueueClosed
+--- PASS: TestQueueClosed (0.00s)
+=== RUN   TestQueueClosedDequeue
+--- PASS: TestQueueClosedDequeue (0.00s)
+=== RUN   TestQueueNilItem
+--- PASS: TestQueueNilItem (0.00s)
+=== RUN   TestQueueOrdering
+--- PASS: TestQueueOrdering (0.00s)
+=== RUN   TestQueuePriority
+--- PASS: TestQueuePriority (0.00s)
+=== RUN   TestQueuePriorityTies
+--- PASS: TestQueuePriorityTies (0.00s)
+=== RUN   TestQueueSnapshot
+--- PASS: TestQueueSnapshot (0.00s)
+=== RUN   TestQueueSnapshotRestore
+--- PASS: TestQueueSnapshotRestore (0.00s)
+=== RUN   TestQueueSnapshotCorrupt
+--- PASS: TestQueueSnapshotCorrupt (0.00s)
+=== RUN   TestQueueSnapshotVersion
+--- PASS: TestQueueSnapshotVersion (0.00s)
+=== RUN   TestQueueSnapshotEmpty
+--- PASS: TestQueueSnapshotEmpty (0.00s)
+FAIL
+exit status 1
+FAIL	example.org/proto/parse	0.412s

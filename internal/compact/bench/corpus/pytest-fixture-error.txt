@@ -1,0 +1,119 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-8.2.1, pluggy-1.5.0 -- /srv/billing/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /srv/billing
+configfile: pytest.ini
+plugins: anyio-4.4.0, cov-5.0.0, xdist-3.6.1, timeout-2.3.1
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collecting ... collected 88 items
+
+tests/test_accounts.py::test_create_account PASSED                       [  0%]
+tests/test_accounts.py::test_create_account_duplicate_email PASSED       [  1%]
+tests/test_accounts.py::test_create_account_invalid_email PASSED         [  1%]
+tests/test_accounts.py::test_update_account_name PASSED                  [  2%]
+tests/test_accounts.py::test_update_account_currency PASSED              [  2%]
+tests/test_accounts.py::test_deactivate_account PASSED                   [  3%]
+tests/test_accounts.py::test_reactivate_account PASSED                   [  3%]
+tests/test_accounts.py::test_list_accounts_paginated PASSED              [  4%]
+tests/test_accounts.py::test_list_accounts_filter_status PASSED          [  4%]
+tests/test_accounts.py::test_account_balance_zero PASSED                 [  5%]
+tests/test_accounts.py::test_account_balance_after_credit PASSED         [  5%]
+tests/test_accounts.py::test_account_balance_after_debit PASSED          [  6%]
+tests/test_accounts.py::test_account_balance_overdraft_blocked PASSED    [  6%]
+tests/test_accounts.py::test_account_export_csv PASSED                   [  7%]
+tests/test_accounts.py::test_account_export_json PASSED                  [  7%]
+tests/test_accounts_api.py::test_get_account_200 PASSED                  [  8%]
+tests/test_accounts_api.py::test_get_account_404 PASSED                  [  8%]
+tests/test_accounts_api.py::test_get_account_other_tenant_404 PASSED     [  9%]
+tests/test_accounts_api.py::test_post_account_201 PASSED                 [  9%]
+tests/test_accounts_api.py::test_post_account_422 PASSED                 [ 10%]
+tests/test_accounts_api.py::test_patch_account_200 PASSED                [ 10%]
+tests/test_accounts_api.py::test_delete_account_204 PASSED               [ 11%]
+tests/test_accounts_api.py::test_delete_account_409_has_invoices PASSED  [ 11%]
+tests/test_currency.py::test_convert_eur_usd PASSED                      [ 12%]
+tests/test_currency.py::test_convert_same_currency PASSED                [ 12%]
+tests/test_currency.py::test_convert_unknown_currency PASSED             [ 13%]
+tests/test_currency.py::test_rate_rounding_half_even PASSED              [ 13%]
+tests/test_currency.py::test_rate_cache_ttl PASSED                       [ 14%]
+tests/test_currency.py::test_rate_cache_refresh PASSED                   [ 14%]
+tests/test_currency.py::test_rate_provider_timeout_uses_cache PASSED     [ 15%]
+tests/test_currency.py::test_rate_provider_bad_json PASSED               [ 15%]
+tests/test_ledger.py::test_post_entry_balanced PASSED                    [ 16%]
+tests/test_ledger.py::test_post_entry_unbalanced_rejected PASSED         [ 16%]
+tests/test_ledger.py::test_post_entry_locked_period PASSED               [ 17%]
+tests/test_ledger.py::test_reverse_entry PASSED                          [ 17%]
+tests/test_ledger.py::test_reverse_entry_twice_rejected PASSED           [ 18%]
+tests/test_ledger.py::test_trial_balance PASSED                          [ 18%]
+tests/test_ledger.py::test_trial_balance_empty PASSED                    [ 19%]
+tests/test_ledger.py::test_ledger_running_total PASSED                   [ 19%]
+tests/test_ledger.py::test_ledger_running_total_multi_currency PASSED    [ 20%]
+tests/test_ledger.py::test_close_period PASSED                           [ 20%]
+tests/test_ledger.py::test_close_period_already_closed PASSED            [ 21%]
+tests/test_payments.py::test_charge_card_success PASSED                  [ 21%]
+tests/test_payments.py::test_charge_card_declined PASSED                 [ 22%]
+tests/test_payments.py::test_charge_card_retry_on_timeout PASSED         [ 22%]
+tests/test_payments.py::test_refund_full PASSED                          [ 23%]
+tests/test_payments.py::test_refund_partial PASSED                       [ 23%]
+tests/test_payments.py::test_refund_over_amount_rejected PASSED          [ 24%]
+tests/test_payments.py::test_webhook_signature_valid PASSED              [ 24%]
+tests/test_payments.py::test_webhook_signature_invalid PASSED            [ 25%]
+tests/test_payments.py::test_webhook_replay_ignored PASSED               [ 25%]
+tests/test_reports.py::test_monthly_summary PASSED                       [ 26%]
+tests/test_reports.py::test_monthly_summary_empty_month PASSED           [ 26%]
+tests/test_reports.py::test_aging_buckets PASSED                         [ 27%]
+tests/test_reports.py::test_aging_buckets_boundary PASSED                [ 27%]
+tests/test_reports.py::test_tax_summary_vat PASSED                       [ 28%]
+tests/test_reports.py::test_tax_summary_zero_rated PASSED                [ 28%]
+tests/test_reports.py::test_report_timezone_utc PASSED                   [ 29%]
+tests/test_reports.py::test_report_pdf_renders PASSED                    [ 29%]
+tests/test_subscriptions.py::test_create_plan PASSED                     [ 30%]
+tests/test_subscriptions.py::test_subscribe_prorated PASSED              [ 30%]
+tests/test_subscriptions.py::test_subscribe_trial_end PASSED             [ 31%]
+tests/test_subscriptions.py::test_cancel_at_period_end PASSED            [ 31%]
+tests/test_subscriptions.py::test_cancel_immediate PASSED                [ 32%]
+tests/test_subscriptions.py::test_change_plan_upgrade PASSED             [ 32%]
+tests/test_subscriptions.py::test_change_plan_downgrade PASSED           [ 33%]
+tests/test_subscriptions.py::test_renewal_job_idempotent PASSED          [ 33%]
+tests/test_subscriptions.py::test_renewal_job_skips_paused PASSED        [ 34%]
+tests/test_subscriptions.py::test_dunning_schedule PASSED                [ 34%]
+tests/test_tax.py::test_vat_reverse_charge PASSED                        [ 35%]
+tests/test_tax.py::test_vat_rate_lookup PASSED                           [ 35%]
+tests/test_tax.py::test_vat_rate_missing_country PASSED                  [ 36%]
+tests/test_tax.py::test_tax_rounding PASSED                              [ 36%]
+tests/test_tax.py::test_tax_inclusive_price PASSED                       [ 37%]
+tests/test_billing.py::test_invoice_create PASSED                        [ 37%]
+tests/test_billing.py::test_invoice_number_sequence PASSED               [ 38%]
+tests/test_billing.py::test_invoice_line_totals PASSED                   [ 38%]
+tests/test_billing.py::test_invoice_discount_percent PASSED              [ 39%]
+tests/test_billing.py::test_invoice_discount_fixed_cap PASSED            [ 39%]
+tests/test_billing.py::test_invoice_total_with_tax PASSED                [ 40%]
+tests/test_billing.py::test_invoice_pdf_name PASSED                      [ 40%]
+tests/test_billing.py::test_invoice_total ERROR                          [ 41%]
+tests/test_billing.py::test_invoice_void PASSED                          [ 41%]
+tests/test_billing.py::test_invoice_void_paid_rejected PASSED            [ 42%]
+tests/test_billing.py::test_invoice_pay_partial PASSED                   [ 42%]
+tests/test_billing.py::test_invoice_pay_overpay_rejected PASSED          [ 43%]
+
+==================================== ERRORS ====================================
+____________________ ERROR at setup of test_invoice_total ______________________
+
+request = <SubRequest 'db_session' for <Function test_invoice_total>>
+
+    def _get_active_fixturedef(
+        self, argname: str
+    ) -> FixtureDef[object] | None:
+        ...
+E       fixture 'db_session' not found
+>       available fixtures: cache, capfd, capfdbinary, caplog, capsys, capsysbinary, doctest_namespace, monkeypatch, pytestconfig, record_property, record_testsuite_property, record_xml_attribute, recwarn, subtests, tmp_path, tmp_path_factory, tmpdir, tmpdir_factory, tmp_factory
+>       use 'pytest --fixtures [testpath]' for help on them.
+
+/srv/billing/.venv/lib/python3.12/site-packages/_pytest/fixtures.py:1008: FixtureLookupError
+______________________________ test_invoice_total _______________________________
+tests/test_billing.py:12: in test_invoice_total
+    def test_invoice_total(db_session, invoice_factory):
+E       fixture 'db_session' not found
+=========================== short test summary info ============================
+ERROR tests/test_billing.py::test_invoice_total - fixture 'db_session' not found
+==== 1 error, 85 passed, 2 skipped in 12.40s ====

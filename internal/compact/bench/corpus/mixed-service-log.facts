@@ -1,0 +1,3 @@
+# 300 lines of routine INFO traffic with one WARN that matters (TLS verification is off) and no keyword.
+2026-11-20T08:14:19Z WARN  config: TLS_VERIFY=false is set; outbound requests skip certificate checks
+payments: captured order=o-88121 provider_ref=pr_7H2kQ

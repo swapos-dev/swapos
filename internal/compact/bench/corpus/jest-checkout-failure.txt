@@ -1,0 +1,111 @@
+> shop-web@2.8.0 test
+> jest --ci --coverage=false
+
+PASS src/utils/money.test.ts
+PASS src/utils/format.test.ts
+PASS src/utils/slug.test.ts
+PASS src/components/Button.test.tsx
+  ✓ renders primary variant (18 ms)
+  ✓ renders disabled state (4 ms)
+  ✓ calls onClick once (6 ms)
+  ✓ forwards ref (3 ms)
+  ✓ renders loading spinner (5 ms)
+PASS src/components/Badge.test.tsx
+  ✓ renders count (7 ms)
+  ✓ hides when zero (3 ms)
+  ✓ caps at 99+ (2 ms)
+PASS src/components/Modal.test.tsx
+  ✓ opens and closes (21 ms)
+  ✓ traps focus (14 ms)
+  ✓ closes on escape (9 ms)
+  ✓ restores focus on close (11 ms)
+PASS src/components/ProductCard.test.tsx
+  ✓ shows sale badge (5 ms)
+  ✓ shows out of stock (4 ms)
+  ✓ formats price in locale (6 ms)
+  ✓ links to product page (3 ms)
+PASS src/hooks/useCart.test.ts
+  ✓ adds item (12 ms)
+  ✓ merges quantities (8 ms)
+  ✓ removes item (6 ms)
+  ✓ persists to storage (15 ms)
+  ✓ restores from storage (9 ms)
+  ✓ ignores corrupt storage (4 ms)
+PASS src/hooks/useDebounce.test.ts
+  ✓ debounces value (31 ms)
+  ✓ cancels on unmount (7 ms)
+PASS src/api/orders.test.ts
+  ✓ lists orders (16 ms)
+  ✓ creates order (9 ms)
+  ✓ maps 409 to conflict error (5 ms)
+  ✓ retries on 503 (1012 ms)
+  ✓ aborts on timeout (2003 ms)
+PASS src/api/auth.test.ts
+  ✓ refreshes token (8 ms)
+  ✓ logs out on 401 (6 ms)
+  ✓ stores session (4 ms)
+  ✓ ignores stale refresh (5 ms)
+PASS src/pages/ProductPage.test.tsx
+  ✓ renders title (22 ms)
+  ✓ renders gallery (17 ms)
+  ✓ adds to cart (19 ms)
+  ✓ shows reviews (13 ms)
+PASS src/pages/SearchPage.test.tsx
+  ✓ shows results (25 ms)
+  ✓ shows empty state (9 ms)
+  ✓ paginates (14 ms)
+  ✓ filters by price (17 ms)
+  ✓ clears filters (8 ms)
+PASS src/pages/OrdersPage.test.tsx
+  ✓ lists orders (19 ms)
+  ✓ opens order details (11 ms)
+  ✓ shows tracking link (7 ms)
+PASS src/pages/AccountPage.test.tsx
+  ✓ updates name (12 ms)
+  ✓ changes password (15 ms)
+  ✓ deletes account (10 ms)
+FAIL src/pages/CheckoutPage.test.tsx
+  Checkout page
+    ✓ renders order summary (34 ms)
+    ✓ shows shipping options (21 ms)
+    ✕ applies coupon once (48 ms)
+    ✓ recalculates tax on address change (27 ms)
+    ✓ submits payment (30 ms)
+
+  ● Checkout page › applies coupon once
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 900
+    Received: 1000
+
+      71 |     await user.type(screen.getByLabelText('Coupon'), 'SPRING10');
+      72 |     await user.click(screen.getByRole('button', { name: 'Apply' }));
+      73 |     await user.click(screen.getByRole('button', { name: 'Apply' }));
+    > 74 |     expect(screen.getByTestId('order-total')).toHaveTextContent(900);
+         |                                               ^
+      75 |   });
+      76 |
+
+      at Object.toBe (src/pages/CheckoutPage.test.tsx:74:47)
+
+PASS src/pages/CartPage.test.tsx
+  ✓ shows line items (14 ms)
+  ✓ updates quantity (11 ms)
+  ✓ removes line (8 ms)
+  ✓ empty cart message (4 ms)
+PASS src/pages/LoginPage.test.tsx
+  ✓ submits credentials (23 ms)
+  ✓ shows invalid password (12 ms)
+  ✓ locks after 5 attempts (16 ms)
+PASS src/pages/SignupPage.test.tsx
+  ✓ validates email (9 ms)
+  ✓ validates password strength (11 ms)
+  ✓ accepts terms (7 ms)
+
+Test Suites: 1 failed, 20 passed, 21 total
+Tests:       1 failed, 61 passed, 62 total
+Snapshots:   0 total
+Time:        14.832 s
+Ran all test suites.
+npm ERR! Test failed.  See above for more details.

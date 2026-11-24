@@ -1,0 +1,172 @@
+-- Journal begins at Mon 2026-11-16 00:00:01 UTC, ends at Fri 2026-11-20 09:21:44 UTC. --
+Nov 20 09:14:02 node-3 systemd[1]: Started shop-worker.service - Shop worker.
+Nov 20 09:14:02 node-3 shop-worker[21944]: 2026/11/20 09:14:02 starting shop-worker version=2.8.0
+Nov 20 09:14:02 node-3 shop-worker[21944]: 2026/11/20 09:14:02 config loaded from /etc/shop/worker.yaml
+Nov 20 09:14:02 node-3 shop-worker[21944]: 2026/11/20 09:14:02 connecting to queue amqps://mq.example.org:5671 vhost=shop
+Nov 20 09:14:03 node-3 shop-worker[21944]: 2026/11/20 09:14:03 connect attempt 1 failed: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:03 node-3 shop-worker[21944]: panic: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:03 node-3 shop-worker[21944]: goroutine 1 [running]:
+Nov 20 09:14:03 node-3 shop-worker[21944]: main.mustConnect(...)
+Nov 20 09:14:03 node-3 shop-worker[21944]:         /src/shop-worker/cmd/worker/main.go:58 +0x1d4
+Nov 20 09:14:03 node-3 systemd[1]: shop-worker.service: Main process exited, code=exited, status=2/INVALIDARGUMENT
+Nov 20 09:14:03 node-3 systemd[1]: shop-worker.service: Failed with result 'exit-code'.
+Nov 20 09:14:08 node-3 systemd[1]: shop-worker.service: Scheduled restart job, restart counter is at 1.
+Nov 20 09:14:08 node-3 systemd[1]: Started shop-worker.service - Shop worker.
+Nov 20 09:14:08 node-3 shop-worker[22017]: 2026/11/20 09:14:08 starting shop-worker version=2.8.0
+Nov 20 09:14:08 node-3 shop-worker[22017]: 2026/11/20 09:14:08 config loaded from /etc/shop/worker.yaml
+Nov 20 09:14:08 node-3 shop-worker[22017]: 2026/11/20 09:14:08 connecting to queue amqps://mq.example.org:5671 vhost=shop
+Nov 20 09:14:09 node-3 shop-worker[22017]: 2026/11/20 09:14:09 connect attempt 1 failed: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:09 node-3 shop-worker[22017]: panic: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:09 node-3 shop-worker[22017]: goroutine 1 [running]:
+Nov 20 09:14:09 node-3 shop-worker[22017]: main.mustConnect(...)
+Nov 20 09:14:09 node-3 shop-worker[22017]:         /src/shop-worker/cmd/worker/main.go:58 +0x1d4
+Nov 20 09:14:09 node-3 systemd[1]: shop-worker.service: Main process exited, code=exited, status=2/INVALIDARGUMENT
+Nov 20 09:14:09 node-3 systemd[1]: shop-worker.service: Failed with result 'exit-code'.
+Nov 20 09:14:14 node-3 systemd[1]: shop-worker.service: Scheduled restart job, restart counter is at 2.
+Nov 20 09:14:14 node-3 systemd[1]: Started shop-worker.service - Shop worker.
+Nov 20 09:14:14 node-3 shop-worker[22090]: 2026/11/20 09:14:14 starting shop-worker version=2.8.0
+Nov 20 09:14:14 node-3 shop-worker[22090]: 2026/11/20 09:14:14 config loaded from /etc/shop/worker.yaml
+Nov 20 09:14:14 node-3 shop-worker[22090]: 2026/11/20 09:14:14 connecting to queue amqps://mq.example.org:5671 vhost=shop
+Nov 20 09:14:15 node-3 shop-worker[22090]: 2026/11/20 09:14:15 connect attempt 1 failed: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:15 node-3 shop-worker[22090]: panic: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:15 node-3 shop-worker[22090]: goroutine 1 [running]:
+Nov 20 09:14:15 node-3 shop-worker[22090]: main.mustConnect(...)
+Nov 20 09:14:15 node-3 shop-worker[22090]:         /src/shop-worker/cmd/worker/main.go:58 +0x1d4
+Nov 20 09:14:15 node-3 systemd[1]: shop-worker.service: Main process exited, code=exited, status=2/INVALIDARGUMENT
+Nov 20 09:14:15 node-3 systemd[1]: shop-worker.service: Failed with result 'exit-code'.
+Nov 20 09:14:20 node-3 systemd[1]: shop-worker.service: Scheduled restart job, restart counter is at 3.
+Nov 20 09:14:20 node-3 systemd[1]: Started shop-worker.service - Shop worker.
+Nov 20 09:14:20 node-3 shop-worker[22161]: 2026/11/20 09:14:20 starting shop-worker version=2.8.0
+Nov 20 09:14:20 node-3 shop-worker[22161]: 2026/11/20 09:14:20 config loaded from /etc/shop/worker.yaml
+Nov 20 09:14:20 node-3 shop-worker[22161]: 2026/11/20 09:14:20 connecting to queue amqps://mq.example.org:5671 vhost=shop
+Nov 20 09:14:21 node-3 shop-worker[22161]: 2026/11/20 09:14:21 connect attempt 1 failed: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:21 node-3 shop-worker[22161]: panic: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:21 node-3 shop-worker[22161]: goroutine 1 [running]:
+Nov 20 09:14:21 node-3 shop-worker[22161]: main.mustConnect(...)
+Nov 20 09:14:21 node-3 shop-worker[22161]:         /src/shop-worker/cmd/worker/main.go:58 +0x1d4
+Nov 20 09:14:21 node-3 systemd[1]: shop-worker.service: Main process exited, code=exited, status=2/INVALIDARGUMENT
+Nov 20 09:14:21 node-3 systemd[1]: shop-worker.service: Failed with result 'exit-code'.
+Nov 20 09:14:26 node-3 systemd[1]: shop-worker.service: Scheduled restart job, restart counter is at 4.
+Nov 20 09:14:26 node-3 systemd[1]: Started shop-worker.service - Shop worker.
+Nov 20 09:14:26 node-3 shop-worker[22240]: 2026/11/20 09:14:26 starting shop-worker version=2.8.0
+Nov 20 09:14:26 node-3 shop-worker[22240]: 2026/11/20 09:14:26 config loaded from /etc/shop/worker.yaml
+Nov 20 09:14:26 node-3 shop-worker[22240]: 2026/11/20 09:14:26 connecting to queue amqps://mq.example.org:5671 vhost=shop
+Nov 20 09:14:27 node-3 shop-worker[22240]: 2026/11/20 09:14:27 connect attempt 1 failed: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:27 node-3 shop-worker[22240]: panic: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:27 node-3 shop-worker[22240]: goroutine 1 [running]:
+Nov 20 09:14:27 node-3 shop-worker[22240]: main.mustConnect(...)
+Nov 20 09:14:27 node-3 shop-worker[22240]:         /src/shop-worker/cmd/worker/main.go:58 +0x1d4
+Nov 20 09:14:27 node-3 systemd[1]: shop-worker.service: Main process exited, code=exited, status=2/INVALIDARGUMENT
+Nov 20 09:14:27 node-3 systemd[1]: shop-worker.service: Failed with result 'exit-code'.
+Nov 20 09:14:32 node-3 systemd[1]: shop-worker.service: Scheduled restart job, restart counter is at 5.
+Nov 20 09:14:32 node-3 systemd[1]: Started shop-worker.service - Shop worker.
+Nov 20 09:14:32 node-3 shop-worker[22311]: 2026/11/20 09:14:32 starting shop-worker version=2.8.0
+Nov 20 09:14:32 node-3 shop-worker[22311]: 2026/11/20 09:14:32 config loaded from /etc/shop/worker.yaml
+Nov 20 09:14:32 node-3 shop-worker[22311]: 2026/11/20 09:14:32 connecting to queue amqps://mq.example.org:5671 vhost=shop
+Nov 20 09:14:33 node-3 shop-worker[22311]: 2026/11/20 09:14:33 connect attempt 1 failed: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:33 node-3 shop-worker[22311]: panic: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:33 node-3 shop-worker[22311]: goroutine 1 [running]:
+Nov 20 09:14:33 node-3 shop-worker[22311]: main.mustConnect(...)
+Nov 20 09:14:33 node-3 shop-worker[22311]:         /src/shop-worker/cmd/worker/main.go:58 +0x1d4
+Nov 20 09:14:33 node-3 systemd[1]: shop-worker.service: Main process exited, code=exited, status=2/INVALIDARGUMENT
+Nov 20 09:14:33 node-3 systemd[1]: shop-worker.service: Failed with result 'exit-code'.
+Nov 20 09:14:38 node-3 systemd[1]: shop-worker.service: Scheduled restart job, restart counter is at 6.
+Nov 20 09:14:38 node-3 systemd[1]: Started shop-worker.service - Shop worker.
+Nov 20 09:14:38 node-3 shop-worker[22384]: 2026/11/20 09:14:38 starting shop-worker version=2.8.0
+Nov 20 09:14:38 node-3 shop-worker[22384]: 2026/11/20 09:14:38 config loaded from /etc/shop/worker.yaml
+Nov 20 09:14:38 node-3 shop-worker[22384]: 2026/11/20 09:14:38 connecting to queue amqps://mq.example.org:5671 vhost=shop
+Nov 20 09:14:39 node-3 shop-worker[22384]: 2026/11/20 09:14:39 connect attempt 1 failed: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:39 node-3 shop-worker[22384]: panic: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:39 node-3 shop-worker[22384]: goroutine 1 [running]:
+Nov 20 09:14:39 node-3 shop-worker[22384]: main.mustConnect(...)
+Nov 20 09:14:39 node-3 shop-worker[22384]:         /src/shop-worker/cmd/worker/main.go:58 +0x1d4
+Nov 20 09:14:39 node-3 systemd[1]: shop-worker.service: Main process exited, code=exited, status=2/INVALIDARGUMENT
+Nov 20 09:14:39 node-3 systemd[1]: shop-worker.service: Failed with result 'exit-code'.
+Nov 20 09:14:44 node-3 systemd[1]: shop-worker.service: Scheduled restart job, restart counter is at 7.
+Nov 20 09:14:44 node-3 systemd[1]: Started shop-worker.service - Shop worker.
+Nov 20 09:14:44 node-3 shop-worker[22455]: 2026/11/20 09:14:44 starting shop-worker version=2.8.0
+Nov 20 09:14:44 node-3 shop-worker[22455]: 2026/11/20 09:14:44 config loaded from /etc/shop/worker.yaml
+Nov 20 09:14:44 node-3 shop-worker[22455]: 2026/11/20 09:14:44 connecting to queue amqps://mq.example.org:5671 vhost=shop
+Nov 20 09:14:45 node-3 shop-worker[22455]: 2026/11/20 09:14:45 connect attempt 1 failed: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:45 node-3 shop-worker[22455]: panic: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:45 node-3 shop-worker[22455]: goroutine 1 [running]:
+Nov 20 09:14:45 node-3 shop-worker[22455]: main.mustConnect(...)
+Nov 20 09:14:45 node-3 shop-worker[22455]:         /src/shop-worker/cmd/worker/main.go:58 +0x1d4
+Nov 20 09:14:45 node-3 systemd[1]: shop-worker.service: Main process exited, code=exited, status=2/INVALIDARGUMENT
+Nov 20 09:14:45 node-3 systemd[1]: shop-worker.service: Failed with result 'exit-code'.
+Nov 20 09:14:50 node-3 systemd[1]: shop-worker.service: Scheduled restart job, restart counter is at 8.
+Nov 20 09:14:50 node-3 systemd[1]: Started shop-worker.service - Shop worker.
+Nov 20 09:14:50 node-3 shop-worker[22530]: 2026/11/20 09:14:50 starting shop-worker version=2.8.0
+Nov 20 09:14:50 node-3 shop-worker[22530]: 2026/11/20 09:14:50 config loaded from /etc/shop/worker.yaml
+Nov 20 09:14:50 node-3 shop-worker[22530]: 2026/11/20 09:14:50 connecting to queue amqps://mq.example.org:5671 vhost=shop
+Nov 20 09:14:51 node-3 shop-worker[22530]: 2026/11/20 09:14:51 connect attempt 1 failed: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:51 node-3 shop-worker[22530]: panic: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:51 node-3 shop-worker[22530]: goroutine 1 [running]:
+Nov 20 09:14:51 node-3 shop-worker[22530]: main.mustConnect(...)
+Nov 20 09:14:51 node-3 shop-worker[22530]:         /src/shop-worker/cmd/worker/main.go:58 +0x1d4
+Nov 20 09:14:51 node-3 systemd[1]: shop-worker.service: Main process exited, code=exited, status=2/INVALIDARGUMENT
+Nov 20 09:14:51 node-3 systemd[1]: shop-worker.service: Failed with result 'exit-code'.
+Nov 20 09:14:56 node-3 systemd[1]: shop-worker.service: Scheduled restart job, restart counter is at 9.
+Nov 20 09:14:56 node-3 systemd[1]: Started shop-worker.service - Shop worker.
+Nov 20 09:14:56 node-3 shop-worker[22601]: 2026/11/20 09:14:56 starting shop-worker version=2.8.0
+Nov 20 09:14:56 node-3 shop-worker[22601]: 2026/11/20 09:14:56 config loaded from /etc/shop/worker.yaml
+Nov 20 09:14:56 node-3 shop-worker[22601]: 2026/11/20 09:14:56 connecting to queue amqps://mq.example.org:5671 vhost=shop
+Nov 20 09:14:57 node-3 shop-worker[22601]: 2026/11/20 09:14:57 connect attempt 1 failed: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:57 node-3 shop-worker[22601]: panic: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:14:57 node-3 shop-worker[22601]: goroutine 1 [running]:
+Nov 20 09:14:57 node-3 shop-worker[22601]: main.mustConnect(...)
+Nov 20 09:14:57 node-3 shop-worker[22601]:         /src/shop-worker/cmd/worker/main.go:58 +0x1d4
+Nov 20 09:14:57 node-3 systemd[1]: shop-worker.service: Main process exited, code=exited, status=2/INVALIDARGUMENT
+Nov 20 09:14:57 node-3 systemd[1]: shop-worker.service: Failed with result 'exit-code'.
+Nov 20 09:15:02 node-3 systemd[1]: shop-worker.service: Scheduled restart job, restart counter is at 10.
+Nov 20 09:15:02 node-3 systemd[1]: Started shop-worker.service - Shop worker.
+Nov 20 09:15:02 node-3 shop-worker[22670]: 2026/11/20 09:15:02 starting shop-worker version=2.8.0
+Nov 20 09:15:02 node-3 shop-worker[22670]: 2026/11/20 09:15:02 config loaded from /etc/shop/worker.yaml
+Nov 20 09:15:02 node-3 shop-worker[22670]: 2026/11/20 09:15:02 connecting to queue amqps://mq.example.org:5671 vhost=shop
+Nov 20 09:15:03 node-3 shop-worker[22670]: 2026/11/20 09:15:03 connect attempt 1 failed: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:15:03 node-3 shop-worker[22670]: panic: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:15:03 node-3 shop-worker[22670]: goroutine 1 [running]:
+Nov 20 09:15:03 node-3 shop-worker[22670]: main.mustConnect(...)
+Nov 20 09:15:03 node-3 shop-worker[22670]:         /src/shop-worker/cmd/worker/main.go:58 +0x1d4
+Nov 20 09:15:03 node-3 systemd[1]: shop-worker.service: Main process exited, code=exited, status=2/INVALIDARGUMENT
+Nov 20 09:15:03 node-3 systemd[1]: shop-worker.service: Failed with result 'exit-code'.
+Nov 20 09:15:08 node-3 systemd[1]: shop-worker.service: Scheduled restart job, restart counter is at 11.
+Nov 20 09:15:08 node-3 systemd[1]: Started shop-worker.service - Shop worker.
+Nov 20 09:15:08 node-3 shop-worker[22744]: 2026/11/20 09:15:08 starting shop-worker version=2.8.0
+Nov 20 09:15:08 node-3 shop-worker[22744]: 2026/11/20 09:15:08 config loaded from /etc/shop/worker.yaml
+Nov 20 09:15:08 node-3 shop-worker[22744]: 2026/11/20 09:15:08 connecting to queue amqps://mq.example.org:5671 vhost=shop
+Nov 20 09:15:09 node-3 shop-worker[22744]: 2026/11/20 09:15:09 connect attempt 1 failed: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:15:09 node-3 shop-worker[22744]: panic: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:15:09 node-3 shop-worker[22744]: goroutine 1 [running]:
+Nov 20 09:15:09 node-3 shop-worker[22744]: main.mustConnect(...)
+Nov 20 09:15:09 node-3 shop-worker[22744]:         /src/shop-worker/cmd/worker/main.go:58 +0x1d4
+Nov 20 09:15:09 node-3 systemd[1]: shop-worker.service: Main process exited, code=exited, status=2/INVALIDARGUMENT
+Nov 20 09:15:09 node-3 systemd[1]: shop-worker.service: Failed with result 'exit-code'.
+Nov 20 09:15:14 node-3 systemd[1]: shop-worker.service: Scheduled restart job, restart counter is at 12.
+Nov 20 09:15:14 node-3 systemd[1]: Started shop-worker.service - Shop worker.
+Nov 20 09:15:14 node-3 shop-worker[22812]: 2026/11/20 09:15:14 starting shop-worker version=2.8.0
+Nov 20 09:15:14 node-3 shop-worker[22812]: 2026/11/20 09:15:14 config loaded from /etc/shop/worker.yaml
+Nov 20 09:15:14 node-3 shop-worker[22812]: 2026/11/20 09:15:14 connecting to queue amqps://mq.example.org:5671 vhost=shop
+Nov 20 09:15:15 node-3 shop-worker[22812]: 2026/11/20 09:15:15 connect attempt 1 failed: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:15:15 node-3 shop-worker[22812]: panic: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:15:15 node-3 shop-worker[22812]: goroutine 1 [running]:
+Nov 20 09:15:15 node-3 shop-worker[22812]: main.mustConnect(...)
+Nov 20 09:15:15 node-3 shop-worker[22812]:         /src/shop-worker/cmd/worker/main.go:58 +0x1d4
+Nov 20 09:15:15 node-3 systemd[1]: shop-worker.service: Main process exited, code=exited, status=2/INVALIDARGUMENT
+Nov 20 09:15:15 node-3 systemd[1]: shop-worker.service: Failed with result 'exit-code'.
+Nov 20 09:15:20 node-3 systemd[1]: shop-worker.service: Scheduled restart job, restart counter is at 13.
+Nov 20 09:15:20 node-3 systemd[1]: Started shop-worker.service - Shop worker.
+Nov 20 09:15:20 node-3 shop-worker[22883]: 2026/11/20 09:15:20 starting shop-worker version=2.8.0
+Nov 20 09:15:20 node-3 shop-worker[22883]: 2026/11/20 09:15:20 config loaded from /etc/shop/worker.yaml
+Nov 20 09:15:20 node-3 shop-worker[22883]: 2026/11/20 09:15:20 connecting to queue amqps://mq.example.org:5671 vhost=shop
+Nov 20 09:15:21 node-3 shop-worker[22883]: 2026/11/20 09:15:21 connect attempt 1 failed: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:15:21 node-3 shop-worker[22883]: panic: dial tcp: lookup mq.example.org: no such host
+Nov 20 09:15:21 node-3 shop-worker[22883]: goroutine 1 [running]:
+Nov 20 09:15:21 node-3 shop-worker[22883]: main.mustConnect(...)
+Nov 20 09:15:21 node-3 shop-worker[22883]:         /src/shop-worker/cmd/worker/main.go:58 +0x1d4
+Nov 20 09:15:21 node-3 systemd[1]: shop-worker.service: Main process exited, code=exited, status=2/INVALIDARGUMENT
+Nov 20 09:15:21 node-3 systemd[1]: shop-worker.service: Failed with result 'exit-code'.
+Nov 20 09:15:26 node-3 systemd[1]: shop-worker.service: Scheduled restart job, restart counter is at 14.
+Nov 20 09:15:26 node-3 systemd[1]: shop-worker.service: Start request repeated too quickly.
+Nov 20 09:15:26 node-3 systemd[1]: shop-worker.service: Failed with result 'start-limit-hit'.
+Nov 20 09:15:26 node-3 systemd[1]: Stopped shop-worker.service - Shop worker.

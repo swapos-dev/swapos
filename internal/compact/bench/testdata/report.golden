@@ -1,0 +1,21 @@
+| Rule | Facts kept | Mean reduction | Pass |
+|---|---|---|---|
+| default (chain) | 42/42 | 28.4% | pass |
+| ansi | 42/42 | 6.6% | pass |
+| trailing-space | 42/42 | 6.6% | pass |
+| repeat | 42/42 | 6.6% | pass |
+| near-repeat | 42/42 | 6.2% | pass |
+| stacktrace-dedupe | 42/42 | 6.6% | pass |
+| passing-tests | 42/42 | 28.8% | pass |
+
+| Case | Bytes in | Bytes out | Reduction | Missing |
+|---|---|---|---|---|
+| docker-build-npm-ci | 4164 | 4164 | 0.0% | 0 |
+| go-build-errors | 2251 | 2251 | 0.0% | 0 |
+| go-test-two-failures | 6270 | 892 | 85.8% | 0 |
+| jest-checkout-failure | 3513 | 2284 | 35.0% | 0 |
+| json-jobs-array | 5512 | 5512 | 0.0% | 0 |
+| mixed-service-log | 20865 | 9291 | 55.5% | 0 |
+| npm-install-eresolve | 6681 | 6681 | 0.0% | 0 |
+| pytest-fixture-error | 8536 | 1791 | 79.0% | 0 |
+| systemd-crashloop | 16711 | 16711 | 0.0% | 0 |

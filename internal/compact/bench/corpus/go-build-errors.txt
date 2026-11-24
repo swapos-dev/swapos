@@ -1,0 +1,43 @@
+go: downloading github.com/go-chi/chi/v5 v5.0.12
+go: downloading github.com/jackc/pgx/v5 v5.5.5
+go: downloading golang.org/x/sync v0.7.0
+go: downloading github.com/prometheus/client_golang v1.19.0
+go: downloading github.com/google/uuid v1.6.0
+go: downloading github.com/rs/zerolog v1.32.0
+go: downloading github.com/spf13/cobra v1.8.0
+go: downloading github.com/spf13/pflag v1.0.5
+go: downloading github.com/stretchr/testify v1.9.0
+go: downloading github.com/jackc/pgpassfile v1.0.0
+go: downloading github.com/jackc/pgservicefile v0.0.0-20240306011228-a1d3f7f0b5a5
+go: downloading github.com/jackc/puddle/v2 v2.2.1
+go: downloading golang.org/x/crypto v0.22.0
+go: downloading golang.org/x/text v0.14.0
+go: downloading github.com/cespare/xxhash/v2 v2.2.0
+go: downloading github.com/beorn7/perks v1.0.1
+go: downloading github.com/prometheus/common v0.48.0
+go: downloading github.com/prometheus/procfs v0.12.0
+go: downloading google.golang.org/protobuf v1.33.0
+go: downloading github.com/matttproud/golang_protobuf_extensions v1.0.5
+go: downloading github.com/mattn/go-colorable v0.1.13
+go: downloading github.com/mattn/go-isatty v0.0.20
+go: downloading golang.org/x/sys v0.19.0
+go: downloading github.com/pkg/errors v0.9.1
+go: downloading github.com/davecgh/go-spew v1.1.1
+go: downloading github.com/pmezard/go-difflib v1.0.0
+go: downloading gopkg.in/yaml.v3 v3.0.1
+go: downloading github.com/inconshreveable/mousetrap v1.1.0
+# example.org/shop/internal/store
+internal/store/cache.go:142:9: undefined: lruEntry
+internal/store/cache.go:157:24: cannot use e (variable of type *entry) as *lruEntry value in argument to c.touch
+internal/store/cache.go:203:3: too many return values
+	have (*Item, error, bool)
+	want (*Item, error)
+# example.org/shop/cmd/shopd
+./main.go:17:2: imported and not used: "os"
+./main.go:44:14: cfg.Listen undefined (type *Config has no field or method Listen, but does have field ListenAddr)
+# example.org/shop/internal/billing
+internal/billing/invoice.go:88:12: invalid operation: total * rate (mismatched types int64 and float64)
+internal/billing/invoice.go:91:2: missing return
+note: module requires Go 1.22, but the installed toolchain is go1.21.6
+go vet: skipped because the build failed
+make: *** [Makefile:14: build] Error 1

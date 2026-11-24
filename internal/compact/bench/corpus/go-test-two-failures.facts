@@ -1,0 +1,7 @@
+# go test -v with 80+ passing tests and two failures (one subtest, one parent test).
+--- FAIL: TestParseHeaderEmptyValueTable/empty_value (0.00s)
+parse_test.go:88: parseHeader("") = ("", nil), want ErrEmptyHeader
+--- FAIL: TestRetryBackoff (0.31s)
+retry_test.go:142: attempt 3: delay 400ms, want 800ms
+exit status 1
+FAIL	example.org/proto/parse	0.412s

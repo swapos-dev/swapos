@@ -1,0 +1,7 @@
+# journalctl for a unit in a crash loop: 15 restart cycles, then start-limit-hit.
+panic: dial tcp: lookup mq.example.org: no such host
+connect attempt 1 failed: dial tcp: lookup mq.example.org: no such host
+shop-worker.service: Main process exited, code=exited, status=2/INVALIDARGUMENT
+shop-worker.service: Failed with result 'start-limit-hit'.
+shop-worker.service: Start request repeated too quickly.
+restart counter is at 14.
