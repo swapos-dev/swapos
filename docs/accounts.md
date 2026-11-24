@@ -197,3 +197,38 @@ never loaded or synced. Leftover `.tmp-*` files older than a minute are swept on
 **Shared session store.** The store holds transcripts with account details, so
 every directory the runtime creates in it (`<slug>`, `file-history`, `locks`) and the
 per-account `projects/` and `file-history/` parents are mode 0700, whatever the umask.
+
+## Usage
+
+The policy needs `used_pct` and `resets_at` per window. `internal/account/usage`
+keeps them current per account (ADR-0012). Three sources feed it, best first:
+
+1. **Usage endpoint** (default for OAuth accounts). `GET /api/oauth/usage` with
+   the account's access token from `.credentials.json` in its config dir. The
+   token is read per request, never logged and never stored. An expired token
+   or a setup token (`user:inference` only) is detected from the file and no
+   request is sent; the account then shows usage unknown until Claude Code
+   refreshes the token in its next job. swaposd does not refresh tokens.
+2. **Limit events** (always on). The synthetic `rate_limit` entry in a job
+   transcript sets the named window (`five_hour` to `5h`, `seven_day` to
+   `weekly`, `seven_day_<model>` to `weekly:<model>`; an unknown type sets both
+   `5h` and `weekly`) to 100 % until `resetsAt` (at most 8 days out). Only a
+   main-chain synthetic entry with a fresh timestamp counts, and swaposd passes
+   events only for the job's own account, read from the job's own transcript.
+   It is applied at once, is
+   replaced by a newer poll for the windows that poll reports, and holds until
+   its reset, not only for `usage_stale_after`.
+3. **Header probe** (opt-in, `usage.header_probe: true`). One 1-token request
+   to a cheap model, reading the `anthropic-ratelimit-unified-*` headers. It
+   spends quota, so it is off by default and only asked when the endpoint
+   cannot answer.
+
+Cadence: one poll per account at most every 180 s (jitter plus or minus 10 %),
+one request in flight per account. After a failure a source waits 30 s,
+doubling to 10 min; after a 429 it waits `Retry-After` plus 15 min
+(`Retry-After` 0 or missing: 15 min). Each source has its own backoff, so a
+blocked endpoint does not stop the header probe. A failed poll keeps the last
+good reading until it is older than `usage_stale_after` (15 min, then unknown)
+or its window resets (then that window reads 0 % with no reset time).
+`swapos account ls --refresh` asks for an immediate poll; it still waits 30 s
+after the last attempt and honours any active block.
