@@ -1,0 +1,27 @@
+# Template for dev/.run/etc/swaposd.yaml. dev/up.sh replaces the @NAME@ placeholders
+# with absolute paths below dev/.run. up.sh regenerates the file from this
+# template on every start, so change this template for a lasting change.
+state_dir: "@STATE_DIR@"
+socket: "@SOCKET@"
+accounts_file: "@ACCOUNTS_FILE@"
+credentials_dir: "@CREDS_DIR@"
+accounts_run_dir: "@ACC_RUN_DIR@"
+claude_binary: "@CLAUDE_BINARY@"
+swapos_binary: "@SWAPOS_BINARY@"
+
+# No cgroups for an ordinary user. Consequence (docs/swaposd.md): a job's agent
+# process is NOT killed when swaposd restarts. Do not restart the daemon while a
+# job runs unless you want a second agent beside the resumed one.
+cgroup_root: none
+
+# Hooks come per job through `claude --settings`; no root-owned managed file needed.
+hooks:
+  delivery: flag
+
+# Poll the OAuth usage endpoint (read-only). header_probe spends quota, keep it off.
+usage:
+  endpoint: true
+  header_probe: false
+
+# Shorter tick so the checks in CHECKLIST.md move faster. Default is 30s.
+tick: 15s

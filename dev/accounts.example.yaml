@@ -1,0 +1,20 @@
+# Template for dev/.run/etc/accounts.yaml (copied by dev/up.sh only if missing).
+# The file holds no credentials. Add the login with: dev/login.sh test1
+#
+# Pooling is off by default (docs/accounts.md). It is switched on here so the
+# pool code paths run; with one account it changes nothing. Add more accounts
+# only if your provider terms allow using several.
+pool:
+  enabled: true
+
+policy:
+  default: test1
+  concurrency: 2
+
+accounts:
+  - name: test1
+    kind: subscription
+    priority: 1
+    # swaposd refreshes this login's token while the account is idle (ADR-0013).
+    # Only valid because the login was made fresh for this harness.
+    refresh: true
