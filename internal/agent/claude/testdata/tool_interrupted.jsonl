@@ -1,0 +1,1 @@
+{"type":"user","timestamp":"2026-11-24T10:07:00Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_test_1","content":"[Tool call interrupted: the session ended before this call's result was recorded]","is_error":true}]}}

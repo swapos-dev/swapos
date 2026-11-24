@@ -1,0 +1,7 @@
+{"type":"attachment","timestamp":"2026-11-24T11:00:00Z","attachment":{"kind":"x"}}
+{"type":"api-request","timestamp":"2026-11-24T11:00:01Z"}
+{"type":"api-request-blob","timestamp":"2026-11-24T11:00:02Z"}
+{"type":"bridge-session","timestamp":"2026-11-24T11:00:03Z"}
+{"type":"pr-link","timestamp":"2026-11-24T11:00:04Z"}
+{"type":"system","timestamp":"2026-11-24T11:00:05Z","content":"note"}
+this line is not json

@@ -1,0 +1,1 @@
+{"type":"assistant","timestamp":"2026-11-24T10:05:00Z","message":{"role":"assistant","model":"test-model","content":[{"type":"tool_use","id":"toolu_test_1","name":"Bash","input":{"command":"true"}}]}}

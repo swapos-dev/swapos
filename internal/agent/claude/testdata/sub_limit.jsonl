@@ -1,0 +1,1 @@
+{"type":"assistant","timestamp":"2026-11-24T10:30:00Z","isApiErrorMessage":true,"error":"rate_limit","quotaLimits":{"resetsAt":1795600000},"message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"limit"}]}}

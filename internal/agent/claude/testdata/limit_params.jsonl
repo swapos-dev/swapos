@@ -1,0 +1,1 @@
+{"type":"assistant","timestamp":"2026-11-24T10:10:00Z","apiErrorStatus":429,"apiErrorParams":{"rate_limit_info":{"status":"rejected","resetsAt":1795700000}},"message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"x"}]}}
