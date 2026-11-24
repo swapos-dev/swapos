@@ -134,26 +134,41 @@ type Spec struct {
 
 // Submit queues a new job; the next Tick starts it.
 func (s *Supervisor) Submit(ctx context.Context, sp Spec) (*job.Job, error) {
+	j, ev, err := s.newJob(ctx, sp)
+	if err != nil {
+		return nil, err
+	}
+	return j, s.store.Save(ctx, j, ev)
+}
+
+// ErrExists is returned when submitting an id that is already taken.
+var ErrExists = errors.New("job already exists")
+
+func (s *Supervisor) newJob(ctx context.Context, sp Spec) (*job.Job, job.Event, error) {
 	if sp.ID == "" {
-		return nil, errors.New("job id required")
+		return nil, job.Event{}, errors.New("job id required")
 	}
 	if _, err := s.store.Get(ctx, sp.ID); err == nil {
-		return nil, fmt.Errorf("job %s already exists", sp.ID)
+		return nil, job.Event{}, fmt.Errorf("%w: %s", ErrExists, sp.ID)
 	} else if !errors.Is(err, job.ErrNotFound) {
-		return nil, err
+		return nil, job.Event{}, err
 	}
 	now := s.clock.Now()
 	j := &job.Job{ID: sp.ID, ParentID: sp.ParentID, Project: sp.Project, Session: sp.Session,
 		Account: sp.Account, State: job.Queued, CreatedAt: now,
 		ExpectedDuration: sp.ExpectedDuration, MaxRuntime: sp.MaxRuntime, StallAfter: sp.StallAfter}
-	return j, s.store.Save(ctx, j, job.Event{JobID: j.ID, At: now, Kind: job.EvState, Detail: "submitted"})
+	return j, job.Event{JobID: j.ID, At: now, Kind: job.EvState, Detail: "submitted"}, nil
 }
 
-// Cancel stops a job and marks it cancelled.
+// Cancel stops a job and marks it cancelled. A job that is already finished
+// cannot be cancelled (ErrInvalidState).
 func (s *Supervisor) Cancel(ctx context.Context, id, reason string) error {
 	j, err := s.store.Get(ctx, id)
 	if err != nil {
 		return err
+	}
+	if !job.CanTransition(j.State, job.Cancelled) || j.State.Terminal() {
+		return fmt.Errorf("%w: job %s is %s, cannot cancel", ErrInvalidState, id, j.State)
 	}
 	if j.State.Active() {
 		if err := s.rt.Stop(ctx, j); err != nil {

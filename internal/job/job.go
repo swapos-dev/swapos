@@ -21,15 +21,23 @@ const (
 	Done           State = "done"
 	Failed         State = "failed"
 	Cancelled      State = "cancelled"
+	// Paused is a user-requested hold: no process, never started by Tick until
+	// resumed (Paused → Queued) or cancelled.
+	Paused State = "paused"
 )
 
 var transitions = map[State][]State{
-	Queued:         {Running, Cancelled},
-	Running:        {SuspendedLimit, Stalled, Overrun, Done, Failed, Cancelled},
+	Queued:         {Running, Cancelled, Paused},
+	Running:        {SuspendedLimit, Stalled, Overrun, Done, Failed, Cancelled, Paused},
 	SuspendedLimit: {WaitingReset, Running, Cancelled},
 	WaitingReset:   {Running, Cancelled},
-	Stalled:        {Running, SuspendedLimit, Failed, Cancelled},
-	Overrun:        {Running, SuspendedLimit, Stalled, Done, Failed, Cancelled},
+	Stalled:        {Running, SuspendedLimit, Failed, Cancelled, Paused},
+	Overrun:        {Running, SuspendedLimit, Stalled, Done, Failed, Cancelled, Paused},
+	Paused:         {Queued, Cancelled},
+	// Failed → Queued and Cancelled → Queued exist only for an explicit retry
+	// (Supervisor.Retry); no timer ever takes them.
+	Failed:    {Queued},
+	Cancelled: {Queued},
 }
 
 // Terminal reports whether no further transition is possible.
@@ -114,6 +122,8 @@ func (j *Job) Transition(to State, reason string, now time.Time) (Event, error) 
 	}
 	if to.Terminal() {
 		j.FinishedAt = now
+	} else if from.Terminal() {
+		j.FinishedAt = time.Time{} // retried
 	}
 	return Event{JobID: j.ID, At: now, Kind: EvState, Detail: fmt.Sprintf("%s → %s: %s", from, to, reason)}, nil
 }

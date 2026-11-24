@@ -53,6 +53,10 @@ CREATE TABLE IF NOT EXISTS events (
 	detail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS events_job ON events(job_id, id);
+CREATE TABLE IF NOT EXISTS specs (
+	job_id TEXT PRIMARY KEY REFERENCES jobs(id),
+	spec   TEXT NOT NULL
+);
 `
 
 // Open opens (and creates if needed) the store at path.
@@ -112,6 +116,13 @@ func (s *Store) Save(ctx context.Context, j *Job, events ...Event) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := saveTx(ctx, tx, j, events); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func saveTx(ctx context.Context, tx *sql.Tx, j *Job, events []Event) error {
 	ph := strings.TrimSuffix(strings.Repeat("?,", 20), ",")
 	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO jobs (`+cols+`) VALUES (`+ph+`)`, args(j)...); err != nil {
 		return err
@@ -122,7 +133,7 @@ func (s *Store) Save(ctx context.Context, j *Job, events ...Event) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // AddEvents appends events without changing any job.
