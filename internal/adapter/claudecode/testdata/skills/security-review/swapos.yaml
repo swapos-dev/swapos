@@ -1,0 +1,11 @@
+id: security-review
+version: 1.2.0
+source: {repo: example.org/skills/security, ref: v1.2.0}
+license: Apache-2.0
+providers: [claude-code]
+requires: {tools: [Bash, Read], mcp: [memory]}
+permissions: {network: false, write: ["**"]}
+triggers: ["review the diff", "security review"]
+hooks:
+  - event: pretooluse
+    matcher: Bash

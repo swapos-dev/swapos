@@ -1,0 +1,3 @@
+- authn and authz paths
+- raw SQL
+- file upload

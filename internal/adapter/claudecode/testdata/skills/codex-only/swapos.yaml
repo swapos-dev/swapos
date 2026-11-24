@@ -1,0 +1,6 @@
+id: codex-only
+version: 1.0.0
+providers: [codex]
+hooks:
+  - event: posttooluse
+    matcher: Edit
