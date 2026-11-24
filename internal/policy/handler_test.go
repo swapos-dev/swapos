@@ -67,6 +67,8 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("SWAPOS_POLICY_PATH", dir)
+	t.Setenv("SWAPOS_STATE_DIR", t.TempDir()) // decisions are audited; keep that out of the real state dir
+	t.Setenv("SWAPOS_SOCKET", "")
 
 	t.Run("deny", func(t *testing.T) {
 		m, _ := run(t, pre("Bash", map[string]any{"command": "cd x && /usr/bin/git push -f"}))

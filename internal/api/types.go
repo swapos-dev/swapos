@@ -6,6 +6,7 @@ package api
 import (
 	"time"
 
+	"github.com/swapos-dev/swapos/internal/audit"
 	"github.com/swapos-dev/swapos/internal/job"
 )
 
@@ -68,6 +69,22 @@ type ActionRequest struct {
 // Health is the body of GET /v1/health.
 type Health struct {
 	Version string `json:"version"`
+}
+
+// AuditQuery is the query of GET /v1/audit. Zero values mean "any"; Limit 0 is
+// the server default (100, max 1000).
+type AuditQuery struct {
+	Session  string
+	Decision string
+	Since    time.Duration
+	Limit    int
+}
+
+// AuditResponse is the body of GET /v1/audit: records oldest first, and the
+// number of unreadable lines that were skipped.
+type AuditResponse struct {
+	Records []audit.Record `json:"records"`
+	Skipped int            `json:"skipped"`
 }
 
 func viewOf(j *job.Job) JobView {

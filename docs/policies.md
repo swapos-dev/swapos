@@ -166,6 +166,42 @@ swapos policy test --tool Bash --input '{"command":"git push -f"}' [--cwd DIR]
 push to main, `rm -rf /`, pipe-to-shell, secrets writes, `git reset --hard`). Nothing
 installs it; copy it into one of the directories above and edit it.
 
+## Audit
+
+Every decision of the policy hook is recorded: `allow`, `ask`, `deny`, and `error` (a policy
+file or tool_input that could not be loaded or evaluated, where the hook answers `ask`). A call
+that no rule matched is not recorded.
+
+**What a record holds** (one JSON line): `time` (UTC), `session_id`, `agent_id`, `tool_use_id`,
+`tool`, `cwd`, `decision`, the matched `rules` (id, decision, source file), `reason`,
+`input_sha256` (SHA-256 of the raw `tool_input`) and `summary`: the one most telling field,
+which is `command` for Bash, `file_path` for Read, Write and Edit, `url` for WebFetch, empty for
+other tools, cut to 512 bytes.
+
+**What it does not hold:** the full `tool_input`. File contents, edit bodies and everything
+else in it are not stored, only the digest (to match a record to a transcript) and the summary.
+A summary can still contain a secret that was typed into a command line, so the files are `0600`
+in a `0700` directory and are not meant to be shared as they are.
+
+**Where it goes.** The hook posts the record to the daemon (`POST /v1/audit`, 750 ms timeout),
+which appends it to `<state_dir>/audit/policy.jsonl`. If `SWAPOS_SOCKET` is not set, the daemon
+is down or slow, or it refuses the record, the hook appends the line to
+`<state_dir>/audit/policy-fallback.jsonl` instead. Files are created `0600` in a `0700`
+directory, opened append-only, one write per line, and a symlink at the file path is refused. If
+even that fails, the hook prints one line to stderr and goes on.
+
+Auditing never changes the decision and never waits longer than the timeout above. A broken
+audit log loses records; it does not turn a `deny` into an `allow` or an `ask`.
+
+**Reading it:** `swapos audit [--session ID] [--decision D] [--since 1h] [--limit N] [--json]`
+or `GET /v1/audit` (`docs/api.md`). Both files are merged by time; lines that cannot be parsed
+are skipped and counted. Nothing rotates or prunes the files yet.
+
+**Known limit.** Jobs run under the same uid as the daemon. An agent that runs shell commands can
+therefore read the audit files, and can post forged records to the daemon's socket or append to
+the fallback file. The log is evidence of what the hook saw in a normal run, not a tamper-proof
+trail. Running each job as its own user is future work.
+
 ## Limits
 
 Be honest about what a text-level policy cannot see:

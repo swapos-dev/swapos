@@ -14,6 +14,7 @@ import (
 
 	"github.com/swapos-dev/swapos/internal/agent/claude"
 	"github.com/swapos-dev/swapos/internal/api"
+	"github.com/swapos-dev/swapos/internal/audit"
 	"github.com/swapos-dev/swapos/internal/cgroup"
 	"github.com/swapos-dev/swapos/internal/clock"
 	"github.com/swapos-dev/swapos/internal/ctxguard"
@@ -40,7 +41,8 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	for _, d := range []string{cfg.StateDir, cfg.SessionStore, cfg.LogsDir} {
+	auditDir := filepath.Join(cfg.StateDir, "audit")
+	for _, d := range []string{cfg.StateDir, cfg.SessionStore, cfg.LogsDir, auditDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return fmt.Errorf("create %s: %w", d, err)
 		}
@@ -50,6 +52,16 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 		return fmt.Errorf("open job store: %w", err)
 	}
 	defer store.Close()
+
+	// A broken audit log must not stop the daemon: without it /v1/audit answers
+	// 501 and the hooks write their fallback file instead.
+	var apiOpts []api.Option
+	if alog, err := audit.Open(auditDir); err != nil {
+		log.Error("audit log disabled", "error", err)
+	} else {
+		defer alog.Close()
+		apiOpts = append(apiOpts, api.WithAudit(alog))
+	}
 
 	var cgroups claude.CgroupFactory = claude.NoopCgroups{}
 	if root := cfg.ResolveCgroupRoot(); root != "" {
@@ -103,7 +115,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	apiCtx, stopAPI := context.WithCancel(context.Background())
 	apiDone := make(chan error, 1)
 	go func() {
-		apiDone <- api.Serve(apiCtx, ln, api.NewHandler(api.Combine(sup, store), transcriptTail(rt, store), version.Version))
+		apiDone <- api.Serve(apiCtx, ln, api.NewHandler(api.Combine(sup, store), transcriptTail(rt, store), version.Version, apiOpts...))
 	}()
 	log.Info("serving", "socket", cfg.Socket, "state_dir", cfg.StateDir, "tick", cfg.Tick.String())
 

@@ -42,7 +42,7 @@ Clients (`swapos job`) pick the socket in this order: `--socket PATH`, the
 | 409 | the job's state does not allow it, or the id already exists |
 | 413 | request body over 1 MiB |
 | 500 | anything else |
-| 501 | the daemon has no log source |
+| 501 | the daemon has no log source, or no audit log |
 
 ## Routes
 
@@ -59,6 +59,19 @@ Clients (`swapos job`) pick the socket in this order: `--socket PATH`, the
 | `POST /v1/jobs/{id}/resume` | `paused` → `queued`; the next tick starts it and resumes the session |
 | `POST /v1/jobs/{id}/kill` | cancel the job |
 | `POST /v1/jobs/{id}/retry` | `failed` or `cancelled` → `queued`; keeps the session, resets restarts, nudges and the runtime clock |
+
+| `POST /v1/audit` | append one policy audit record (an `AuditRecord`); `204` |
+| `GET /v1/audit?session=&decision=&since=&limit=` | audit records, oldest first: `{"records": […], "skipped": n}` |
+
+The audit routes are used by the policy hook and `swapos audit` (`docs/policies.md`, "Audit").
+`POST` takes the record as the body: `time` (RFC 3339), `session_id`, `agent_id` (optional),
+`tool_use_id`, `tool`, `cwd`, `decision` (`allow`, `ask`, `deny` or `error`), `rules`
+(`[{id, decision, source}]`, at most 64), `reason`, `input_sha256`, `summary`. The record is
+validated (`400`): a known decision, a time, and field lengths (ids 256 bytes, `cwd` and `reason`
+4096, `summary` 512 plus the `…`). The body cap and strict decoding of the other routes apply.
+`GET` filters by exact `session`, by `decision`, and by age (`since` is a duration such as `1h`);
+`limit` keeps the newest N records (default 100, max 1000). `skipped` counts unreadable lines in
+the log files. Without an audit log both routes answer `501`.
 
 `pause`, `resume`, `kill` and `retry` take an optional body `{"reason": "…"}` and
 answer with the job's new `JobView`. Pausing is allowed from `queued`, `running`,
@@ -132,7 +145,12 @@ swapos job show demo [--json]        # job and its last 20 events
 swapos job logs demo -n 200
 swapos job tree demo
 swapos job pause|resume|kill|retry demo [--reason "…"]
+swapos audit [--session ID] [--decision deny] [--since 1h] [--limit 100] [--json]
 ```
+
+`swapos audit` prints a table (time, decision, tool, rule ids, summary cut to 80 characters).
+If the daemon cannot be reached it reads the audit files in the state directory and says so
+on stderr.
 
 `submit` prints the job id. On failure the command prints the daemon's error
 message and exits 1; usage errors exit 2.

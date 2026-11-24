@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+
+	"github.com/swapos-dev/swapos/internal/audit"
 )
 
 const maxResponse = 64 << 20
@@ -163,6 +165,31 @@ func (c *Client) Retry(ctx context.Context, id string) (JobView, error) {
 func (c *Client) action(ctx context.Context, id, verb, reason string) (JobView, error) {
 	var v JobView
 	return v, c.doJSON(ctx, http.MethodPost, jobPath(id, "/"+verb), nil, ActionRequest{Reason: reason}, &v)
+}
+
+// Audit appends one policy audit record.
+func (c *Client) Audit(ctx context.Context, rec audit.Record) error {
+	_, err := c.do(ctx, http.MethodPost, "/v1/audit", nil, rec)
+	return err
+}
+
+// AuditList returns audit records, oldest first.
+func (c *Client) AuditList(ctx context.Context, q AuditQuery) (AuditResponse, error) {
+	v := url.Values{}
+	if q.Session != "" {
+		v.Set("session", q.Session)
+	}
+	if q.Decision != "" {
+		v.Set("decision", q.Decision)
+	}
+	if q.Since > 0 {
+		v.Set("since", q.Since.String())
+	}
+	if q.Limit > 0 {
+		v.Set("limit", strconv.Itoa(q.Limit))
+	}
+	var out AuditResponse
+	return out, c.doJSON(ctx, http.MethodGet, "/v1/audit", v, nil, &out)
 }
 
 func jobPath(id, suffix string) string { return "/v1/jobs/" + url.PathEscape(id) + suffix }

@@ -10,7 +10,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
+	"github.com/swapos-dev/swapos/internal/audit"
+	"github.com/swapos-dev/swapos/internal/audit/emit"
 	"github.com/swapos-dev/swapos/internal/hook"
 )
 
@@ -325,16 +328,36 @@ func Handler(ctx context.Context, in *hook.Input) (*hook.Output, error) {
 	}
 	set, err := Load(cwd)
 	if err != nil {
+		auditCall(ctx, in, cwd, audit.Error, err.Error(), nil)
 		return nil, err
 	}
 	res, err := Evaluate(set.Rules, Request{Tool: in.ToolName, Input: in.ToolInput, Cwd: cwd})
 	if err != nil {
+		auditCall(ctx, in, cwd, audit.Error, err.Error(), nil)
 		return nil, err
 	}
 	if res.Decision == hook.DecisionNone {
 		return nil, nil
 	}
-	return &hook.Output{Decision: res.Decision, Reason: res.Reason()}, nil
+	reason := res.Reason()
+	auditCall(ctx, in, cwd, res.Decision, reason, res.Matches)
+	return &hook.Output{Decision: res.Decision, Reason: reason}, nil
+}
+
+// auditCall reports one decision to the audit log. It returns nothing and
+// cannot change the decision: emit.Emit swallows every failure and is bounded
+// by its own timeout.
+func auditCall(ctx context.Context, in *hook.Input, cwd, decision, reason string, matches []Matched) {
+	defer func() { _ = recover() }() // a bug in auditing must not turn a deny into an ask
+	rules := make([]audit.Rule, 0, len(matches))
+	for _, m := range matches {
+		rules = append(rules, audit.Rule{ID: m.ID, Decision: m.Decision, Source: m.Source})
+	}
+	emit.Emit(ctx, audit.Record{
+		Time: time.Now(), SessionID: in.SessionID, AgentID: in.AgentID, ToolUseID: in.ToolUseID,
+		Tool: in.ToolName, Cwd: cwd, Decision: decision, Rules: rules, Reason: reason,
+		InputSHA256: audit.Digest(in.ToolInput), Summary: audit.Summary(in.ToolName, in.ToolInput),
+	})
 }
 
 // Register installs the policy handler on PreToolUse.

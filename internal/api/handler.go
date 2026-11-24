@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/swapos-dev/swapos/internal/audit"
 	"github.com/swapos-dev/swapos/internal/job"
 	"github.com/swapos-dev/swapos/internal/supervisor"
 )
@@ -61,16 +62,32 @@ var allStates = map[job.State]bool{
 	job.Cancelled: true, job.Paused: true,
 }
 
+// AuditLog is the policy audit store behind /v1/audit. *audit.Log satisfies it.
+type AuditLog interface {
+	Append(audit.Record) error
+	Read(audit.Filter) (audit.Result, error)
+}
+
+// Option configures NewHandler.
+type Option func(*handler)
+
+// WithAudit enables the /v1/audit routes. Without it they answer 501.
+func WithAudit(a AuditLog) Option { return func(h *handler) { h.audit = a } }
+
 type handler struct {
 	b       Backend
 	logs    LogsFunc
 	version string
+	audit   AuditLog
 }
 
 // NewHandler returns the /v1 API. logs may be nil (the logs route then answers
-// 501).
-func NewHandler(b Backend, logs LogsFunc, version string) http.Handler {
+// 501), and so may the audit log (see WithAudit).
+func NewHandler(b Backend, logs LogsFunc, version string, opts ...Option) http.Handler {
 	h := &handler{b: b, logs: logs, version: version}
+	for _, o := range opts {
+		o(h)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", h.health)
 	mux.HandleFunc("POST /v1/jobs", h.submit)
@@ -85,6 +102,8 @@ func NewHandler(b Backend, logs LogsFunc, version string) http.Handler {
 		return b.Cancel(ctx, id, orReason(reason, "killed by user"))
 	}))
 	mux.HandleFunc("POST /v1/jobs/{id}/retry", h.action(func(ctx context.Context, id, _ string) error { return b.Retry(ctx, id) }))
+	mux.HandleFunc("POST /v1/audit", h.auditAppend)
+	mux.HandleFunc("GET /v1/audit", h.auditList)
 	return jsonErrors(mux)
 }
 

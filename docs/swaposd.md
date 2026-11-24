@@ -57,7 +57,12 @@ stall_after: 15m
 | `<state_dir>/sessions/` | `0700` | shared Claude session store, `locks/` per session |
 | `<state_dir>/logs/<job>/` | dirs `0700`, files `0600` | agent stdout (stream JSON, contains account details) and stderr |
 | `<state_dir>/handoff/` | | agent-written handoffs (context guard) |
+| `<state_dir>/audit/` | dir `0700`, files `0600` | policy audit log: `policy.jsonl` (written by the daemon), `policy-fallback.jsonl` (written by hooks while the daemon was unreachable); see `docs/policies.md` |
 | socket | `0600`, directory `0700` | the API |
+
+If the audit log cannot be opened (for example a symlink sits at `policy.jsonl`), the daemon logs
+`audit log disabled` and keeps running; `/v1/audit` then answers `501` and the hooks write their
+fallback file.
 
 ## Start, stop, restart
 
@@ -114,5 +119,4 @@ the hooks and any `swapos job …` call made by the agent use this daemon's stat
 - Account pool and automatic switching: SWAPOS-18 (ADR-0005). One static account only.
 - Delivery of job events to the parent session: SWAPOS-24. Events are stored, shown in the
   parent's timeline and logged (`job event`), not pushed to the parent.
-- Audit log: T3 of SWAPOS-25.
 - Sub-agent re-launch hints on resume and the memory pre-fetch for handoffs (SWAPOS-40).
