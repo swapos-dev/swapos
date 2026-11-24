@@ -1,0 +1,17 @@
+#!/sbin/openrc-run
+# swaposd: SwapOS control-plane daemon.
+description="SwapOS daemon"
+supervisor="supervise-daemon"
+# The wrapper mirrors the log to /var/log/swaposd.log and to the console.
+command="/usr/libexec/swaposd-run"
+respawn_delay=2
+respawn_max=0
+
+depend() {
+	need localmount
+	after net docker swapos-bootinfo
+}
+
+start_pre() {
+	checkpath --file --mode 0640 /var/log/swaposd.log
+}

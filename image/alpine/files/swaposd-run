@@ -1,0 +1,5 @@
+#!/bin/sh
+# Run swaposd, logging to /var/log/swaposd.log and to the console (serial).
+# State dir is /var/lib/swapos (the data volume when present).
+LOG=/var/log/swaposd.log
+exec /usr/sbin/swaposd "$@" 2>&1 | tee -a "$LOG" > /dev/console

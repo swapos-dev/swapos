@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+# Prints boot facts to the console so the smoke test can assert on them.
+# Busybox has no findmnt and its stat does not name cgroup2, so read /proc/mounts.
+description="Print SwapOS boot facts to the console"
+
+depend() {
+	need localmount
+	before swaposd
+}
+
+start() {
+	rootopts=$(awk '$2 == "/" { o = $4 } END { print o }' /proc/mounts)
+	data=$(awk '$2 == "/var/lib/swapos" { s = $1 } END { print (s == "" ? "none" : s) }' /proc/mounts)
+	cg=$(awk '$2 == "/sys/fs/cgroup" { t = $3 } END { print (t == "" ? "none" : t) }' /proc/mounts)
+	{
+		echo "swapos-boot: rootopts=$rootopts"
+		echo "swapos-boot: data=$data"
+		echo "swapos-boot: cgroup=$cg"
+	} > /dev/console
+	return 0
+}

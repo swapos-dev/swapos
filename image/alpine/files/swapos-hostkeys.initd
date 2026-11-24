@@ -1,0 +1,24 @@
+#!/sbin/openrc-run
+# The root is read-only, so sshd's host keys live under /run/swapos/ssh, which
+# points at the data volume when it is mounted (keys survive reboots) and at a
+# tmpfs directory otherwise (new keys every boot). sshd's own key generation is
+# off (sshd_disable_keygen in /etc/conf.d/sshd): it would write to /etc/ssh.
+description="Prepare the SSH host key directory"
+
+depend() {
+	need localmount
+	before sshd
+}
+
+start() {
+	mkdir -p /run/swapos
+	if awk '$2 == "/var/lib/swapos" { f = 1 } END { exit !f }' /proc/mounts; then
+		checkpath --directory --mode 0700 /var/lib/swapos/ssh
+		ln -sfn /var/lib/swapos/ssh /run/swapos/ssh
+	else
+		checkpath --directory --mode 0700 /run/swapos/ssh
+	fi
+	key=/run/swapos/ssh/ssh_host_ed25519_key
+	[ -f "$key" ] || ssh-keygen -q -N "" -t ed25519 -f "$key" || return 1
+	return 0
+}
