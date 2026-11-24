@@ -131,3 +131,69 @@ the requested model), manual drain, schedule, the concurrency cap, hysteresis. E
 rejected account gets a reason in the decision. If none is eligible the decision is
 to wait until the earliest window reset or end of limit among the accounts that
 would then be free, never to fall through to a paid key.
+
+## Credentials
+
+Package `internal/account/creds` gives every account its own `CLAUDE_CONFIG_DIR`
+(ADR-0004) and keeps the login on disk safe. OpenBao (ADR-0002, SWAPOS-35) will
+implement the same `Source` interface later.
+
+**Source.** `Source` has `Load(ctx, account)` and `Store(ctx, account, files)`.
+Only two file names are ever handled:
+
+- `.credentials.json`, the Claude Code login: a JSON object with a non-empty
+  string `claudeAiOauth.accessToken`, at most 64 KiB.
+- `.claude.json`, the account profile: a JSON object, at most 16 MiB.
+
+Anything else is an error and is never stored. Error messages never contain file content.
+
+**FileSource** (default `/var/lib/swapos/accounts`) keeps `<Dir>/<account>/`.
+Account names match `^[a-z0-9][a-z0-9_-]{0,31}$`. The base directory and the
+account directory must be real directories owned by the daemon's euid with mode
+0700. Files must be regular, owned by the euid, mode 0600. A violation is an
+error, never a silent fix. Every file operation inside the account directory goes
+through an `os.Root`, so a symlink in any component cannot lead out of it.
+`Store` is atomic: temp file (0600) in the same directory, fsync, rename, fsync of
+the directory. It keeps the previous good copy of a changed file as
+`<file>.prev` (0600) so a bad write can be rolled back by hand; `.prev` files are
+never loaded or synced. Leftover `.tmp-*` files older than a minute are swept on
+`Load` and `Prepare`.
+
+**Materializer** (default run dir `/run/swapos/accounts`, a tmpfs):
+
+- `Prepare` creates `<RunDir>/<account>` (0700) and writes the files (0600). With
+  `RequireTmpfs` it checks the nearest existing ancestor before creating a new
+  run dir, checks the run dir afterwards, and removes a run dir it just created
+  if that check fails. Non-Linux systems report "unsupported".
+- The two files are handled independently. A bad `.claude.json` never blocks
+  `.credentials.json`, and the other way round. Errors of both are joined.
+- **Which side wins.** If both sides have credentials and they differ, the one
+  with the later `claudeAiOauth.expiresAt` wins; the run dir wins on a tie or when
+  either side lacks `expiresAt`. So an operator re-login in the source is picked
+  up by the next `Prepare` (the source profile comes with it), and a stale run dir
+  never overwrites a newer source in `Sync`. Otherwise a changed run-dir file is
+  stored back to the source (the profile follows the same "run dir wins" rule).
+- **Invalid files.** A run-dir `.credentials.json` that is not valid is never
+  stored and never replaced by the older source copy (Claude Code may be
+  mid-write). A broken run-dir profile is restored from the source by `Prepare`.
+- **Identity pin.** If the source `.claude.json` has `oauthAccount.accountUuid`, a
+  sync whose run-dir `.claude.json` has a different or missing `accountUuid` is
+  rejected for both files (`ErrIdentity`). A job cannot swap another account's
+  login into this one.
+- `Sync` copies changed run-dir files to the source (a refresh survives a reboot).
+  A symlink, a file that is not 0600 or not owned by the euid is an error and is
+  not read.
+- `Remove` runs `Sync`, then deletes the run dir. The dir is kept and an error
+  returned while the run-dir credentials differ from the source and could not be
+  stored (invalid, identity mismatch, store failure). One exception: a file the
+  job made insecure (chmod, symlink, foreign owner) does not block the delete when
+  the credentials are unreadable or equal to the source. `Discard` deletes the
+  run dir without syncing; it is the explicit way out after `ErrIdentity` or a
+  broken token.
+- **Run `Remove` and the last `Sync` only after the claude process has exited.**
+  One mutex per account serialises SwapOS' own `Prepare`, `Sync` and `Remove`, but
+  it cannot stop Claude Code from rewriting a token after the final `Sync`.
+
+**Shared session store.** The store holds transcripts with account details, so
+every directory the runtime creates in it (`<slug>`, `file-history`, `locks`) and the
+per-account `projects/` and `file-history/` parents are mode 0700, whatever the umask.

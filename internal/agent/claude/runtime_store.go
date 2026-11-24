@@ -68,10 +68,15 @@ func ensureLinks(configDir, store, workDir, session string) error {
 		{filepath.Join(configDir, "file-history", session), filepath.Join(store, "file-history", session)},
 	}
 	for _, p := range pairs {
-		if err := os.MkdirAll(p[1], 0o755); err != nil {
+		if err := mkdirPrivate(p[1]); err != nil {
 			return err
 		}
-		if err := os.MkdirAll(filepath.Dir(p[0]), 0o755); err != nil {
+		if parent := filepath.Dir(p[1]); parent != filepath.Clean(store) {
+			if err := os.Chmod(parent, 0o700); err != nil { // e.g. <store>/file-history
+				return err
+			}
+		}
+		if err := mkdirPrivate(filepath.Dir(p[0])); err != nil {
 			return err
 		}
 		if err := linkTo(p[0], p[1]); err != nil {
@@ -79,6 +84,16 @@ func ensureLinks(configDir, store, workDir, session string) error {
 		}
 	}
 	return nil
+}
+
+// mkdirPrivate creates dir (and parents) and forces mode 0700 on dir itself
+// regardless of the umask: the store holds transcripts with account details
+// (ADR-0004), so it is root-only.
+func mkdirPrivate(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return os.Chmod(dir, 0o700)
 }
 
 // linkTo makes link a symlink to target. A wrong symlink is replaced; anything
@@ -109,7 +124,7 @@ type sessionLock struct {
 
 func acquireFileLock(store, session string) (*sessionLock, error) {
 	dir := filepath.Join(store, "locks")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := mkdirPrivate(dir); err != nil {
 		return nil, err
 	}
 	f, err := os.OpenFile(filepath.Join(dir, session+".lock"), os.O_CREATE|os.O_RDWR, 0o644)
