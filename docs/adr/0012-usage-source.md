@@ -1,6 +1,6 @@
 # ADR-0012: Where account usage comes from
 
-- Status: proposed
+- Status: accepted (2026-11-24)
 - Date: 2026-11-24
 - Amends: ADR-0005 (poll cadence, usage inputs)
 
