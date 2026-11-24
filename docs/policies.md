@@ -1,0 +1,191 @@
+# Policies
+
+Policies are rules that gate an agent's tool calls. A `PreToolUse` hook
+(`swapos hook pretooluse`, ADR-0009) evaluates them and answers `allow`, `ask` or
+`deny`, so they hold even if the model ignores a skill (ARCHITECTURE §10).
+
+**Policies are a guard rail, not a boundary.** They catch the common, careless and
+obvious cases. A shell command can be written in more ways than any pattern list can
+cover. The security boundary is the sandbox the agent runs in (container, user,
+network, file system); policies sit on top of it. See [Limits](#limits).
+
+## Files and layers
+
+Policy files are YAML, `*.yaml` or `*.yml`, read from these directories and merged
+in this order (later layers come after earlier ones):
+
+| Layer | Directory |
+| --- | --- |
+| system | `/etc/swapos/policies.d/` |
+| user | `$XDG_CONFIG_HOME/swapos/policies.d/` (default `~/.config/swapos/policies.d/`) |
+| project | `<hook cwd>/.swapos/policies.d/` |
+
+- Files in one directory are read in lexical order. Missing directories are fine.
+- The project layer also covers every parent directory of the hook's working
+  directory (and `$CLAUDE_PROJECT_DIR`). The hook's cwd follows `cd`, and without
+  this a project's gates would stop applying as soon as the agent entered a
+  sub-directory.
+- `SWAPOS_POLICY_PATH` (colon-separated directories) replaces the whole search path.
+  Tests and operators who want a fixed set use it; every directory then counts as one
+  layer, in the order given.
+- Policies are loaded on every hook call; nothing is cached.
+
+**Project policies cannot `allow`.** A repository is untrusted input: if it could
+ship `allow` rules, cloning it would pre-approve tool calls. A project rule with
+`decision: allow` is a load error. Project rules can only add `ask` and `deny`.
+
+## Format
+
+```yaml
+version: 1                       # required, must be 1
+rules:
+  - id: no-force-push            # required; letters, digits . _ -
+    description: "Force-push rewrites shared history."
+    tools: [Bash]                # required; tool_name globs; "*" and MCP names work
+    match:                       # optional; all given matchers must match (AND)
+      command: ['git push * --force*']     # Bash tool_input.command, glob list (OR)
+      command_regex: ['^git push (.* )?-f( |$)']  # RE2, list (OR)
+      path: ['/etc/**', '**/.env*']        # file_path / path / notebook_path
+      field: {url: ['http://*']}           # any top-level string field of tool_input
+    decision: deny               # required: allow | ask | deny
+    reason: "Force-push needs a human"
+    overridable: false           # default false
+```
+
+Decoding is strict: an unknown key, a wrong type, a bad regex, a duplicate YAML key or
+a second YAML document is an error. A rule with no `match` applies to every call of
+its tools.
+
+### Globs
+
+- Tool names, `command` and `field` values: `*` matches any run of characters
+  (including `/` and spaces), `?` one character. No classes, no escapes.
+- `path` globs are `/`-aware: `*` and `?` stay inside one path segment, `**/` matches
+  any number of directories (including none), and a trailing `/**` matches the
+  directory and everything below it. `/etc/**` matches `/etc`, `/etc/hosts` and
+  `/etc/ssh/sshd_config`, not `/etcetera`. `**/.env*` matches `.env` and
+  `/any/where/.env.local`. A leading `~/` is the home directory.
+- Paths are cleaned before matching (`/tmp/../etc/x` → `/etc/x`), relative paths are
+  also tried against the hook's cwd, and symlinks are resolved on a best-effort basis
+  (for a file that does not exist yet, its directory is resolved).
+
+### Matching a Bash command
+
+The `command` and `command_regex` matchers do not look at the raw string only. The
+command line is split into simple commands and each is normalized:
+
+- split on `;`, `&&`, `||`, `|`, `|&`, `&`, newlines, and into the bodies of `$( … )`,
+  backticks, `<( … )`/`>( … )`;
+- quotes and backslashes are removed (`g"i"t push "-f"` → `git push -f`), repeated
+  whitespace is collapsed;
+- leading `VAR=value`, reserved words (`if`, `then`, `do`, `!`, …) and wrappers
+  (`sudo`, `doas`, `env`, `command`, `exec`, `nohup`, `time`, `nice`, `timeout`,
+  `xargs`, …) are stripped, with their options;
+- the directory part of the binary is dropped (`/usr/bin/git` → `git`);
+- `git -C dir -c k=v …` global options before the subcommand are dropped;
+- `sh|bash|zsh|dash|ksh|ash -c '<string>'` and `eval <args>` are parsed again.
+
+A `deny` or `ask` rule matches if **any** simple command matches, or a whole pipeline
+(`curl … | sudo bash` is tested as `curl … | bash`), or the whole line with collapsed
+whitespace. When both `command` and `command_regex` are given, one candidate must
+satisfy both.
+
+An `allow` rule is stricter, because a wrong `allow` skips a human check: it matches
+only if **every** simple command in the line matches, and never when the tokenizer
+flagged the line as complex (redirections, subshells `( … )`, background `&`,
+heredocs, compound commands, unbalanced quotes, `$'…'`). `git status; rm -rf x` is
+therefore not allowed by `command: ['git status*']`.
+
+An `allow` also refuses any segment where normalization removed something: git global
+options (`git -c core.fsmonitor=… status`), leading `VAR=value` (`LD_PRELOAD=… git
+status`), a wrapper (`sudo`, `env`, `nohup`, `timeout`, `xargs`, …) or a binary given
+with a directory (`./git`, `/tmp/x/git`). Such a segment does not match, whatever
+the rule says, so the person is asked. An unknown flag on a known wrapper makes the
+line complex. `deny` and `ask` rules, in contrast, see both the normalized and the
+as-written form of every segment.
+
+`env -S 'string'` / `--split-string` and `sh -c` style invocations are parsed as
+nested commands; if a shell invocation cannot be understood (for example
+`bash -oc …`) every later word, and every run of later words, is tried as a command
+and the line is complex. Nesting deeper than 8 levels stops the parser but keeps the
+remaining text as a candidate for `deny`/`ask` and makes the line complex.
+
+An `allow` rule with `path` matchers matches only if every populated path field
+(`file_path`, `path`, `notebook_path`) matches, both as an absolute path and after
+symlink resolution. `deny`/`ask` match if any spelling matches. A tool input where a
+field a rule inspects (`command`, a path field, a `field` key) is present but not a
+string is an evaluation error, so the hook asks.
+
+## Evaluation
+
+Every rule that matches contributes its decision. The strongest wins:
+**deny > ask > allow**, the same order Claude Code uses. If no rule matches, the hook
+answers `{}` (no decision) and the agent's own permission flow applies. `allow` only
+ever comes from an explicit rule. The reason lists the rules at the winning level:
+`swapos policy deny: no-force-push (Force-push needs a human)`.
+
+### Ids and overriding
+
+Rule ids are unique across all layers. A later **system, user or
+`SWAPOS_POLICY_PATH`** layer may redefine an id from an earlier layer only if the
+earlier rule has `overridable: true`; the new rule replaces it (and decides for itself
+whether it is overridable). Redefining a non-overridable id, or an id twice inside one
+layer, is an error.
+
+**The project layer can never override anything**, whatever `overridable` says: a rule
+id that already exists in an earlier layer is a load error (the hook answers `ask`).
+`overridable` is a delegation between trusted layers; a repository is untrusted and
+could otherwise neutralize a system rule by reusing its id with a pattern that never
+matches. A project can only add new ids.
+
+## Failure behaviour
+
+Policies fail safe (ADR-0009 §5). Any of these makes the hook answer **`ask`** with the
+problem as the reason, never `allow` and never a crash:
+
+- a policy file or directory that cannot be read, is larger than 1 MiB, or is invalid
+  (the message names the file);
+- a duplicate or illegally redefined rule id; a project rule that allows;
+- a `tool_input` that is not a JSON object;
+- a handler timeout (`SWAPOS_HOOK_TIMEOUT`, default 5 s) or panic.
+
+Missing directories and empty files are not errors.
+
+## Commands
+
+```
+swapos policy check [--cwd DIR]
+    Load and validate every layer; print each effective rule with its layer and file.
+    Exit 1 and list every problem if anything is wrong.
+
+swapos policy test --tool Bash --input '{"command":"git push -f"}' [--cwd DIR]
+    Dry run. Prints the decision, the reason and the matched rule ids.
+```
+
+`packages/policies/default.yaml` is a set of conservative example rules (force-push,
+push to main, `rm -rf /`, pipe-to-shell, secrets writes, `git reset --hard`). Nothing
+installs it; copy it into one of the directories above and edit it.
+
+## Limits
+
+Be honest about what a text-level policy cannot see:
+
+- **Nothing is executed or expanded.** Variables (`$CMD push -f`), globs, aliases,
+  shell functions, `$'\x67it'`, brace expansion and anything computed at run time are
+  invisible. `git push -f` hidden in a script file (`./deploy.sh`), a Makefile target,
+  `find -exec`, `python -c`, `ssh host '…'` or another interpreter is not seen.
+- **Wrappers are a list.** Unknown wrappers are not stripped; unknown tools that run a
+  command given as an argument are not followed.
+- **Rules match the spelling, not the effect.** `git push origin +main`, `git push
+  --mirror` or editing `.git/config` to set a refspec all force an update without
+  `--force`; write rules for the cases you care about, and expect gaps.
+- **Complex lines are matched on a best effort.** Heredoc bodies are parsed as commands
+  (this can cause false positives, which only raise a prompt).
+- **Paths.** Symlink resolution is best effort and racy; hard links and bind mounts are
+  not seen. Only Read/Write/Edit-style tool fields are checked, not paths inside a Bash
+  command.
+- **A `deny` can be bypassed by anything that does not go through the hook**: another
+  agent, a different tool, or a process the agent starts earlier.
+
+Use policies to stop mistakes and to make risky actions visible. Use the sandbox
+(unprivileged user, read-only mounts, no network, no credentials) to contain an agent.

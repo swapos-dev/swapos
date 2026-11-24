@@ -1,0 +1,73 @@
+# SwapOS example policies: conservative defaults, all `ask` or `deny`.
+#
+# This file is an example. SwapOS does not install it anywhere by itself; copy it to
+# /etc/swapos/policies.d/, ~/.config/swapos/policies.d/ or <project>/.swapos/policies.d/
+# and edit it. Format and limits: docs/policies.md. Check with `swapos policy check`.
+#
+# Policies are a guard rail against mistakes, not a sandbox: a shell command can be
+# written in ways no pattern list catches.
+version: 1
+rules:
+  - id: no-force-push
+    description: Force-pushing rewrites shared history.
+    tools: [Bash]
+    match:
+      command_regex:
+        - '^git push (?:.* )?(?:--force\S*|-[a-zA-Z]*f[a-zA-Z]*|\+\S+)(?: |$)'
+    decision: ask
+    reason: "force-push needs a human"
+    overridable: true
+
+  - id: no-push-to-main
+    description: Pushing straight to main or master.
+    tools: [Bash]
+    match:
+      command_regex:
+        - '^git push (?:.* )?(?:\+?[^ :]*:)?(?:refs/heads/)?(?:main|master)(?: |$)'
+    decision: ask
+    reason: "push to main/master goes through a pull request"
+    overridable: true
+
+  - id: no-rm-rf-root-or-home
+    description: Recursive delete of the filesystem root or the home directory.
+    tools: [Bash]
+    match:
+      command_regex:
+        - '^rm (?:.* )?(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?: .*)? (?:/|/\*|(?:~|\$HOME|\$\{HOME\})(?:/\*?)?)(?: |$)'
+        - '^rm (?:.* )?(?:/|/\*|(?:~|\$HOME|\$\{HOME\})(?:/\*?)?) (?:.* )?(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?: |$)'
+    decision: deny
+    reason: "recursive delete of / or the home directory is never intended"
+
+  - id: ask-pipe-to-shell
+    description: Downloading a script and running it unread.
+    tools: [Bash]
+    match:
+      command_regex:
+        - '(?:^| )(?:curl|wget)(?: .*)? \| (?:sh|bash|zsh|dash|ksh|ash)(?: |$)'
+        - '(?:sh|bash|zsh|dash|ksh|ash) -c .*\$\( ?(?:curl|wget) '
+    decision: ask
+    reason: "piping a download into a shell runs unreviewed code"
+    overridable: true
+
+  - id: ask-write-secrets
+    description: Writes to key material, env files and system configuration.
+    tools: [Write, Edit, MultiEdit, NotebookEdit]
+    match:
+      path:
+        - '**/.env*'
+        - '**/*.pem'
+        - '**/id_rsa*'
+        - '/etc/**'
+    decision: ask
+    reason: "secrets and system configuration are edited by a human"
+    overridable: true
+
+  - id: no-git-reset-hard
+    description: git reset --hard discards uncommitted work.
+    tools: [Bash]
+    match:
+      command_regex:
+        - '^git reset (?:.* )?--hard(?: |$)'
+    decision: ask
+    reason: "git reset --hard discards uncommitted work"
+    overridable: true

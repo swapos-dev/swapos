@@ -1,0 +1,378 @@
+// Package policy implements SwapOS policies (ARCHITECTURE §10): YAML rules that a
+// PreToolUse hook evaluates to allow / ask / deny. Policies are guard rails that
+// hold even if the model ignores a skill; the sandbox, not this package, is the
+// security boundary (docs/policies.md).
+//
+// The package fails safe: any problem loading or evaluating policies is returned
+// as an error, which the hook protocol (ADR-0009 §5) turns into `ask`.
+package policy
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+
+	"go.yaml.in/yaml/v3"
+
+	"github.com/swapos-dev/swapos/internal/hook"
+)
+
+// Decisions a rule can carry.
+const (
+	Allow = hook.DecisionAllow
+	Ask   = hook.DecisionAsk
+	Deny  = hook.DecisionDeny
+)
+
+// Matchers are ANDed together; each list is an OR.
+type Matchers struct {
+	Command      []string            `yaml:"command"`
+	CommandRegex []string            `yaml:"command_regex"`
+	Path         []string            `yaml:"path"`
+	Field        map[string][]string `yaml:"field"`
+}
+
+// Rule is one policy rule as written in a policy file.
+type Rule struct {
+	ID          string   `yaml:"id"`
+	Description string   `yaml:"description"`
+	Tools       []string `yaml:"tools"`
+	Match       Matchers `yaml:"match"`
+	Decision    string   `yaml:"decision"`
+	Reason      string   `yaml:"reason"`
+	Overridable bool     `yaml:"overridable"`
+
+	// Source is the file the rule came from; Layer names its layer.
+	Source string `yaml:"-"`
+	Layer  string `yaml:"-"`
+	layer  int
+
+	tools   []*regexp.Regexp
+	cmd     []*regexp.Regexp
+	cmdRe   []*regexp.Regexp
+	paths   []*regexp.Regexp
+	fields  map[string][]*regexp.Regexp
+	hasCmd  bool
+	hasPath bool
+}
+
+type file struct {
+	Version int     `yaml:"version"`
+	Rules   []*Rule `yaml:"rules"`
+}
+
+// Set is the effective rule list after merging all layers.
+type Set struct {
+	Rules []*Rule
+}
+
+// systemDir is the system policy directory; a variable so tests can point elsewhere.
+var systemDir = "/etc/swapos/policies.d"
+
+type layerDir struct {
+	dir   string
+	layer string
+}
+
+// searchDirs returns the policy directories in merge order. SWAPOS_POLICY_PATH
+// (colon-separated) replaces the whole search path.
+//
+// The project layer is <cwd>/.swapos/policies.d. Because an agent can `cd` into a
+// sub-directory and the hook's cwd follows it, every ancestor of cwd is searched
+// too (outermost first), plus $CLAUDE_PROJECT_DIR; otherwise project gates would
+// silently vanish after a `cd`.
+func searchDirs(cwd string) []layerDir {
+	if v := os.Getenv("SWAPOS_POLICY_PATH"); v != "" {
+		var out []layerDir
+		for _, d := range strings.Split(v, ":") {
+			if d != "" {
+				out = append(out, layerDir{d, "path"})
+			}
+		}
+		return out
+	}
+	out := []layerDir{{systemDir, "system"}}
+	if x := os.Getenv("XDG_CONFIG_HOME"); x != "" {
+		out = append(out, layerDir{filepath.Join(x, "swapos", "policies.d"), "user"})
+	} else if h, err := os.UserHomeDir(); err == nil {
+		out = append(out, layerDir{filepath.Join(h, ".config", "swapos", "policies.d"), "user"})
+	}
+	seen := map[string]bool{}
+	var proj []string
+	add := func(root string) {
+		d := filepath.Join(root, ".swapos", "policies.d")
+		if !seen[d] {
+			seen[d] = true
+			proj = append(proj, d)
+		}
+	}
+	if cwd != "" {
+		if abs, err := filepath.Abs(cwd); err == nil {
+			var chain []string
+			for d := abs; ; d = filepath.Dir(d) {
+				chain = append(chain, d)
+				if filepath.Dir(d) == d {
+					break
+				}
+			}
+			for i := len(chain) - 1; i >= 0; i-- { // outermost first
+				add(chain[i])
+			}
+		}
+	}
+	if p := os.Getenv("CLAUDE_PROJECT_DIR"); p != "" {
+		add(p)
+	}
+	for _, d := range proj {
+		out = append(out, layerDir{d, "project"})
+	}
+	return out
+}
+
+// Load reads and merges every policy layer for a hook running in cwd. It returns
+// all problems at once (joined); callers must treat a non-nil error as "policies
+// could not be evaluated" and never as "no rules".
+func Load(cwd string) (*Set, error) {
+	var errs []error
+	set := &Set{}
+	byID := map[string]int{}
+	for li, l := range searchDirs(cwd) {
+		files, err := listFiles(l.dir)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, f := range files {
+			rules, err := parseFile(f)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			for _, r := range rules {
+				r.Source, r.Layer, r.layer = f, l.layer, li
+				if l.layer == "project" && r.Decision == Allow {
+					errs = append(errs, fmt.Errorf("%s: rule %q: project policies may not use decision allow (an untrusted repository could pre-approve tool calls); put allow rules in the user or system layer", f, r.ID))
+					continue
+				}
+				if idx, dup := byID[r.ID]; dup {
+					old := set.Rules[idx]
+					switch {
+					case l.layer == "project":
+						// "overridable" means a later system/user/path layer may override;
+						// an (untrusted) project never may.
+						errs = append(errs, fmt.Errorf("%s: rule %q redefines a rule from %s; project policies cannot override rules", f, r.ID, old.Source))
+					case old.layer == li:
+						errs = append(errs, fmt.Errorf("%s: rule %q is already defined in %s", f, r.ID, old.Source))
+					case !old.Overridable:
+						errs = append(errs, fmt.Errorf("%s: rule %q redefines a rule from %s, which is not overridable", f, r.ID, old.Source))
+					default:
+						set.Rules[idx] = r
+					}
+					continue
+				}
+				byID[r.ID] = len(set.Rules)
+				set.Rules = append(set.Rules, r)
+			}
+		}
+	}
+	return set, joinErrors(errs)
+}
+
+// joinErrors joins errors on one line so they fit a hook reason.
+func joinErrors(errs []error) error {
+	switch len(errs) {
+	case 0:
+		return nil
+	case 1:
+		return errs[0]
+	}
+	parts := make([]string, len(errs))
+	for i, e := range errs {
+		parts[i] = e.Error()
+	}
+	return errors.New(strings.Join(parts, "; "))
+}
+
+// maxFile bounds a policy file; larger files are an error.
+const maxFile = 1 << 20
+
+func listFiles(dir string) ([]string, error) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("policy dir %s: %w", dir, err)
+	}
+	var out []string
+	for _, e := range ents {
+		n := e.Name()
+		ext := strings.ToLower(filepath.Ext(n))
+		if (ext == ".yaml" || ext == ".yml") && !e.IsDir() {
+			out = append(out, filepath.Join(dir, n))
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func parseFile(path string) ([]*Rule, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("policy file %s: %w", path, err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxFile+1))
+	if err != nil {
+		return nil, fmt.Errorf("policy file %s: %w", path, err)
+	}
+	if len(data) > maxFile {
+		return nil, fmt.Errorf("policy file %s: larger than 1 MiB", path)
+	}
+	return Parse(path, data)
+}
+
+// Parse decodes and validates one policy document. name is used in errors.
+func Parse(name string, data []byte) ([]*Rule, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	var doc file
+	if err := dec.Decode(&doc); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, nil // empty file: no rules
+		}
+		return nil, fmt.Errorf("policy file %s: %s", name, strings.Join(strings.Fields(err.Error()), " "))
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("policy file %s: more than one YAML document", name)
+	}
+	if doc.Version != 1 {
+		return nil, fmt.Errorf("policy file %s: unsupported or missing version %d (want 1)", name, doc.Version)
+	}
+	seen := map[string]bool{}
+	for i, r := range doc.Rules {
+		if r == nil {
+			return nil, fmt.Errorf("policy file %s: rule %d is empty", name, i+1)
+		}
+		if err := r.compile(); err != nil {
+			return nil, fmt.Errorf("policy file %s: rule %q: %w", name, r.ID, err)
+		}
+		if seen[r.ID] {
+			return nil, fmt.Errorf("policy file %s: rule %q is defined twice", name, r.ID)
+		}
+		seen[r.ID] = true
+	}
+	return doc.Rules, nil
+}
+
+var idRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+func (r *Rule) compile() error {
+	if !idRe.MatchString(r.ID) {
+		return errors.New("id is required and may contain only letters, digits, '.', '_' and '-'")
+	}
+	switch r.Decision {
+	case Allow, Ask, Deny:
+	default:
+		return fmt.Errorf("decision must be allow, ask or deny (got %q)", r.Decision)
+	}
+	if len(r.Tools) == 0 {
+		return errors.New("tools is required")
+	}
+	var err error
+	if r.tools, err = globs(r.Tools, false, "tools"); err != nil {
+		return err
+	}
+	m := r.Match
+	if m.Command != nil {
+		if r.cmd, err = globs(collapseAll(m.Command), false, "match.command"); err != nil {
+			return err
+		}
+		r.hasCmd = true
+	}
+	if m.CommandRegex != nil {
+		if len(m.CommandRegex) == 0 {
+			return errors.New("match.command_regex is empty")
+		}
+		for _, s := range m.CommandRegex {
+			re, err := regexp.Compile(s)
+			if err != nil {
+				return fmt.Errorf("match.command_regex %q: %w", s, err)
+			}
+			r.cmdRe = append(r.cmdRe, re)
+		}
+		r.hasCmd = true
+	}
+	if m.Path != nil {
+		if r.paths, err = globs(expandHomeAll(m.Path), true, "match.path"); err != nil {
+			return err
+		}
+		r.hasPath = true
+	}
+	if m.Field != nil {
+		if len(m.Field) == 0 {
+			return errors.New("match.field is empty")
+		}
+		r.fields = map[string][]*regexp.Regexp{}
+		for k, v := range m.Field {
+			if k == "" {
+				return errors.New("match.field has an empty key")
+			}
+			if r.fields[k], err = globs(v, false, "match.field."+k); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func globs(list []string, pathMode bool, what string) ([]*regexp.Regexp, error) {
+	if len(list) == 0 {
+		return nil, fmt.Errorf("%s is empty", what)
+	}
+	out := make([]*regexp.Regexp, 0, len(list))
+	for _, g := range list {
+		if g == "" {
+			return nil, fmt.Errorf("%s has an empty pattern", what)
+		}
+		re, err := compileGlob(g, pathMode)
+		if err != nil {
+			return nil, fmt.Errorf("%s %q: %w", what, g, err)
+		}
+		out = append(out, re)
+	}
+	return out, nil
+}
+
+func collapseAll(in []string) []string {
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = strings.Join(strings.Fields(s), " ")
+	}
+	return out
+}
+
+func expandHomeAll(in []string) []string {
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = expandHome(s)
+	}
+	return out
+}
+
+func expandHome(s string) string {
+	if s == "~" || strings.HasPrefix(s, "~/") {
+		if h, err := os.UserHomeDir(); err == nil && h != "" {
+			return h + s[1:]
+		}
+	}
+	return s
+}
