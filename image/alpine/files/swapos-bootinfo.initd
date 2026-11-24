@@ -12,7 +12,12 @@ start() {
 	rootopts=$(awk '$2 == "/" { o = $4 } END { print o }' /proc/mounts)
 	data=$(awk '$2 == "/var/lib/swapos" { s = $1 } END { print (s == "" ? "none" : s) }' /proc/mounts)
 	cg=$(awk '$2 == "/sys/fs/cgroup" { t = $3 } END { print (t == "" ? "none" : t) }' /proc/mounts)
+	# mode, owner and group of the managed settings file and its directory (ADR-0010)
+	ms=$(stat -c '%a %u:%g' /etc/claude-code/managed-settings.json 2>/dev/null || echo missing)
+	msdir=$(stat -c '%a %u:%g' /etc/claude-code 2>/dev/null || echo missing)
 	{
+		echo "swapos-boot: managed-settings=$ms"
+		echo "swapos-boot: managed-settings-dir=$msdir"
 		echo "swapos-boot: rootopts=$rootopts"
 		echo "swapos-boot: data=$data"
 		echo "swapos-boot: cgroup=$cg"

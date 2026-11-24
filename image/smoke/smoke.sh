@@ -93,6 +93,28 @@ else
   echo "smoke: FAIL - cgroup v2 not mounted at /sys/fs/cgroup" >&2; fail=1
 fi
 
+# Managed settings (ADR-0010): the hooks cannot be switched off by a job only if
+# the file is root-owned and not writable by anyone else.
+ms="$(grep -o 'swapos-boot: managed-settings=[^\r]*' "$LOG" | tail -n1 | cut -d= -f2- | tr -d '\r' || true)"
+msdir="$(grep -o 'swapos-boot: managed-settings-dir=[^\r]*' "$LOG" | tail -n1 | cut -d= -f2- | tr -d '\r' || true)"
+if [ "$ms" = "644 0:0" ]; then
+  echo "smoke: ok - /etc/claude-code/managed-settings.json is 0644 root:root"
+else
+  echo "smoke: FAIL - managed-settings.json is '${ms:-missing}', want '644 0:0'" >&2; fail=1
+fi
+if [ "$msdir" = "755 0:0" ]; then
+  echo "smoke: ok - /etc/claude-code is 0755 root:root"
+else
+  echo "smoke: FAIL - /etc/claude-code is '${msdir:-missing}', want '755 0:0'" >&2; fail=1
+fi
+# swaposd checks the file at start and refuses to run on a bad one.
+if grep -q 'managed settings ' "$LOG"; then
+  echo "smoke: FAIL - swaposd rejected the managed settings file:" >&2
+  grep 'managed settings ' "$LOG" | tail -n3 >&2; fail=1
+else
+  echo "smoke: ok - swaposd accepted the managed settings file"
+fi
+
 # OpenRC prints "* Starting sshd ... [ ok ]" (Debian/systemd prints its own form;
 # the Debian variant will add its pattern when it moves to this shared script).
 if grep -qE 'Starting sshd .*\[ ok \]|Started (ssh|sshd)\.service' "$LOG"; then

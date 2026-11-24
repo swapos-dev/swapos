@@ -34,6 +34,8 @@ All keys are optional. Durations are Go durations (`30s`, `10m`). Unknown keys a
 | `stall_after`, `tool_timeout`, `max_runtime`, `reset_margin`, `handoff_grace` | `0` = supervisor default (10m, 30m, 4h, 2m, 10m) | timers of ADR-0006 |
 | `context_soft`, `context_hard` | `0` = default (0.70, 0.90) | fractions of the model window (`docs/context-guard.md`); also exported to the hooks as `SWAPOS_CONTEXT_SOFT` / `SWAPOS_CONTEXT_HARD` |
 | `context_windows` | none | map of exact model id to window in tokens |
+| `hooks.delivery` | `flag` | how the hooks reach Claude Code: `flag` = `claude --settings` per job; `managed` = a root-owned managed settings file (ADR-0010). See "Hooks installed for jobs". The image sets `managed`. |
+| `managed_settings` | `/etc/claude-code/managed-settings.json` | the file checked when `hooks.delivery` is `managed` |
 | `hooks.policy` | `true` | install the PreToolUse policy gate (`docs/policies.md`) |
 | `hooks.outstore`, `hooks.ctxguard` | `true`, `true` | install the PostToolUse handlers (`docs/output-sandbox.md`, `docs/context-guard.md`). Both run inside one `swapos hook posttooluse` command and cannot be switched separately: set both or neither, a mix is refused. |
 
@@ -91,7 +93,7 @@ as above.
 
 ## Hooks installed for jobs
 
-Every job runs `claude --settings '<json>'` with:
+The hooks are the same in both delivery modes (`hooks.delivery`, ADR-0010):
 
 ```json
 {"hooks":{
@@ -101,15 +103,46 @@ Every job runs `claude --settings '<json>'` with:
 ```
 
 `PreToolUse` is present when `hooks.policy` is on, `PostToolUse` when the post hooks are on (the
-output sandbox looks at Bash results itself). Claude Code merges these with the user's and
-project's own hooks.
+output sandbox looks at Bash results itself).
 
-The JSON also sets `"disableAllHooks": false`. Claude Code merges settings by key and a
-`.claude/settings.json` or `.claude/settings.local.json` in the job's directory (written by the
-agent, or shipped in a repo) could otherwise set `"disableAllHooks": true` and switch the policy
-hook off. `--settings` ranks above project and local settings, so pinning the key to `false`
-closes that. It does not help against a managed-settings policy; the stronger fix is to ship a
-managed-settings file with `allowManagedHooksOnly` in the image. That is a follow-up.
+### `managed` — the image (recommended)
+
+The Alpine image ships a root-owned `/etc/claude-code/managed-settings.json` (mode `0644`, in a
+`0755` root-owned directory, on the read-only root). It holds the hooks above plus
+`"allowManagedHooksOnly": true`. Claude Code reads managed settings above every user, project,
+local and `--settings` source, and `disableAllHooks` set anywhere else cannot disable managed
+hooks. A job cannot switch the hooks off by writing `.claude/settings*.json`.
+
+- In this mode `swaposd` passes **no** hook `--settings` to `claude`.
+- At every start `swaposd` checks the file and **refuses to start** if it is missing or invalid,
+  not owned by root, writable by group or others (also its directory), lacks
+  `allowManagedHooksOnly: true`, sets `disableAllHooks: true`, or its `hooks` differ from the
+  configured ones (for example after changing `hooks.*` or `swapos_binary`). `swaposd
+  --check-config` runs the same check.
+- The image build renders the file with `swaposd --print-managed-settings`, so it always matches
+  the daemon's hook table. Changing the hook set means rebuilding the image.
+- Side effects of `allowManagedHooksOnly`: hooks from the job's project and from the user's
+  settings no longer run on the image, and Claude Code's `/goal` command is unavailable.
+
+### `flag` — hosts where SwapOS does not own `/etc` (default)
+
+Every job runs `claude --settings '<json>'`, where the JSON is the hooks above plus
+`"disableAllHooks": false`. Claude Code merges settings by key, and a `.claude/settings.json` or
+`.claude/settings.local.json` in the job's directory (written by the agent, or shipped in a repo)
+could otherwise set `"disableAllHooks": true` and switch the policy hook off. `--settings` ranks
+above project and local settings, so pinning the key to `false` closes that. Claude Code merges
+the hooks with the user's and project's own.
+
+This mode does **not** resist a managed-settings policy on the host that sets
+`disableAllHooks`, nor anything that edits the user's own `claude` config outside the job. To get
+the stronger guarantee on a non-image host, install the file yourself and set
+`hooks.delivery: managed`:
+
+```sh
+sudo install -d -m 0755 -o root -g root /etc/claude-code
+swaposd --print-managed-settings | sudo tee /etc/claude-code/managed-settings.json >/dev/null
+sudo chmod 0644 /etc/claude-code/managed-settings.json
+```
 
 The agent's environment gets `SWAPOS_STATE_DIR` and `SWAPOS_SOCKET`, so
 the hooks and any `swapos job …` call made by the agent use this daemon's state and socket.

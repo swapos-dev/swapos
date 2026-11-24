@@ -27,7 +27,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	showVersion := fs.Bool("version", false, "print version and exit")
 	configPath := fs.String("config", daemon.DefaultConfigPath, "path of the YAML config file")
-	checkConfig := fs.Bool("check-config", false, "print the effective configuration and exit (0 = valid, 1 = invalid)")
+	checkConfig := fs.Bool("check-config", false, "print the effective configuration and exit (0 = valid, 1 = invalid; with hooks.delivery managed it also checks the managed settings file)")
+	printManaged := fs.Bool("print-managed-settings", false, "print the managed-settings.json the image installs for the configured hooks (ADR-0010) and exit")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -42,9 +43,28 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	})
 
+	if *printManaged {
+		cfg, err := daemon.Load(*configPath, explicit)
+		if err != nil {
+			fmt.Fprintln(stderr, "swaposd:", err)
+			return 1
+		}
+		out, err := cfg.ManagedSettingsJSON()
+		if err != nil {
+			fmt.Fprintln(stderr, "swaposd:", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, out)
+		return 0
+	}
+
 	if *checkConfig {
 		cfg, err := daemon.Load(*configPath, explicit)
 		if err != nil {
+			fmt.Fprintln(stderr, "swaposd:", err)
+			return 1
+		}
+		if err := cfg.VerifyManaged(); err != nil {
 			fmt.Fprintln(stderr, "swaposd:", err)
 			return 1
 		}

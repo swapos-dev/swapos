@@ -56,6 +56,12 @@ console, so the serial log of a VM keeps them. Persistent logs are a later task.
 A blank data disk is not formatted automatically yet; label it
 `mkfs.ext4 -L swapos-data <dev>` until the first-boot wizard does it.
 
+`/etc/claude-code/managed-settings.json` (0644, root, directory 0755) carries the agent
+hooks and `allowManagedHooksOnly`, `/etc/swapos/swaposd.yaml` sets
+`hooks.delivery: managed` and `/usr/bin/swapos` is the binary the hooks call (ADR-0010).
+The build renders the file with `swaposd --print-managed-settings` and checks it with
+`swaposd --check-config`; `swaposd` checks it again at every start.
+
 `swaposd` runs under `supervise-daemon` through `/usr/libexec/swaposd-run`, which
 appends its JSON log to `/var/log/swaposd.log` and to `/dev/console`.
 `swapos-bootinfo` prints root mount options, the data volume source and the
@@ -69,7 +75,9 @@ Boots the qcow2 on a throw-away overlay with a labelled 256 MiB data disk
 - the `swaposd` `"msg":"starting"` JSON line appears within `SMOKE_TIMEOUT` (180 s);
 - root is mounted read-only;
 - the data volume is mounted at `/var/lib/swapos`;
-- `/sys/fs/cgroup` is cgroup v2.
+- `/sys/fs/cgroup` is cgroup v2;
+- `/etc/claude-code/managed-settings.json` is `0644 root:root` and `/etc/claude-code` is `0755 root:root`;
+- `swaposd` does not log a `managed settings …` rejection.
 
 It always kills the VM on exit. It does **not** cover yet: job start/kill and
 reboot reconciliation (TODO stubs; `swaposd` has no job API), networking, SSH,

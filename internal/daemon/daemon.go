@@ -41,6 +41,9 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	if err := cfg.VerifyManaged(); err != nil {
+		return err
+	}
 	auditDir := filepath.Join(cfg.StateDir, "audit")
 	for _, d := range []string{cfg.StateDir, cfg.SessionStore, cfg.LogsDir, auditDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {

@@ -95,3 +95,20 @@ func TestRunStartsAndStops(t *testing.T) {
 		t.Errorf("first line = %v", m)
 	}
 }
+
+func TestPrintManagedSettings(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "c.yaml")
+	if err := os.WriteFile(cfg, []byte("swapos_binary: /usr/bin/swapos\nhooks:\n  delivery: managed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errb bytes.Buffer
+	if code := run(context.Background(), []string{"--print-managed-settings", "--config", cfg}, &out, &errb); code != 0 {
+		t.Fatalf("code %d: %s", code, errb.String())
+	}
+	for _, w := range []string{`"allowManagedHooksOnly": true`, "/usr/bin/swapos hook pretooluse"} {
+		if !strings.Contains(out.String(), w) {
+			t.Errorf("missing %q in %s", w, out.String())
+		}
+	}
+}

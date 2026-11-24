@@ -2,13 +2,16 @@
 # Build the swapos-alpine VM image (qcow2 + raw) with alpine-make-vm-image.
 # Must run as root (it uses loop/nbd devices and chroot). Runs in CI only.
 #
-# Usage: image/alpine/build.sh [path/to/swaposd]   (default: bin/swaposd)
+# Usage: image/alpine/build.sh [path/to/swaposd]   (default: bin/swaposd; swapos is taken from the same
+#        directory, or from $SWAPOS_BIN)
 # Output: out/swapos-alpine.qcow2, out/swapos-alpine.raw
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 SWAPOSD_BIN="${1:-$ROOT/bin/swaposd}"
+# The hooks in the managed settings call `swapos` (ADR-0010); it is built next to swaposd.
+SWAPOS_BIN="${SWAPOS_BIN:-$(dirname "$SWAPOSD_BIN")/swapos}"
 OUT="${OUT:-$ROOT/out}"
 
 # --- Pins -------------------------------------------------------------------
@@ -24,6 +27,7 @@ IMAGE_SIZE="${IMAGE_SIZE:-2G}"
 
 [ "$(id -u)" -eq 0 ] || { echo "build.sh: must run as root" >&2; exit 1; }
 [ -x "$SWAPOSD_BIN" ] || { echo "build.sh: swaposd binary not found: $SWAPOSD_BIN (run 'make build')" >&2; exit 1; }
+[ -x "$SWAPOS_BIN" ] || { echo "build.sh: swapos binary not found: $SWAPOS_BIN (run 'make build')" >&2; exit 1; }
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -50,6 +54,7 @@ mkdir -p "$STAGE"
 cp "$HERE/configure.sh" "$STAGE/configure.sh"
 cp -r "$HERE/files" "$STAGE/files"
 install -m 0755 "$SWAPOSD_BIN" "$STAGE/swaposd"
+install -m 0755 "$SWAPOS_BIN" "$STAGE/swapos"
 chmod +x "$STAGE/configure.sh"
 
 cat > "$WORK/repositories" <<REPOS

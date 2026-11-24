@@ -13,7 +13,7 @@ func TestSettingsGolden(t *testing.T) {
 		hooks Hooks
 		want  string
 	}{
-		{"all", Hooks{true, true, true}, `{"disableAllHooks":false,"hooks":{` + post + `,` + pre + `}}`},
+		{"all", Hooks{Policy: true, Outstore: true, Ctxguard: true}, `{"disableAllHooks":false,"hooks":{` + post + `,` + pre + `}}`},
 		{"policy only", Hooks{Policy: true}, `{"disableAllHooks":false,"hooks":{` + pre + `}}`},
 		{"post only", Hooks{Outstore: true, Ctxguard: true}, `{"disableAllHooks":false,"hooks":{` + post + `}}`},
 		{"none", Hooks{}, ``},
@@ -31,7 +31,7 @@ func TestSettingsGolden(t *testing.T) {
 }
 
 func TestSettingsPinDisableAllHooks(t *testing.T) {
-	for _, h := range []Hooks{{true, true, true}, {Policy: true}, {Outstore: true, Ctxguard: true}} {
+	for _, h := range []Hooks{{Policy: true, Outstore: true, Ctxguard: true}, {Policy: true}, {Outstore: true, Ctxguard: true}} {
 		c := Defaults()
 		c.SwaposBinary, c.Hooks = "/usr/bin/swapos", h
 		s, err := c.Settings()

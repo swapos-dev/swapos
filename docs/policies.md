@@ -220,6 +220,12 @@ Be honest about what a text-level policy cannot see:
 - **Paths.** Symlink resolution is best effort and racy; hard links and bind mounts are
   not seen. Only Read/Write/Edit-style tool fields are checked, not paths inside a Bash
   command.
+- **Hook delivery decides who can switch the hook off.** On the image the hooks come from a
+  root-owned managed settings file with `allowManagedHooksOnly`, so a job cannot disable them with
+  a project or local settings file. With `hooks.delivery: flag` (other hosts) they come from
+  `claude --settings`: that resists project and local settings, but not a managed policy or a
+  process that edits the settings outside the job. A job that runs as root can replace the managed
+  file; see `docs/swaposd.md` and ADR-0010.
 - **A `deny` can be bypassed by anything that does not go through the hook**: another
   agent, a different tool, or a process the agent starts earlier.
 

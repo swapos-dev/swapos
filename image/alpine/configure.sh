@@ -7,12 +7,33 @@ SRC="$(cd "$(dirname "$0")" && pwd)"
 
 # --- swaposd ---------------------------------------------------------------
 install -m 0755 "$SRC/swaposd" /usr/sbin/swaposd
+install -m 0755 "$SRC/swapos" /usr/bin/swapos
 mkdir -p /usr/libexec
 install -m 0755 "$SRC/files/swaposd.initd" /etc/init.d/swaposd
 install -m 0755 "$SRC/files/swaposd-run" /usr/libexec/swaposd-run
 install -m 0755 "$SRC/files/swapos-bootinfo.initd" /etc/init.d/swapos-bootinfo
 install -m 0755 "$SRC/files/swapos-hostkeys.initd" /etc/init.d/swapos-hostkeys
 mkdir -p /var/lib/swapos
+
+# --- Agent hooks as managed settings (ADR-0010) -----------------------------
+# A root-owned file that Claude Code reads above every project, user and flag
+# setting, so a job cannot switch the hooks off. The root is read-only at run
+# time, so it stays as built. swaposd renders it from its own hook table and
+# checks it again at every start (hooks.delivery: managed).
+mkdir -p /etc/swapos
+cat > /etc/swapos/swaposd.yaml <<'CONF'
+swapos_binary: /usr/bin/swapos
+hooks:
+  delivery: managed
+CONF
+chmod 0644 /etc/swapos/swaposd.yaml
+install -d -m 0755 -o root -g root /etc/claude-code
+/usr/sbin/swaposd --config /etc/swapos/swaposd.yaml --print-managed-settings \
+  > /etc/claude-code/managed-settings.json
+chown root:root /etc/claude-code/managed-settings.json
+chmod 0644 /etc/claude-code/managed-settings.json
+# Fails the build when the file does not pass the daemon's own start-up check.
+/usr/sbin/swaposd --config /etc/swapos/swaposd.yaml --check-config > /dev/null
 
 # --- init / services (OpenRC) ---------------------------------------------
 # cgroup v2 unified hierarchy (ADR-0008 rule 3).

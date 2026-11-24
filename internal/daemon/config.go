@@ -41,7 +41,20 @@ type Hooks struct {
 	Policy   bool `yaml:"policy"`   // PreToolUse policy gate
 	Outstore bool `yaml:"outstore"` // PostToolUse output sandbox
 	Ctxguard bool `yaml:"ctxguard"` // PostToolUse context guard
+	// Delivery is how the hooks reach Claude Code: DeliveryFlag (`claude
+	// --settings`, the default) or DeliveryManaged (a root-owned managed
+	// settings file, ADR-0010).
+	Delivery string `yaml:"delivery"`
 }
+
+// Hook delivery modes (ADR-0010).
+const (
+	DeliveryFlag    = "flag"
+	DeliveryManaged = "managed"
+)
+
+// DefaultManagedSettings is where Claude Code reads managed settings on Linux.
+const DefaultManagedSettings = "/etc/claude-code/managed-settings.json"
 
 // Config is the swaposd configuration file. It holds no secrets.
 type Config struct {
@@ -54,6 +67,9 @@ type Config struct {
 	LogsDir      string        `yaml:"logs_dir"`
 	CgroupRoot   string        `yaml:"cgroup_root"` // "" = auto, "none" = disabled
 	Account      Account       `yaml:"account"`
+	// ManagedSettings is the managed settings file checked when
+	// hooks.delivery is "managed".
+	ManagedSettings string `yaml:"managed_settings"`
 
 	// Supervisor timers; zero means the supervisor default (ADR-0006).
 	StallAfter   time.Duration `yaml:"stall_after"`
@@ -80,9 +96,10 @@ var (
 // the host filled in. Host-dependent defaults are applied by Load.
 func Defaults() Config {
 	return Config{
-		Tick:         30 * time.Second,
-		ClaudeBinary: "claude",
-		Hooks:        Hooks{Policy: true, Outstore: true, Ctxguard: true},
+		Tick:            30 * time.Second,
+		ClaudeBinary:    "claude",
+		Hooks:           Hooks{Policy: true, Outstore: true, Ctxguard: true, Delivery: DeliveryFlag},
+		ManagedSettings: DefaultManagedSettings,
 	}
 }
 
@@ -170,7 +187,7 @@ func (c *Config) Validate() error {
 
 	for _, p := range []struct{ name, val string }{
 		{"state_dir", c.StateDir}, {"socket", c.Socket}, {"session_store", c.SessionStore},
-		{"logs_dir", c.LogsDir}, {"cgroup_root", c.CgroupRoot}, {"account.config_dir", c.Account.ConfigDir},
+		{"logs_dir", c.LogsDir}, {"managed_settings", c.ManagedSettings}, {"cgroup_root", c.CgroupRoot}, {"account.config_dir", c.Account.ConfigDir},
 	} {
 		if p.val != "" && !filepath.IsAbs(p.val) && !(p.name == "cgroup_root" && p.val == CgroupOff) {
 			bad("%s must be an absolute path, got %q", p.name, p.val)
@@ -214,6 +231,9 @@ func (c *Config) Validate() error {
 	}
 	if err := c.checkHooks(); err != nil {
 		errs = append(errs, err)
+	}
+	if c.Hooks.Delivery != DeliveryFlag && c.Hooks.Delivery != DeliveryManaged {
+		bad("hooks.delivery must be %q or %q, got %q", DeliveryFlag, DeliveryManaged, c.Hooks.Delivery)
 	}
 	if (c.Account.Name == "") != (c.Account.ConfigDir == "") {
 		bad("account needs both name and config_dir, or neither")
