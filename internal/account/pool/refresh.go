@@ -39,6 +39,9 @@ type TokenRefresher interface {
 	// FlushPending stores tokens an earlier refresh obtained but could not store
 	// (no endpoint call); pending is true while they are still unsaved.
 	FlushPending(ctx context.Context, account string) (pending bool, err error)
+	// EnsureRunDir materializes the account's config dir when the source has a
+	// login the dir lacks (no endpoint call, nothing created without a login).
+	EnsureRunDir(ctx context.Context, account string) (wrote bool, err error)
 }
 
 // Audit outcomes besides the creds.Outcome values.
@@ -197,6 +200,9 @@ func (p *Pool) refreshOne(ctx context.Context, name string, enabled bool) {
 		p.audit(name, OutcomeReloginCleared, "")
 		p.log.Info("account credentials stored or changed; relogin_required cleared", "account", name)
 	}
+	if ierr == nil {
+		p.materializeIdle(ctx, name)
+	}
 	if !enabled || ierr != nil {
 		if ierr != nil {
 			p.log.Debug("token refresh: cannot read the account's credentials", "account", name, "error", ierr)
@@ -308,6 +314,63 @@ func (p *Pool) refreshOne(ctx context.Context, name string, enabled bool) {
 	default: // busy
 		p.log.Info("token refresh skipped", "account", name, "outcome", string(out))
 		p.audit(name, string(out), "")
+	}
+}
+
+// claimIdle marks the account as "refreshing" (no pick can choose it) when it
+// is idle: no pick in flight, no job picked but not started, no running job.
+// release must be called when it returns true.
+func (p *Pool) claimIdle(ctx context.Context, name string) (release func(), ok bool) {
+	p.mu.Lock()
+	if p.persisted[name].Relogin != nil || p.refreshing[name] || p.picking[name] > 0 || p.pendingOnLocked(name, p.clk.Now()) {
+		p.mu.Unlock()
+		return nil, false
+	}
+	p.refreshing[name] = true
+	p.mu.Unlock()
+	release = func() {
+		p.mu.Lock()
+		delete(p.refreshing, name)
+		p.mu.Unlock()
+	}
+	jobs, err := p.o.Jobs(ctx)
+	if err != nil || runningOn(jobs, name) {
+		release()
+		return nil, false
+	}
+	return release, true
+}
+
+// materializeIdle puts the account's login into its config dir when the source
+// has one and the dir lacks it, so the usage poller sees the token without a
+// job having run and without a restart. Only for an idle account; it never
+// calls the token endpoint. Errors are logged once per distinct message.
+func (p *Pool) materializeIdle(ctx context.Context, name string) {
+	release, ok := p.claimIdle(ctx, name)
+	if !ok {
+		return
+	}
+	mctx, cancel := context.WithTimeout(ctx, refreshCallTimeout)
+	wrote, err := p.o.Refresher.EnsureRunDir(mctx, name)
+	cancel()
+	release()
+	if err != nil {
+		msg := oneLine(err.Error())
+		p.mu.Lock()
+		seen := p.matErr[name] == msg
+		p.matErr[name] = msg
+		p.mu.Unlock()
+		if !seen {
+			p.log.Warn("cannot put the account's login into its config dir", "account", name, "error", msg)
+		}
+		return
+	}
+	p.mu.Lock()
+	delete(p.matErr, name)
+	p.mu.Unlock()
+	if wrote {
+		p.log.Info("account config dir materialized from its stored login", "account", name)
+		p.pollAfterRefresh(ctx, name)
 	}
 }
 

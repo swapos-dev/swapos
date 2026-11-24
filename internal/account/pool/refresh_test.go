@@ -38,6 +38,12 @@ type fakeRefresher struct {
 	pending     map[string]bool
 	storeBroken bool
 	flushes     int
+	// EnsureRunDir: calls, accounts whose source has a login, accounts already
+	// written, and an error to return.
+	ensures     []string
+	ensureLogin map[string]bool
+	ensured     map[string]bool
+	ensureErr   error
 }
 
 func newFakeRefresher() *fakeRefresher {
@@ -94,6 +100,31 @@ func (f *fakeRefresher) FlushPending(_ context.Context, a string) (bool, error) 
 	}
 	delete(f.pending, a)
 	return false, nil
+}
+
+// EnsureRunDir records the call; it "writes" only when the test set a login
+// for the account in ensureLogin (the fake source) and it is not yet written.
+func (f *fakeRefresher) EnsureRunDir(_ context.Context, a string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ensures = append(f.ensures, a)
+	if f.ensureErr != nil {
+		return false, f.ensureErr
+	}
+	if f.ensureLogin[a] && !f.ensured[a] {
+		if f.ensured == nil {
+			f.ensured = map[string]bool{}
+		}
+		f.ensured[a] = true
+		return true, nil
+	}
+	return false, nil
+}
+
+func (f *fakeRefresher) ensureList() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.ensures...)
 }
 
 func (f *fakeRefresher) audit(a, o, d string) {
@@ -164,6 +195,68 @@ func TestRefreshPassSkipsRunningJob(t *testing.T) {
 		if got := strings.Join(r.ref.callList(), ","); got != "b" {
 			t.Errorf("%s: calls = %s, want b only", st, got)
 		}
+	}
+}
+
+func TestPassMaterializesIdleAccountWhenLoginAppears(t *testing.T) {
+	r := newRefreshRig(t, twoAccounts)
+	r.ref.out["a"], r.ref.out["b"] = creds.OutcomeNotNeeded, creds.OutcomeNotNeeded
+	r.pass()
+	if got := strings.Join(r.ref.ensureList(), ","); got != "a,b" {
+		t.Fatalf("ensure calls = %s, want a,b (idle accounts with a readable source)", got)
+	}
+	r.ref.mu.Lock()
+	r.ref.ensureLogin = map[string]bool{"a": true}
+	r.ref.mu.Unlock()
+	r.pass()
+	if !r.ref.ensured["a"] || r.ref.ensured["b"] {
+		t.Errorf("ensured = %v, want only a", r.ref.ensured)
+	}
+	if strings.Contains(strings.Join(r.ref.callList(), ","), "x") {
+		t.Error("unexpected refresh call")
+	}
+}
+
+func TestPassDoesNotMaterializeWhileJobRuns(t *testing.T) {
+	for _, st := range []job.State{job.Running, job.Stalled, job.Overrun} {
+		r := newRefreshRig(t, twoAccounts)
+		r.ref.ensureLogin = map[string]bool{"a": true, "b": true}
+		r.setJobs(newJob("j1", "a", st))
+		r.pass()
+		if got := strings.Join(r.ref.ensureList(), ","); got != "b" {
+			t.Errorf("%s: ensure calls = %s, want b only", st, got)
+		}
+		if r.ref.ensured["a"] {
+			t.Errorf("%s: account a was materialized under a running job", st)
+		}
+	}
+}
+
+func TestPassDoesNotMaterializePickedAccount(t *testing.T) {
+	r := newRefreshRig(t, twoAccounts)
+	r.ref.ensureLogin = map[string]bool{"a": true, "b": true}
+	r.pool.mu.Lock()
+	r.pool.picking["a"] = 1
+	r.pool.mu.Unlock()
+	r.pass()
+	if got := strings.Join(r.ref.ensureList(), ","); got != "b" {
+		t.Errorf("ensure calls = %s, want b only", got)
+	}
+}
+
+func TestPassMaterializeNeedsReadableSourceAndLogsErrorOnce(t *testing.T) {
+	r := newRefreshRig(t, twoAccounts)
+	r.ref.inspErr = os.ErrNotExist // the source has no login
+	r.pass()
+	if got := r.ref.ensureList(); len(got) != 0 {
+		t.Fatalf("ensure called without a login in the source: %v", got)
+	}
+	r.ref.inspErr = nil
+	r.ref.ensureErr = errors.New("boom")
+	r.pass()
+	r.pass()
+	if n := strings.Count(r.logs.String(), "cannot put the account's login into its config dir"); n != 2 { // a and b, once each
+		t.Errorf("warnings = %d, want 2", n)
 	}
 }
 

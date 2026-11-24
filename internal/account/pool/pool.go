@@ -173,6 +173,7 @@ type Pool struct {
 	// stored; it is cleared when they have been.
 	persistMarked map[string]bool
 	noRT          map[string]string // account -> credential marker of the last no_refresh_token notice
+	matErr        map[string]string // account -> last config-dir materialize error (logged once)
 }
 
 var _ claude.AccountPicker = (*Pool)(nil)
@@ -210,6 +211,7 @@ func New(o Options) (*Pool, error) {
 		dead:           map[string]bool{},
 		persistMarked:  map[string]bool{},
 		noRT:           map[string]string{},
+		matErr:         map[string]string{},
 	}
 	if p.clk == nil {
 		p.clk = clock.Real{}

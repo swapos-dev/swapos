@@ -1,0 +1,97 @@
+package daemon
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/swapos-dev/swapos/internal/account/usage"
+	"github.com/swapos-dev/swapos/internal/job"
+)
+
+const matYAML = `
+pool: {enabled: true}
+accounts:
+  - {name: a, priority: 1}
+  - {name: b, priority: 2}
+`
+
+func storeLogin(t *testing.T, credDir, name string) {
+	t.Helper()
+	d := filepath.Join(credDir, name)
+	if err := os.MkdirAll(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	login := `{"claudeAiOauth":{"accessToken":"` + testToken + `","refreshToken":"r","expiresAt":4102444800000,"scopes":["user:inference"]}}`
+	if err := os.WriteFile(filepath.Join(d, ".credentials.json"), []byte(login), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func startMatPool(t *testing.T, work, file, credDir, runDir string) (*accountPool, context.CancelFunc) {
+	t.Helper()
+	cfg := &Config{AccountsFile: file, CredentialsDir: credDir, AccountsRunDir: runDir, StateDir: filepath.Join(work, "state")}
+	st, err := job.Open(filepath.Join(work, "jobs.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ap, err := newAccountPool(ctx, cfg, st, log)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancel(); ap.stop(log) })
+	return ap, cancel
+}
+
+// An empty config dir left by an earlier start must not stop the account from
+// being materialized when its login is there (SWAPOS-74).
+func TestStartupMaterializesIntoExistingEmptyDir(t *testing.T) {
+	work := t.TempDir()
+	file, credDir, runDir := poolFiles(t, work, matYAML, "a") // b has no login
+	if err := os.Mkdir(filepath.Join(runDir, "a"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(runDir, "b"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	startMatPool(t, work, file, credDir, runDir)
+	if tok, err := usage.TokenFromConfigDir(filepath.Join(runDir, "a")); err != nil || tok != testToken {
+		t.Fatalf("token of a: %q, %v", tok, err)
+	}
+	if _, err := os.Lstat(filepath.Join(runDir, "b", ".credentials.json")); err == nil {
+		t.Error("b got a credentials file without a login")
+	}
+}
+
+// A login stored while the daemon runs reaches the config dir within one pass;
+// an account without a login gets nothing; one with a running job is left alone.
+func TestRunningPoolMaterializesLateLogin(t *testing.T) {
+	work := t.TempDir()
+	file, credDir, runDir := poolFiles(t, work, matYAML) // no logins yet
+	ap, _ := startMatPool(t, work, file, credDir, runDir)
+	for _, n := range []string{"a", "b"} {
+		if _, err := os.Lstat(filepath.Join(runDir, n)); err == nil {
+			t.Fatalf("%s: dir left behind at start", n)
+		}
+	}
+	ap.pool.RefreshTokens(context.Background())
+	if _, err := os.Lstat(filepath.Join(runDir, "a")); err == nil {
+		t.Fatal("a pass created a dir without a login")
+	}
+
+	storeLogin(t, credDir, "a")
+	ap.pool.RefreshTokens(context.Background())
+	if tok, err := usage.TokenFromConfigDir(filepath.Join(runDir, "a")); err != nil || tok != testToken {
+		t.Fatalf("token of a after one pass: %q, %v", tok, err)
+	}
+	if _, err := os.Lstat(filepath.Join(runDir, "b")); err == nil {
+		t.Error("b got a dir without a login")
+	}
+}

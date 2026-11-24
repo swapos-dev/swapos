@@ -210,7 +210,12 @@ keeps them current per account (ADR-0012). Three sources feed it, best first:
    or a setup token (`user:inference` only) is detected from the file and no
    request is sent; the account then shows usage unknown until the token is
    refreshed, by Claude Code in a job or by swaposd while the account is idle
-   (see "Token refresh" below, ADR-0013).
+   (see "Token refresh" below, ADR-0013). The config dir is filled from the
+   credential store when swaposd starts and on every refresh pass (once a
+   minute) for an idle account whose store has a login but whose config dir has
+   no `.credentials.json` yet, or an older one: a login added or renewed while
+   swaposd runs shows up in usage within one pass, without a job and without a
+   restart. An account without a stored login gets no dir.
 2. **Limit events** (always on). The synthetic `rate_limit` entry in a job
    transcript sets the named window (`five_hour` to `5h`, `seven_day` to
    `weekly`, `seven_day_<model>` to `weekly:<model>`; an unknown type sets both

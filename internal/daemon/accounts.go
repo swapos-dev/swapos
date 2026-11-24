@@ -64,9 +64,12 @@ func newAccountPool(ctx context.Context, cfg *Config, store *job.Store, log *slo
 		RequireTmpfs: cfg.RequireTmpfs,
 	}
 	// The usage poller reads each token from the account's config dir and must
-	// not create dirs itself, so every account gets its dir once, here.
+	// not create dirs itself, so every account is materialized here when its
+	// config dir has no login yet (an existing but empty dir does not count),
+	// and by the pool's refresh pass later on (a login that appears while the
+	// daemon runs).
 	for _, a := range acfg.Accounts {
-		if _, err := os.Lstat(mat.ConfigDir(a.Name)); err == nil {
+		if fi, err := os.Lstat(filepath.Join(mat.ConfigDir(a.Name), creds.CredentialsFile)); err == nil && fi.Mode().IsRegular() {
 			continue
 		}
 		pctx, cancel := context.WithTimeout(ctx, prepareTimeout)

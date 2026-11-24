@@ -552,6 +552,87 @@ func TestPrepare(t *testing.T) {
 	}
 }
 
+func TestPrepareWithoutCredentialsLeavesNoDir(t *testing.T) {
+	m, _, _, run := newMat(t)
+	// the account has no stored login at all: Prepare fails and leaves nothing
+	if _, err := m.Prepare(ctx, "missing"); err == nil {
+		t.Fatal("Prepare succeeded without credentials")
+	}
+	if _, err := os.Lstat(filepath.Join(run, "missing")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("dir left behind (err=%v)", err)
+	}
+	// a dir that existed before is kept
+	mustMkdir(t, filepath.Join(run, "missing"), 0o700)
+	if _, err := m.Prepare(ctx, "missing"); err == nil {
+		t.Fatal("Prepare succeeded without credentials")
+	}
+	if _, err := os.Lstat(filepath.Join(run, "missing")); err != nil {
+		t.Errorf("pre-existing dir removed: %v", err)
+	}
+}
+
+func TestEnsureRunDir(t *testing.T) {
+	m, src, root, run := newMat(t)
+	cp := filepath.Join(run, "a", CredentialsFile)
+
+	// no login in the source: nothing is created, no error
+	mustMkdir(t, filepath.Join(root, "none"), 0o700)
+	for _, acct := range []string{"none", "missing"} {
+		wrote, err := m.EnsureRunDir(ctx, acct)
+		if err != nil || wrote {
+			t.Errorf("%s: wrote=%v err=%v", acct, wrote, err)
+		}
+		if _, err := os.Lstat(filepath.Join(run, acct)); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s: dir created (err=%v)", acct, err)
+		}
+	}
+
+	// missing dir: materialized; second call is a no-op
+	wrote, err := m.EnsureRunDir(ctx, "a")
+	if err != nil || !wrote {
+		t.Fatalf("missing dir: wrote=%v err=%v", wrote, err)
+	}
+	if mustRead(t, cp) != credV1 {
+		t.Error("credentials content")
+	}
+	if wrote, err := m.EnsureRunDir(ctx, "a"); err != nil || wrote {
+		t.Errorf("second call: wrote=%v err=%v", wrote, err)
+	}
+
+	// existing empty dir (the bug): materialized
+	if err := os.Remove(cp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(run, "a", ProfileFile)); err != nil {
+		t.Fatal(err)
+	}
+	if wrote, err := m.EnsureRunDir(ctx, "a"); err != nil || !wrote {
+		t.Fatalf("empty dir: wrote=%v err=%v", wrote, err)
+	}
+	if mustRead(t, cp) != credV1 {
+		t.Error("credentials content after empty dir")
+	}
+
+	// a re-login in the source (later expiry) reaches the run dir
+	if err := src.Store(ctx, "a", Files{CredentialsFile: []byte(credV2)}); err != nil {
+		t.Fatal(err)
+	}
+	if wrote, err := m.EnsureRunDir(ctx, "a"); err != nil || !wrote {
+		t.Fatalf("re-login: wrote=%v err=%v", wrote, err)
+	}
+	if mustRead(t, cp) != credV2 {
+		t.Error("re-login not materialized")
+	}
+	// the run dir's own newer token is never overwritten by an older source
+	replace(t, filepath.Join(run, "a"), CredentialsFile, credV3)
+	if wrote, err := m.EnsureRunDir(ctx, "a"); err != nil || wrote {
+		t.Errorf("newer run dir: wrote=%v err=%v", wrote, err)
+	}
+	if mustRead(t, cp) != credV3 {
+		t.Error("newer run-dir token overwritten")
+	}
+}
+
 func TestPrepareErrors(t *testing.T) {
 	m, _, _, _ := newMat(t)
 	if _, err := m.Prepare(ctx, "../a"); !errors.Is(err, ErrBadAccount) {

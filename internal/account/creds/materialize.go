@@ -238,6 +238,9 @@ func plan(src Files, rs runState, prepare bool) result {
 
 // Prepare creates the account's config dir and returns its path. Idempotent.
 // Files are handled independently: an error on one does not stop the other.
+// A dir this call created is removed again when it fails and is still empty
+// (an empty dir would make the account look prepared); a dir that existed
+// before, or holds any file, is left alone.
 func (m *Materializer) Prepare(ctx context.Context, account string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -249,6 +252,84 @@ func (m *Materializer) Prepare(ctx context.Context, account string) (string, err
 		return "", errors.New("creds: no credential source")
 	}
 	defer m.lock(account)()
+	return m.prepareLocked(ctx, account)
+}
+
+// EnsureRunDir materializes the account's config dir when the source holds a
+// login and the dir lacks .credentials.json (dir or file missing) or holds an
+// older login than the source (a re-login). It reports whether it wrote
+// anything. It creates nothing when the source has no credentials, never calls
+// the token endpoint, and takes the account's lock; the caller must know that
+// no job runs on the account (a running claude owns its config dir).
+func (m *Materializer) EnsureRunDir(ctx context.Context, account string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := ValidAccount(account); err != nil {
+		return false, err
+	}
+	if m.Source == nil {
+		return false, errors.New("creds: no credential source")
+	}
+	defer m.lock(account)()
+	if pend, err := m.flushLocked(ctx, account); pend {
+		return false, err
+	}
+	src, err := m.Source.Load(ctx, account)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if _, ok := src[CredentialsFile]; !ok {
+		return false, nil
+	}
+	if err := checkFiles(src); err != nil {
+		return false, err
+	}
+	need, err := m.runNeeds(src, account)
+	if err != nil || !need {
+		return false, err
+	}
+	if _, err := m.prepareLocked(ctx, account); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// runNeeds reports whether the run dir lacks the source's login or holds an
+// older one. A missing root or dir counts as lacking.
+func (m *Materializer) runNeeds(src Files, account string) (bool, error) {
+	rr, err := m.openRunRoot(false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer rr.Close()
+	ar, err := openChild(rr, m.runDir(), account, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer ar.Close()
+	rs, err := readRun(ar, m.ConfigDir(account))
+	if err != nil {
+		return false, err
+	}
+	if _, ok := rs.files[CredentialsFile]; !ok {
+		return true, nil
+	}
+	_, write := plan(src, rs, true).toRun[CredentialsFile]
+	return write, nil
+}
+
+// prepareLocked is Prepare with the account's lock held.
+func (m *Materializer) prepareLocked(ctx context.Context, account string) (dir string, err error) {
 	// A job must never start with a refresh token the server already replaced.
 	if pend, err := m.flushLocked(ctx, account); pend {
 		return "", err
@@ -259,6 +340,15 @@ func (m *Materializer) Prepare(ctx context.Context, account string) (string, err
 		return "", err
 	}
 	defer rr.Close()
+	_, lerr := rr.Lstat(account)
+	existed := lerr == nil
+	// Runs after ar is closed (defers are LIFO): drop a dir this call made and
+	// that is still empty. Remove refuses a non-empty dir.
+	defer func() {
+		if err != nil && !existed {
+			_ = rr.Remove(account)
+		}
+	}()
 	ar, err := openChild(rr, m.runDir(), account, true)
 	if err != nil {
 		return "", err
@@ -272,7 +362,7 @@ func (m *Materializer) Prepare(ctx context.Context, account string) (string, err
 	if err := checkFiles(src); err != nil {
 		return "", err
 	}
-	dir := m.ConfigDir(account)
+	dir = m.ConfigDir(account)
 	rs, err := readRun(ar, dir)
 	if err != nil {
 		return "", err
