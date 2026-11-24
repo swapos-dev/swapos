@@ -42,6 +42,11 @@ type ProbeConfig struct {
 	// MaxTail is the read-chunk size and the amount read from a transcript the
 	// first time it is seen. Default 1 MiB.
 	MaxTail int
+	// Windows overrides the context window per exact model id (see ContextUsage).
+	Windows map[string]int64
+	// HandoffFile returns where the agent writes its handoff for a session
+	// (ctxguard.HandoffPath); optional. A non-empty file sets HandoffReady.
+	HandoffFile func(session string) (string, error)
 }
 
 // SubagentEnd describes a sub-agent that ended on a usage limit.
@@ -97,6 +102,9 @@ type fileState struct {
 	limit     bool
 	resetAt   time.Time
 	pending   map[string]time.Time // tool_use id -> timestamp, no result yet
+	ctxTokens int64                // latest main-chain usage seen (main file only)
+	ctxModel  string
+	ctxTried  bool // ContextUsage fallback already ran for this file
 }
 
 func newFileState() *fileState { return &fileState{pending: map[string]time.Time{}} }
@@ -185,6 +193,24 @@ func (p *Probe) observe(j *job.Job) (supervisor.Observation, error) {
 	}
 	obs.LastProgress = best
 	obs.LimitHit, obs.ResetAt = main.limit, main.resetAt
+	if main.ctxTokens == 0 && !main.ctxTried {
+		// The tail read held no usage entry: look further back, once.
+		main.ctxTried = true
+		if u, err := ContextUsage(path, p.cfg.Windows); err == nil && u.Tokens > 0 {
+			main.ctxTokens, main.ctxModel = u.Tokens, u.Model
+		}
+	}
+	if main.ctxTokens > 0 {
+		obs.ContextTokens = main.ctxTokens
+		obs.ContextWindow = windowFor(main.ctxModel, p.cfg.Windows)
+	}
+	if p.cfg.HandoffFile != nil && j.Session != "" {
+		if hp, err := p.cfg.HandoffFile(j.Session); err == nil {
+			if fi, err := os.Stat(hp); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+				obs.HandoffReady = true
+			}
+		}
+	}
 	// The oldest open call decides ToolStartedAt, so tool_timeout counts from
 	// the call that has waited longest.
 	for _, t := range main.pending {
@@ -301,6 +327,11 @@ func (f *fileState) apply(e *entry, isMain bool, now time.Time) {
 		ts = now
 	}
 	blocks, text := e.content()
+	if isMain {
+		if n := e.contextTokens(); n > 0 {
+			f.ctxTokens, f.ctxModel = n, e.Message.Model
+		}
+	}
 	if e.Type == "assistant" {
 		if e.isLimit() {
 			f.limit = true

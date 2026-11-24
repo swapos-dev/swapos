@@ -93,6 +93,13 @@ const (
 	EvExpected   = "expected_exceeded"
 	EvChild      = "child"
 	EvReconciled = "reconciled"
+
+	// Context guard (ADR-0007 §1 context.* signals). Details are space-separated
+	// key=value pairs: "session=<id> tokens=T window=W" for soft/hard, and
+	// "old=<session> new=<session>" for a handoff (the session lineage).
+	EvContextSoft    = "context.soft"
+	EvContextHard    = "context.hard"
+	EvContextHandoff = "context.handoff"
 )
 
 // Transition moves j to state `to` at time now and returns the event to record.

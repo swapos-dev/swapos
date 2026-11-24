@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/swapos-dev/swapos/internal/clock"
@@ -26,6 +27,12 @@ type Observation struct {
 	ToolRunning    bool      // a tool call is in progress
 	ToolStartedAt  time.Time
 	Busy           bool // the process tree uses CPU or I/O
+	// ContextTokens and ContextWindow give the session's context size from the
+	// latest main-chain turn. ContextWindow == 0 means unknown (no check).
+	ContextTokens, ContextWindow int64
+	// HandoffReady reports that the agent has written its handoff file for the
+	// current session (the context guard asked it to at the soft threshold).
+	HandoffReady bool
 }
 
 // Probe observes a job.
@@ -41,6 +48,9 @@ type Runtime interface {
 	Nudge(ctx context.Context, j *job.Job) error
 	// Restart kills the process tree and resumes the session from the ledger.
 	Restart(ctx context.Context, j *job.Job) error
+	// Handoff kills the process tree and starts a NEW session whose first prompt
+	// is a brief built from the old one. On success j.Session is the new id.
+	Handoff(ctx context.Context, j *job.Job) error
 	// Stop checkpoints and stops the job.
 	Stop(ctx context.Context, j *job.Job) error
 	// CanResume reports whether an eligible account is free now (ADR-0005).
@@ -61,6 +71,12 @@ type Config struct {
 	ProbeEvery  time.Duration
 	MaxRestarts int
 	MaxRunning  int // global cap on active jobs; 0 = unlimited
+
+	// Context guard (ARCHITECTURE §6.4). Fractions of the model window; zero
+	// values get the defaults in New.
+	ContextSoft  float64
+	ContextHard  float64
+	HandoffGrace time.Duration // how long after the hard threshold the agent gets to write its handoff
 }
 
 // DefaultConfig returns the ADR-0006 defaults.
@@ -72,6 +88,10 @@ func DefaultConfig() Config {
 		ResetMargin: 2 * time.Minute,
 		ProbeEvery:  5 * time.Minute,
 		MaxRestarts: 3,
+
+		ContextSoft:  0.70,
+		ContextHard:  0.90,
+		HandoffGrace: 10 * time.Minute,
 	}
 }
 
@@ -87,6 +107,16 @@ type Supervisor struct {
 
 // New returns a supervisor.
 func New(cfg Config, s *job.Store, c clock.Clock, p Probe, rt Runtime, n Notifier) *Supervisor {
+	d := DefaultConfig()
+	if cfg.ContextSoft <= 0 {
+		cfg.ContextSoft = d.ContextSoft
+	}
+	if cfg.ContextHard <= 0 {
+		cfg.ContextHard = d.ContextHard
+	}
+	if cfg.HandoffGrace <= 0 {
+		cfg.HandoffGrace = d.HandoffGrace
+	}
 	return &Supervisor{cfg: cfg, store: s, clock: c, probe: p, rt: rt, notify: n}
 }
 
@@ -224,6 +254,10 @@ func (s *Supervisor) tickActive(ctx context.Context, j *job.Job) error {
 		return s.move(ctx, j, job.SuspendedLimit, "usage limit")
 	}
 
+	if handed, err := s.checkContext(ctx, j, obs); err != nil || handed {
+		return err
+	}
+
 	runtime := now.Sub(j.StartedAt)
 	if maxRun := pick(j.MaxRuntime, s.cfg.MaxRuntime); maxRun > 0 && runtime >= maxRun {
 		if err := s.rt.Stop(ctx, j); err != nil {
@@ -284,6 +318,92 @@ func (s *Supervisor) tickActive(ctx context.Context, j *job.Job) error {
 		return s.move(ctx, j, job.Failed, fmt.Sprintf("still stalled after %d restarts", j.Restarts))
 	}
 	return s.restart(ctx, j, "no progress after nudge", job.EvRestart)
+}
+
+// checkContext applies the context guard (ARCHITECTURE §6.4). Soft and hard
+// are recorded once per session; the hard threshold hands the job over to a
+// fresh session once the agent's handoff is written and no tool is running, or
+// HandoffGrace after the hard event.
+// It reports true when it handed the job off, so the caller stops this tick.
+func (s *Supervisor) checkContext(ctx context.Context, j *job.Job, obs Observation) (bool, error) {
+	if obs.ContextWindow <= 0 || obs.ContextTokens <= 0 || j.Session == "" {
+		return false, nil
+	}
+	now := s.clock.Now()
+	ratio := float64(obs.ContextTokens) / float64(obs.ContextWindow)
+	if ratio < s.cfg.ContextSoft {
+		return false, nil
+	}
+	events, err := s.store.Events(ctx, j.ID)
+	if err != nil {
+		return false, err
+	}
+	old := j.Session
+	detail := fmt.Sprintf("session=%s tokens=%d window=%d", old, obs.ContextTokens, obs.ContextWindow)
+	record := func(kind string) error {
+		e := job.Event{JobID: j.ID, At: now, Kind: kind, Detail: detail}
+		if err := s.store.Save(ctx, j, e); err != nil {
+			return err
+		}
+		return s.toParent(ctx, j, e)
+	}
+
+	if _, ok := findEvent(events, job.EvContextSoft, "session", old); !ok {
+		if err := record(job.EvContextSoft); err != nil {
+			return false, err
+		}
+	}
+	if ratio < s.cfg.ContextHard {
+		return false, nil
+	}
+	if _, done := findEvent(events, job.EvContextHandoff, "old", old); done {
+		return false, nil // never hand off twice for one session
+	}
+	hardAt, ok := findEvent(events, job.EvContextHard, "session", old)
+	if !ok {
+		hardAt = now
+		if err := record(job.EvContextHard); err != nil {
+			return false, err
+		}
+	}
+	// Hand off when the agent has written its handoff and no tool is running, or
+	// when the grace period is over. Before that the agent was told (by the
+	// PostToolUse guard) to write the handoff; cutting it off earlier would throw
+	// away the better summary.
+	ready := obs.HandoffReady && !obs.ToolRunning
+	if !ready && now.Sub(hardAt) < s.cfg.HandoffGrace {
+		return false, nil
+	}
+
+	if err := s.rt.Handoff(ctx, j); err != nil {
+		return false, err
+	}
+	j.LastProgress = now
+	e := job.Event{JobID: j.ID, At: now, Kind: job.EvContextHandoff, Detail: fmt.Sprintf("old=%s new=%s", old, j.Session)}
+	if j.State == job.Stalled {
+		return true, s.move(ctx, j, job.Running, "context handoff", e)
+	}
+	if err := s.store.Save(ctx, j, e); err != nil {
+		return true, err
+	}
+	return true, s.toParent(ctx, j, e)
+}
+
+// findEvent returns the time of the first event of kind whose Detail has
+// key=value as one of its space-separated fields.
+func findEvent(events []job.Event, kind, key, value string) (time.Time, bool) {
+	want := key + "=" + value
+	for _, e := range events {
+		if e.Kind != kind {
+			continue
+		}
+		for _, f := range strings.Fields(e.Detail) {
+			if f == want {
+				return e.At, true
+			}
+		}
+	}
+	return time.Time{}, false
 }
 
 func (s *Supervisor) start(ctx context.Context, j *job.Job, reason string) error {

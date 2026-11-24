@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -23,6 +24,7 @@ func (p *fakeProbe) Observe(_ context.Context, j *job.Job) (Observation, error) 
 type fakeRuntime struct {
 	calls     []string
 	canResume bool
+	handoffs  int
 }
 
 func (r *fakeRuntime) rec(op string, j *job.Job) error {
@@ -34,6 +36,11 @@ func (r *fakeRuntime) Nudge(_ context.Context, j *job.Job) error   { return r.re
 func (r *fakeRuntime) Restart(_ context.Context, j *job.Job) error { return r.rec("restart", j) }
 func (r *fakeRuntime) Stop(_ context.Context, j *job.Job) error    { return r.rec("stop", j) }
 func (r *fakeRuntime) CanResume(context.Context, *job.Job) bool    { return r.canResume }
+func (r *fakeRuntime) Handoff(_ context.Context, j *job.Job) error {
+	r.handoffs++
+	j.Session = fmt.Sprintf("s%d", r.handoffs+1)
+	return r.rec("handoff", j)
+}
 
 func (r *fakeRuntime) count(op string) int {
 	n := 0

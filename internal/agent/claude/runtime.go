@@ -86,6 +86,14 @@ type RuntimeConfig struct {
 	BaseEnv []string
 	// Interrupted lists sub-agents of the job that ended early, to re-launch.
 	Interrupted func(jobID string) []string
+	// HandoffFile returns where the agent was asked to write its handoff for a
+	// session (ctxguard.HandoffPath; injected because ctxguard imports this
+	// package). Nil means "no agent-written handoff": the fallback is used.
+	HandoffFile func(session string) (string, error)
+	// HandoffEnricher returns extra text (e.g. memory hits) to append to the
+	// brief of a new session. Best effort: its error is ignored. Nil by default.
+	// TODO(SWAPOS-40): wire the memory pre-fetch (ADR-0007 L2) here.
+	HandoffEnricher func(ctx context.Context, j *job.Job, handoff string) (string, error)
 
 	StopGrace   time.Duration // SIGTERM → cgroup kill; default 10s
 	KillTimeout time.Duration // wait for an empty cgroup; default 30s
@@ -167,6 +175,37 @@ func (r *Runtime) Restart(ctx context.Context, j *job.Job) error {
 		return err
 	}
 	return r.Start(ctx, j)
+}
+
+// Handoff kills the job's process tree and starts a NEW session whose first
+// prompt is the brief (agent-written handoff file, else a deterministic summary
+// of the old transcript). On success j.Session is the new session id; on failure
+// it is left as the old one so the supervisor can still restart it.
+func (r *Runtime) Handoff(ctx context.Context, j *job.Job) error {
+	old := j.Session
+	if old == "" {
+		return ErrNoSession
+	}
+	if err := checkID("session", old); err != nil {
+		return err
+	}
+	transcript, err := r.Transcript(j)
+	if err != nil {
+		return err
+	}
+	if err := r.killAndWait(ctx, j.ID); err != nil {
+		return err
+	}
+	brief, err := r.buildBrief(ctx, j, old, transcript)
+	if err != nil {
+		return err
+	}
+	j.Session = ""
+	if err := r.launchWith(ctx, j, brief, true); err != nil {
+		j.Session = old
+		return err
+	}
+	return nil
 }
 
 // Stop sends SIGTERM to the agent, then kills the cgroup after StopGrace, and
@@ -321,6 +360,12 @@ func (r *Runtime) killAndWait(ctx context.Context, jobID string) error {
 
 // launch starts `claude -p` for j. prompt == "" means a new session.
 func (r *Runtime) launch(ctx context.Context, j *job.Job, prompt string) error {
+	return r.launchWith(ctx, j, prompt, false)
+}
+
+// launchWith is launch; with freshPrompt a new session (j.Session == "") starts
+// with prompt instead of RunSpec.Prompt.
+func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, freshPrompt bool) error {
 	c := r.cfg
 	if c.Specs == nil || c.Accounts == nil || c.Cgroups == nil || c.Store == "" || c.Logs == "" {
 		return errors.New("claude: runtime config incomplete (Specs, Accounts, Cgroups, Store, Logs)")
@@ -347,7 +392,9 @@ func (r *Runtime) launch(ctx context.Context, j *job.Job, prompt string) error {
 		if session, err = newUUID(); err != nil {
 			return err
 		}
-		prompt = spec.Prompt
+		if !freshPrompt {
+			prompt = spec.Prompt
+		}
 	}
 	if err := checkID("session", session); err != nil {
 		return err

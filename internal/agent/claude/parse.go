@@ -14,6 +14,7 @@ import (
 // type varies between Claude Code versions are kept raw and decoded leniently.
 type entry struct {
 	Type           string          `json:"type"`
+	IsSidechain    bool            `json:"isSidechain"`
 	Timestamp      string          `json:"timestamp"`
 	IsAPIError     bool            `json:"isApiErrorMessage"`
 	Error          json.RawMessage `json:"error"`
@@ -30,14 +31,42 @@ type entry struct {
 	Message *struct {
 		Model   string          `json:"model"`
 		Content json.RawMessage `json:"content"`
+		Usage   *usageFields    `json:"usage"`
 	} `json:"message"`
 }
 
+// usageFields is message.usage of an assistant entry.
+type usageFields struct {
+	InputTokens              int64 `json:"input_tokens"`
+	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+	OutputTokens             int64 `json:"output_tokens"`
+}
+
+func (u *usageFields) total() int64 {
+	if u == nil {
+		return 0
+	}
+	return u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens + u.OutputTokens
+}
+
+// contextTokens returns the context size reported by a main-chain assistant
+// entry, or 0 when the entry carries no usable usage (user entries, sidechain
+// entries, synthetic API-error messages).
+func (e *entry) contextTokens() int64 {
+	if e.Type != "assistant" || e.IsSidechain || e.Message == nil || e.Message.Model == "<synthetic>" {
+		return 0
+	}
+	return e.Message.Usage.total()
+}
+
 type block struct {
-	Type      string `json:"type"`
-	ID        string `json:"id"`
-	ToolUseID string `json:"tool_use_id"`
-	Text      string `json:"text"`
+	Type      string          `json:"type"`
+	ID        string          `json:"id"`
+	ToolUseID string          `json:"tool_use_id"`
+	Text      string          `json:"text"`
+	Name      string          `json:"name"`
+	Input     json.RawMessage `json:"input"`
 }
 
 // parseEntry decodes one line. Type mismatches in single fields are tolerated;
