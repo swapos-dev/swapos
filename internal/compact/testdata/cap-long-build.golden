@@ -1,0 +1,17 @@
+step 1: beta chunk
+step 2: gamma chunk
+step 3: delta chunk
+step 4: epsilon chunk
+step 5: zeta chunk
+… (115 lines omitted)
+WARN: something odd
+main.go:33:7: undefined: widget
+… (112 lines omitted)
+epsilon tail 113
+zeta tail 114
+eta tail 115
+alpha tail 116
+beta tail 117
+gamma tail 118
+delta tail 119
+epsilon tail 120

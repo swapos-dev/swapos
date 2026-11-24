@@ -1,0 +1,26 @@
+ PASS  src/math.test.js
+  math
+… (4 passing test lines)
+ FAIL  src/user.test.js
+  user
+… (3 passing test lines)
+    ✕ deletes (5 ms)
+
+  ● user › deletes
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 0
+    Received: 1
+
+      at Object.<anonymous> (src/user.test.js:30:18)
+      at Promise.then.completed (node_modules/jest-circus/build/utils.js:298:28)
+      at new Promise (<anonymous>)
+
+  ● user › other
+
+    expect(received).toBe(expected) // Object.is equality
+
+… (same stack trace as above, 3 lines)
+
+Tests:       1 failed, 7 passed, 8 total

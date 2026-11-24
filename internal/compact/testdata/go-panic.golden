@@ -1,0 +1,18 @@
+panic: runtime error: index out of range [5] with length 3
+
+goroutine 7 [running]:
+example.org/pkg/worker.(*Pool).run(0xc000012340, 0x5)
+	/src/pkg/worker/pool.go:88 +0x1d4
+example.org/pkg/worker.New.func1()
+	/src/pkg/worker/pool.go:31 +0x2a
+created by example.org/pkg/worker.New in goroutine 1
+	/src/pkg/worker/pool.go:30 +0x9b
+
+… (same stack trace as above, 7 lines)
+
+… (same stack trace as above, 7 lines)
+
+goroutine 1 [chan receive]:
+main.main()
+	/src/cmd/app/main.go:20 +0x55
+exit status 2

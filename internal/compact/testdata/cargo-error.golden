@@ -1,0 +1,13 @@
+   Compiling libc v0.2.150
+   Compiling cfg-if v1.0.0
+   Compiling demo v0.1.0 (/work/demo)
+error[E0425]: cannot find value `count` in this scope
+ --> src/main.rs:4:20
+  |
+4 |     println!("{}", count);
+  |                    ^^^^^ not found in this scope
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `demo` (bin "demo") due to 1 previous error

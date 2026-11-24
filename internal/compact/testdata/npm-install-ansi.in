@@ -1,0 +1,20 @@
+[1mnpm[22m [33mWARN[39m deprecated left-pad@1.3.0: use String.prototype.padStart()
+[2K[1GDownloading react-dom 5%[2K[1GDownloading react-dom 20%[2K[1GDownloading react-dom 40%[2K[1GDownloading react-dom 60%[2K[1GDownloading react-dom 80%[2K[1GDownloading react-dom 100%
+[90mnpm http fetch GET 200 https://registry.example.org/pkg-1 37ms[39m
+[90mnpm http fetch GET 200 https://registry.example.org/pkg-2 44ms[39m
+[90mnpm http fetch GET 200 https://registry.example.org/pkg-3 51ms[39m
+[90mnpm http fetch GET 200 https://registry.example.org/pkg-4 58ms[39m
+[90mnpm http fetch GET 200 https://registry.example.org/pkg-5 65ms[39m
+[90mnpm http fetch GET 200 https://registry.example.org/pkg-6 72ms[39m
+[90mnpm http fetch GET 200 https://registry.example.org/pkg-7 79ms[39m
+[90mnpm http fetch GET 200 https://registry.example.org/pkg-8 86ms[39m
+[90mnpm http fetch GET 200 https://registry.example.org/pkg-9 93ms[39m
+[90mnpm http fetch GET 200 https://registry.example.org/pkg-10 100ms[39m
+[90mnpm http fetch GET 200 https://registry.example.org/pkg-11 107ms[39m
+[90mnpm http fetch GET 200 https://registry.example.org/pkg-12 114ms[39m
+[31mnpm ERR![39m code ELIFECYCLE
+added 214 packages in 9s   
+
+
+
+

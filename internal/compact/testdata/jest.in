@@ -1,0 +1,33 @@
+ PASS  src/math.test.js
+  math
+    ✓ adds (2 ms)
+    ✓ subtracts (1 ms)
+    ✓ multiplies (1 ms)
+    ✓ divides (1 ms)
+ FAIL  src/user.test.js
+  user
+    ✓ creates (3 ms)
+    ✓ renames (1 ms)
+    ✓ lists (1 ms)
+    ✕ deletes (5 ms)
+
+  ● user › deletes
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 0
+    Received: 1
+
+      at Object.<anonymous> (src/user.test.js:30:18)
+      at Promise.then.completed (node_modules/jest-circus/build/utils.js:298:28)
+      at new Promise (<anonymous>)
+
+  ● user › other
+
+    expect(received).toBe(expected) // Object.is equality
+
+      at Object.<anonymous> (src/user.test.js:30:18)
+      at Promise.then.completed (node_modules/jest-circus/build/utils.js:298:28)
+      at new Promise (<anonymous>)
+
+Tests:       1 failed, 7 passed, 8 total

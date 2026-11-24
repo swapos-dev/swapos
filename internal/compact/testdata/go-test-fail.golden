@@ -1,0 +1,10 @@
+… (61 passing test lines)
+=== RUN   TestBroken
+    broken_test.go:41: got 3, want 4
+--- FAIL: TestBroken (0.01s)
+=== RUN   TestAfter
+--- PASS: TestAfter (0.00s)
+FAIL
+exit status 1
+FAIL	example.org/pkg/calc	0.123s
+… (3 passing test lines)

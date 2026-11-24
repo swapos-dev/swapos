@@ -1,0 +1,20 @@
+Traceback (most recent call last):
+  File "app/jobs.py", line 40, in run
+    handle(item)
+  File "app/jobs.py", line 22, in handle
+    return int(item["qty"])
+ValueError: invalid literal for int() with base 10: 'x'
+retrying item 17
+Traceback (most recent call last):
+  File "app/jobs.py", line 40, in run
+    handle(item)
+  File "app/jobs.py", line 22, in handle
+    return int(item["qty"])
+ValueError: invalid literal for int() with base 10: 'x'
+retrying item 18
+Traceback (most recent call last):
+  File "app/jobs.py", line 40, in run
+    handle(item)
+  File "app/jobs.py", line 22, in handle
+    return int(item["qty"])
+ValueError: invalid literal for int() with base 10: 'y'

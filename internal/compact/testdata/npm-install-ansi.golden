@@ -1,0 +1,8 @@
+npm WARN deprecated left-pad@1.3.0: use String.prototype.padStart()
+Downloading react-dom 100%
+npm http fetch GET 200 https://registry.example.org/pkg-1 37ms
+… (10 similar lines)
+npm http fetch GET 200 https://registry.example.org/pkg-12 114ms
+npm ERR! code ELIFECYCLE
+added 214 packages in 9s
+

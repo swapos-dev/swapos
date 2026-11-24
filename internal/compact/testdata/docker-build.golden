@@ -1,0 +1,11 @@
+#1 [internal] load build definition from Dockerfile
+#1 DONE 0.0s
+#5 sha256:002880e3abcd 3.2MB / 48.0MB 0.1s
+… (12 similar lines)
+#5 sha256:02370c6aabcd 42.2MB / 48.0MB 0.5s
+#5 DONE 2.1s
+#6 [3/4] RUN make build
+#6 0.412 gcc -O2 -c main.c
+#6 0.801 main.c:12:5: error: unknown type name 'foo_t'
+#6 0.802 make: *** [Makefile:7: main.o] Error 1
+ERROR: process "/bin/sh -c make build" did not complete successfully: exit code: 2

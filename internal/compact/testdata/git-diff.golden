@@ -1,0 +1,24 @@
+diff --git a/calc.go b/calc.go
+index 1a2b3c4..5d6e7f8 100644
+--- a/calc.go
++++ b/calc.go
+@@ -10,8 +10,12 @@ func Total(xs []int) int {
+ 	sum := 0
+ 	for _, x := range xs {
+ 		sum += x
+ 	}
++	//
++	//
++	//
++	//
++	//
++	//
+ 	return sum
+ }
++
++
++
++
++
++
+trailing space here
