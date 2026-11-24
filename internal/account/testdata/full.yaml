@@ -1,0 +1,42 @@
+pool:
+  enabled: true
+policy:
+  default: main
+  strategy: [expiring-first, "reset-soonest:weekly", reset-soonest, best, fill-first, next-available, round-robin, cost-aware]
+  threshold:      { 5h: 85, weekly: 90, "weekly:opus": 80 }
+  hard_threshold: { 5h: 97, weekly: 99 }
+  expiry_warning: 48h
+  concurrency: 2
+  allow_paid: true
+  cooldown: 3m
+  hysteresis: 10
+  tolerance: { pct: 3, time: 10m }
+  best_weights: { 5h: 0.3, weekly: 0.7 }
+  usage_stale_after: 10m
+  timezone: Europe/Copenhagen
+accounts:
+  - name: main
+    kind: subscription
+    priority: 1
+    tags: [work, desktop]
+    threshold: { 5h: 95 }
+    hard_threshold: { 5h: 99 }
+    reserve: 10
+    expires_at: 2026-12-18T10:00:00+01:00
+    concurrency: 4
+    schedule:
+      - { days: [mon, tue, wed, thu, fri], from: "09:00", to: "18:00", mode: reserve }
+      - { days: [Saturday], from: "22:00", to: "06:00", mode: exclude }
+  - name: spare
+    kind: subscription
+    priority: 2
+    reserve: "5%"
+    expires_at: 2026-12-16
+  - name: api
+    kind: api_key
+    budget: { day_usd: 5, month_usd: 50 }
+projects:
+  - match: "/work/secret/*"
+    exclude: [api]
+  - match: "/work/fw*"
+    pin: [main, spare]

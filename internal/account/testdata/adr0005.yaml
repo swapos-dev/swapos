@@ -1,0 +1,26 @@
+policy:
+  strategy: [expiring-first, reset-soonest:weekly, best]
+  threshold:      { 5h: 90, weekly: 95 }
+  hard_threshold: { 5h: 98, weekly: 99 }
+  expiry_warning: 24h
+  concurrency: 3
+  allow_paid: false
+
+accounts:
+  - name: main
+    kind: subscription
+    priority: 1
+    threshold: { 5h: 99 }          # override for this account only
+    reserve: 10%
+    expires_at: 2026-12-18
+  - name: spare
+    kind: subscription
+    priority: 2
+    expires_at: 2026-12-16
+  - name: api
+    kind: api_key
+    budget: { month_usd: 50 }
+
+projects:
+  - match: "firmware/*"
+    pin: [main]                    # only this account
