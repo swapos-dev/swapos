@@ -35,12 +35,14 @@ func sampleRows() []api.AccountView {
 				"weekly:opus":   {UsedPct: 31},
 				"weekly:sonnet": {UsedPct: 4.6},
 			},
-			ExpiresAt: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
+			ExpiresAt: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC), RefreshEnabled: true,
+			TokenExpiresAt: tNow.Add(3 * time.Hour),
 		},
 		{
-			Name: "second", Kind: "subscription", Priority: ptr(2), Drained: true,
-			Usage:  map[string]api.WindowView{"5h": {UsedPct: 10, ResetsAt: tNow.Add(30 * time.Minute)}, "weekly": {UsedPct: 20}},
-			Reason: "drained manually",
+			Name: "second", Kind: "subscription", Priority: ptr(2), Drained: true, RefreshEnabled: true,
+			TokenExpiresAt: tNow.Add(12 * time.Minute),
+			Usage:          map[string]api.WindowView{"5h": {UsedPct: 10, ResetsAt: tNow.Add(30 * time.Minute)}, "weekly": {UsedPct: 20}},
+			Reason:         "drained manually",
 		},
 		{
 			Name: "limited", Kind: "subscription", LimitedUntil: tNow.Add(2 * time.Hour),
@@ -51,8 +53,31 @@ func sampleRows() []api.AccountView {
 			Name: "fresh", Kind: "api_key", Poll: api.PollView{LastError: "unauthorized"},
 			Reason: "api_key account and allow_paid is false",
 		},
-		{Name: "broken", Kind: "subscription", Unavailable: true, Reason: "credentials unavailable until 2026-12-01T12:05:00Z"},
-		{Name: "old", Kind: "subscription", ExpiresAt: tNow.Add(-time.Hour), Reason: "expired"},
+		{Name: "broken", Kind: "subscription", Unavailable: true, Relogin: true, RefreshEnabled: true, Reason: "credentials unavailable until 2026-12-01T12:05:00Z"},
+		{Name: "old", Kind: "subscription", ExpiresAt: tNow.Add(-time.Hour), RefreshEnabled: true, Reason: "expired"},
+	}
+}
+
+func TestTokenState(t *testing.T) {
+	for _, c := range []struct {
+		v    api.AccountView
+		want string
+	}{
+		{api.AccountView{Kind: "subscription", RefreshEnabled: true, Relogin: true}, "relogin required"},
+		{api.AccountView{Kind: "subscription", Relogin: true}, "relogin required"},
+		{api.AccountView{Kind: "subscription"}, "refresh off"},
+		{api.AccountView{Kind: "api_key"}, "-"},
+		{api.AccountView{Kind: "subscription", RefreshEnabled: true, Refreshing: true}, "refreshing"},
+		{api.AccountView{Kind: "subscription", RefreshEnabled: true}, "-"},
+		{api.AccountView{Kind: "subscription", RefreshEnabled: true, TokenExpiresAt: tNow.Add(2 * time.Hour)}, "ok"},
+		{api.AccountView{Kind: "subscription", RefreshEnabled: true, TokenExpiresAt: tNow.Add(15 * time.Minute)}, "expires in 15 min"},
+		{api.AccountView{Kind: "subscription", RefreshEnabled: true, TokenExpiresAt: tNow.Add(3 * time.Minute)}, "expires in 3 min"},
+		{api.AccountView{Kind: "subscription", RefreshEnabled: true, TokenExpiresAt: tNow.Add(-time.Minute)}, "expired"},
+		{api.AccountView{Kind: "subscription", RefreshEnabled: true, Running: 1, TokenExpiresAt: tNow.Add(-time.Minute)}, "ok"},
+	} {
+		if got := tokenState(c.v, tNow); got != c.want {
+			t.Errorf("%+v: %q, want %q", c.v, got, c.want)
+		}
 	}
 }
 
@@ -111,7 +136,9 @@ type cliAccounts struct {
 	expires map[string]string
 	// unlimited lists the accounts unlimit was called for.
 	unlimited []string
-	policy    api.PolicyTestResponse
+	// reloginDone lists the accounts relogin-done was called for.
+	reloginDone []string
+	policy      api.PolicyTestResponse
 }
 
 func newCLIAccounts() *cliAccounts {
@@ -160,6 +187,17 @@ func (f *cliAccounts) Undrain(_ context.Context, n string) error {
 		return err
 	}
 	f.rows[n].Drained, f.rows[n].Eligible = false, true
+	return nil
+}
+
+func (f *cliAccounts) ReloginDone(_ context.Context, n string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.known(n); err != nil {
+		return err
+	}
+	f.rows[n].Relogin = false
+	f.reloginDone = append(f.reloginDone, n)
 	return nil
 }
 
@@ -288,6 +326,17 @@ func TestAccountCLI(t *testing.T) {
 	}
 	if rc, _, errs = acct(t, sock, "unlimit", "nope"); rc != 1 || !strings.Contains(errs, "unknown account") {
 		t.Fatalf("unlimit unknown rc=%d err=%q", rc, errs)
+	}
+	fa.rows["main"].Relogin = true
+	rc, out, _ = acct(t, sock, "relogin-done", "main")
+	if rc != 0 || !strings.Contains(out, "main: relogin mark cleared") || len(fa.reloginDone) != 1 {
+		t.Fatalf("relogin-done rc=%d out=%q", rc, out)
+	}
+	if rc, _, errs = acct(t, sock, "relogin-done", "nope"); rc != 1 || !strings.Contains(errs, "unknown account") {
+		t.Fatalf("relogin-done unknown rc=%d err=%q", rc, errs)
+	}
+	if rc, _, _ = acct(t, sock, "relogin-done"); rc != 2 {
+		t.Fatalf("relogin-done without a name rc=%d", rc)
 	}
 	rc, out, _ = acct(t, sock, "set", "second", "--expires", "2026-12-18")
 	if rc != 0 || !strings.Contains(out, "second: expires 2026-12-18T00:00:00Z") || fa.expires["second"] != "2026-12-18" {

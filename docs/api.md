@@ -65,6 +65,7 @@ Clients (`swapos job`) pick the socket in this order: `--socket PATH`, the
 | `POST /v1/accounts/{name}/drain` | stop the account taking new work; answers its `AccountView` |
 | `POST /v1/accounts/{name}/undrain` | reverse `drain` |
 | `POST /v1/accounts/{name}/unlimit` | drop the limit hold of the account (a limit event from a transcript that is not real) |
+| `POST /v1/accounts/{name}/relogin-done` | clear the account's `relogin_required` mark after a new sign-in (it also clears by itself when the credentials change) |
 | `POST /v1/accounts/{name}/refresh` | poll the account's usage now; `429` with `retry_after` when blocked, too soon, or over 4 per account and hour |
 | `POST /v1/accounts/{name}/expires` | body `{"expires_at": "2026-12-18"}`; override `expires_at` |
 | `GET /v1/policy/test?project=&model=&long=` | what the account policy would pick now; a `PolicyTestResponse` |
@@ -127,7 +128,7 @@ The account routes need the account pool (`docs/accounts.md`, "The pool in swapo
 account mode every one of them, including `/v1/jobs/{id}/switch` and `/v1/policy/test`, answers
 `501` with a message naming `accounts_file`. Account names match `[a-z0-9][a-z0-9_-]{0,31}`
 (`400` otherwise); an unknown account is `404`. They use the same socket, peer check and body
-rules as the job routes; the mutating ones (`drain`, `undrain`, `unlimit`, `refresh`, `expires`,
+rules as the job routes; the mutating ones (`drain`, `undrain`, `unlimit`, `relogin-done`, `refresh`, `expires`,
 `switch`) are as open to the socket's peers as `kill`. Nothing in these answers is a token, a path
 to or content of a credentials file, or part of the account profile. An error the daemon did not
 expect is answered `500 {"error": "internal error"}`; the detail is only in the daemon log. A

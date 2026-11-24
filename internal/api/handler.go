@@ -113,6 +113,7 @@ func NewHandler(b Backend, logs LogsFunc, version string, opts ...Option) http.H
 	mux.HandleFunc("POST /v1/accounts/{name}/drain", h.audited(h.accountAction(func(ctx context.Context, n string) error { return h.accounts.Drain(ctx, n) })))
 	mux.HandleFunc("POST /v1/accounts/{name}/undrain", h.audited(h.accountAction(func(ctx context.Context, n string) error { return h.accounts.Undrain(ctx, n) })))
 	mux.HandleFunc("POST /v1/accounts/{name}/unlimit", h.audited(h.accountAction(func(ctx context.Context, n string) error { return h.accounts.Unlimit(ctx, n) })))
+	mux.HandleFunc("POST /v1/accounts/{name}/relogin-done", h.audited(h.accountAction(func(ctx context.Context, n string) error { return h.accounts.ReloginDone(ctx, n) })))
 	mux.HandleFunc("POST /v1/accounts/{name}/refresh", h.audited(h.accountAction(func(ctx context.Context, n string) error { return h.accounts.Refresh(ctx, n) })))
 	mux.HandleFunc("POST /v1/accounts/{name}/expires", h.audited(h.setExpires))
 	mux.HandleFunc("GET /v1/policy/test", h.policyTest)

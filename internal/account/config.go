@@ -119,10 +119,23 @@ type Account struct {
 	Concurrency int        `yaml:"concurrency"`
 	Budget      Budget     `yaml:"budget"`
 	Schedule    []Schedule `yaml:"schedule"`
+	// Refresh lets swaposd refresh the OAuth token of this account while it is
+	// idle (ADR-0013). Default true; set false when the same login is used
+	// outside SwapOS. Not allowed to be true on api_key accounts.
+	Refresh *bool `yaml:"refresh"`
 
 	prio       int
 	reservePct float64
 	expires    time.Time
+}
+
+// RefreshEnabled reports whether swaposd may refresh the account's OAuth token
+// (ADR-0013): subscription accounts unless `refresh: false`.
+func (a *Account) RefreshEnabled() bool {
+	if a.Kind == KindAPIKey {
+		return false
+	}
+	return a.Refresh == nil || *a.Refresh
 }
 
 // Project pins or excludes accounts for projects whose absolute directory
@@ -372,6 +385,9 @@ func (c *Config) resolve() error {
 		}
 		if !(a.Budget.DayUSD >= 0) || !(a.Budget.MonthUSD >= 0) {
 			bad(f+".budget", "amounts must not be negative")
+		}
+		if a.Kind == KindAPIKey && a.Refresh != nil && *a.Refresh {
+			bad(f+".refresh", "api_key accounts have no OAuth login to refresh")
 		}
 		if a.Kind == KindAPIKey && a.Budget.DayUSD <= 0 && a.Budget.MonthUSD <= 0 {
 			bad(f+".budget", "api_key accounts need a budget (day_usd or month_usd)")

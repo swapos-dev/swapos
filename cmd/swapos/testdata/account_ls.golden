@@ -1,7 +1,7 @@
-NAME     KIND          5H    WEEKLY  MODEL-WEEKLY        RESETS            EXPIRES     RUN  STATE     REASON
-main     subscription  42%   71%     opus 31%,sonnet 5%  5h 1h58m wk 3d3h  2026-12-18  2    ok        -
-second   subscription  10%   20%     -                   5h 30m            -           0    drained   drained manually
-limited  subscription  100%  ?       -                   5h 2h00m          -           0    limited   limit hit, limited until 2026-12-01T14:00:00Z
-fresh    api_key       ?     ?       -                   -                 -           0    wait      api_key account and allow_paid is false; usage unknown (unauthorized)
-broken   subscription  ?     ?       -                   -                 -           0    no-creds  credentials unavailable until 2026-12-01T12:05:00Z
-old      subscription  ?     ?       -                   -                 2026-12-01  0    expired   expired
+NAME     KIND          5H    WEEKLY  MODEL-WEEKLY        RESETS            EXPIRES     RUN  TOKEN              STATE     REASON
+main     subscription  42%   71%     opus 31%,sonnet 5%  5h 1h58m wk 3d3h  2026-12-18  2    ok                 ok        -
+second   subscription  10%   20%     -                   5h 30m            -           0    expires in 12 min  drained   drained manually
+limited  subscription  100%  ?       -                   5h 2h00m          -           0    refresh off        limited   limit hit, limited until 2026-12-01T14:00:00Z
+fresh    api_key       ?     ?       -                   -                 -           0    -                  wait      api_key account and allow_paid is false; usage unknown (unauthorized)
+broken   subscription  ?     ?       -                   -                 -           0    relogin required   no-creds  credentials unavailable until 2026-12-01T12:05:00Z
+old      subscription  ?     ?       -                   -                 2026-12-01  0    -                  expired   expired

@@ -54,6 +54,10 @@ type Accounts interface {
 	Undrain(ctx context.Context, name string) error
 	// Unlimit drops the account's limit hold (a limit event that is not real).
 	Unlimit(ctx context.Context, name string) error
+	// ReloginDone clears the account's relogin_required mark by hand (the
+	// operator signed in again; it also clears by itself when the credentials
+	// change).
+	ReloginDone(ctx context.Context, name string) error
 	// Refresh polls the account's usage now; a *RetryError when blocked.
 	Refresh(ctx context.Context, name string) error
 	// SetExpires sets expires_at (date or RFC 3339); "" or "none" clears it.

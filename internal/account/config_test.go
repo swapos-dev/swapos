@@ -8,6 +8,51 @@ import (
 	"time"
 )
 
+func TestRefreshSetting(t *testing.T) {
+	c, err := ParseConfig([]byte(`accounts:
+  - {name: a}
+  - {name: b, refresh: false}
+  - {name: c, refresh: true}
+  - {name: k, kind: api_key, budget: {day_usd: 5}}
+  - {name: k2, kind: api_key, refresh: false, budget: {day_usd: 5}}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{"a": true, "b": false, "c": true, "k": false, "k2": false} {
+		a, _ := c.Account(name)
+		if a.RefreshEnabled() != want {
+			t.Errorf("%s: RefreshEnabled = %v, want %v", name, a.RefreshEnabled(), want)
+		}
+	}
+	_, err = ParseConfig([]byte("accounts: [{name: k, kind: api_key, refresh: true, budget: {day_usd: 5}}]"))
+	if err == nil || !strings.Contains(err.Error(), "accounts[0].refresh") {
+		t.Errorf("refresh: true on api_key: %v", err)
+	}
+	_, err = ParseConfig([]byte("accounts: [{name: a, refresh: maybe}]"))
+	if err == nil {
+		t.Error("refresh: maybe accepted")
+	}
+}
+
+func TestRefreshBlocksTheEngine(t *testing.T) {
+	c, err := ParseConfig([]byte("pool: {enabled: true}\naccounts: [{name: a}, {name: b}]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for _, st := range []State{{ReloginRequired: true}, {Refreshing: true}} {
+		table := map[string]State{"a": st, "b": {}}
+		if d := Pick(c, table, Request{Session: "s"}, now); d.Wait || d.Account != "b" {
+			t.Errorf("%+v: decision = %+v, want b", st, d)
+		}
+		table["b"] = st
+		if d := Pick(c, table, Request{Session: "s"}, now); !d.Wait {
+			t.Errorf("%+v: both blocked, decision = %+v", st, d)
+		}
+	}
+}
+
 func TestParseTestdata(t *testing.T) {
 	adr, err := LoadConfig("testdata/adr0005.yaml")
 	if err != nil {

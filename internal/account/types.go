@@ -100,8 +100,14 @@ type State struct {
 	// SpentDayUSD and SpentMonthUSD are the ledger totals, used for budgets.
 	SpentDayUSD   float64
 	SpentMonthUSD float64
-	Drained       bool      // manual trigger (swapos account drain)
-	LimitedUntil  time.Time // set by limit_hit; zero if none
+	Drained       bool // manual trigger (swapos account drain)
+	// ReloginRequired: the login is dead (ADR-0013); the account takes no work
+	// until its credentials change.
+	ReloginRequired bool
+	// Refreshing: the daemon is refreshing the token now (ADR-0013); the account
+	// is left out for the few seconds that takes.
+	Refreshing   bool
+	LimitedUntil time.Time // set by limit_hit; zero if none
 
 	// Hysteresis memory, per window name: when the account was switched away
 	// from, the used percentage then, and the ResetsAt the window reported

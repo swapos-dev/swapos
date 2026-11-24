@@ -84,6 +84,16 @@ func (f *fakeAccounts) Undrain(_ context.Context, n string) error {
 	return nil
 }
 
+func (f *fakeAccounts) ReloginDone(_ context.Context, n string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.check(n); err != nil {
+		return err
+	}
+	f.rows[n].Relogin = false
+	return nil
+}
+
 func (f *fakeAccounts) Unlimit(_ context.Context, n string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

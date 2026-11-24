@@ -94,6 +94,7 @@ accounts:
     expires_at: 2026-12-18         # date (start of that day in policy.timezone) or RFC3339
     concurrency: 3                 # running sessions; default policy.concurrency
     budget: { day_usd: 5, month_usd: 50 }
+    refresh: true                  # refresh this login's token while idle (default; see "Token refresh")
     schedule:
       - { days: [mon, tue, wed, thu, fri], from: "09:00", to: "18:00", mode: reserve }
 ```
@@ -207,8 +208,9 @@ keeps them current per account (ADR-0012). Three sources feed it, best first:
    the account's access token from `.credentials.json` in its config dir. The
    token is read per request, never logged and never stored. An expired token
    or a setup token (`user:inference` only) is detected from the file and no
-   request is sent; the account then shows usage unknown until Claude Code
-   refreshes the token in its next job. swaposd does not refresh tokens.
+   request is sent; the account then shows usage unknown until the token is
+   refreshed, by Claude Code in a job or by swaposd while the account is idle
+   (see "Token refresh" below, ADR-0013).
 2. **Limit events** (always on). The synthetic `rate_limit` entry in a job
    transcript sets the named window (`five_hour` to `5h`, `seven_day` to
    `weekly`, `seven_day_<model>` to `weekly:<model>`; an unknown type sets both
@@ -234,6 +236,105 @@ good reading until it is older than `usage_stale_after` (15 min, then unknown)
 or its window resets (then that window reads 0 % with no reset time).
 `swapos account ls --refresh` asks for an immediate poll; it still waits 30 s
 after the last attempt and honours any active block.
+
+## Token refresh
+
+An access token lives about an hour, and Claude Code refreshes it only while it
+runs. An account without a job for a while would show "usage unknown". So swaposd
+refreshes the token of an idle account shortly before it expires (ADR-0013,
+amending ADR-0012). The endpoint is Claude Code's own
+(`https://platform.claude.com/v1/oauth/token`); it is not part of the public API
+documentation and can change. If it does, refreshing stops, accounts go back to
+"usage unknown" and nothing else breaks.
+
+**The hazard.** Every refresh returns a new access token and a new refresh token;
+the one sent is replaced. The replaced one may be sent again within 30 s (to
+recover a lost response); after that, using it revokes every token of the login.
+So one login must have one refresher. SwapOS keeps one lineage: the refresh
+updates the credential source and, if there is one, the run copy, in a single
+critical section under the account's lock, after a `Sync` in the same section.
+
+**Rules**, per account, checked by the daemon every 60 s:
+
+- **Idle only.** No job process runs on the account and none is picked for it but
+  not started yet (a pick that no job started on counts for up to 10 minutes). The
+  account is left out of every pick while it is being refreshed, and `Prepare`
+  waits for the lock, so a job never starts with the old token.
+- **Only when needed.** The access token expires within 15 minutes or has
+  expired; at most one attempt per account per 10 minutes. A login without
+  `expiresAt` or without a refresh token (a setup token) is left alone; the
+  missing refresh token is logged and audited once per change of the credentials,
+  not on every pass.
+- **Claude Code's lock directories.** While refreshing, SwapOS holds
+  `<run dir>/<account>/.oauth_refresh.lock` and `<run dir>/<account>.lock` (mkdir
+  based, as Claude Code does), so a stray Claude Code process cannot refresh at the
+  same moment. A lock directory younger than 60 s that SwapOS did not make means
+  Claude Code is active: nothing is done and the next pass tries again. An older
+  one is stale and is taken over. Known limit: between removing a stale directory
+  and making our own, a Claude Code process can take the lock itself (Claude
+  Code's own lock library has the same race). The window is two calls long, and
+  the real guard is that only idle accounts are refreshed under the account lock.
+- **Only the token fields change.** `claudeAiOauth.accessToken`, `refreshToken`
+  (when returned), `expiresAt` and `scopes` (when returned). Every other member
+  is kept as it was; JSON keys come out in alphabetical order.
+- **One call, one retry.** The request has a 30 s timeout and a 64 KiB response
+  cap. Once the request was written, only a 4xx with a parseable OAuth error
+  (for example `invalid_request`) proves the server left the token alone. Any
+  other answer (5xx, 3xx, 408, 425, 429, a 4xx without an OAuth error, a 2xx we
+  cannot use, a dropped connection, a timeout) may have rotated it, so the request
+  is sent once more, at once, with the same refresh token, all within 30 s of the
+  first send; never later. If that fails too, the account is marked
+  `relogin_required` rather than risk a late replay that revokes the login.
+- **Dead login.** `invalid_grant` or `invalid_client` (400/401) marks the account
+  `relogin_required`. Failures before the request was written (DNS, connect, TLS)
+  and 4xx OAuth errors keep the old credentials and wait 10 minutes.
+- **Nothing is checked after the call that could have been checked before.** The
+  new credentials are built once from a dummy response before the endpoint is
+  called. A real response that still cannot be turned into credentials counts as
+  lost.
+- **New tokens that cannot be stored.** If the endpoint answered but the
+  credential source could not be written, the new credentials are kept in memory,
+  the account is marked `relogin_required` with the fingerprint of the replaced
+  token (so it is never sent again, not even after a restart), and every pass
+  first tries to store them without calling the endpoint. When that works the
+  mark clears by itself and the account carries on. If the daemon stops before
+  they are stored, they are lost and the account needs a new sign-in (the mark in
+  the state file stays).
+- **The token that was sent.** `relogin_required` records the fingerprint of the
+  refresh token SwapOS actually sent (after the `Sync` under the lock), and the
+  daemon also keeps it in memory, so a state file that cannot be written does not
+  allow a second send in the same process.
+- **No secrets.** Logs, the audit log and the API carry only the outcome
+  (`refreshed`, `relogin_required`, `error: <class>`, ...) and times.
+
+After a refresh the daemon asks the usage poller for one reading of the account;
+the poller's usual spacing and blocks still apply.
+
+**`refresh: false`.** Set it on an account whose login is also used outside
+SwapOS (a laptop, another tool that reads the same credentials file). SwapOS must
+be the only refresher of a lineage; two refreshers will log the account out. Such
+an account still shows its token expiry in `swapos account ls`. `api_key`
+accounts have nothing to refresh and reject `refresh: true`.
+
+**`relogin_required`.** The account takes no new work and is never refreshed. The
+mark is stored in `accounts-state.json` with the time and a SHA-256 of the dead
+refresh token (never the token). To fix it:
+
+1. Sign in again for that account with Claude Code and store the new
+   `.credentials.json` in the credential source (`credentials_dir`, default
+   `/var/lib/swapos/accounts/<account>/`, mode 0600).
+2. The mark clears by itself on the next pass (within a minute) because the
+   source now holds another refresh token. Or run
+   `swapos account relogin-done <name>` to clear it at once.
+
+`swapos account ls` shows the state in the TOKEN column: `ok`, `expires in N min`,
+`expired`, `refreshing`, `relogin required`, `refresh off`. An account with a
+running job shows `ok`: its job refreshes the login itself, and the stored expiry
+lags until the job ends. `-` means the expiry is not known yet.
+
+Every outcome except "not needed" (including `relogin_cleared` and
+`relogin_done`) is appended to the account audit log
+(`<state_dir>/audit/accounts.jsonl`) with the route `token-refresh`.
 
 ## The pool in swaposd
 

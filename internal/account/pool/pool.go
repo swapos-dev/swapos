@@ -24,6 +24,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/swapos-dev/swapos/internal/account"
+	"github.com/swapos-dev/swapos/internal/account/creds"
 	"github.com/swapos-dev/swapos/internal/account/usage"
 	"github.com/swapos-dev/swapos/internal/agent/claude"
 	"github.com/swapos-dev/swapos/internal/clock"
@@ -93,6 +94,13 @@ type Options struct {
 	Logger   *slog.Logger
 	// UnhealthyFor overrides DefaultUnhealthyFor.
 	UnhealthyFor time.Duration
+
+	// Refresher and TokenEndpoint switch on the token refresh of idle accounts
+	// (ADR-0013, see refresh.go); both nil or either nil means off. Audit, when
+	// set, receives every refresh outcome except "not_needed".
+	Refresher     TokenRefresher
+	TokenEndpoint creds.TokenEndpoint
+	Audit         func(account, outcome, detail string)
 }
 
 type leftMem struct {
@@ -149,6 +157,22 @@ type Pool struct {
 	prefer         map[string]pref
 	pend           map[string]*pending
 	wait           *waitInfo
+
+	// Token refresh (ADR-0013). picking counts picks that decided on an account
+	// and have not yet recorded their pending entry; refreshing marks accounts
+	// whose token is being refreshed. Both are read and written under mu, so a
+	// pick and a refresh of one account never overlap.
+	picking     map[string]int
+	refreshing  map[string]bool
+	lastRefresh map[string]time.Time // last attempt that reached the endpoint (or found no token)
+	tokenExp    map[string]time.Time // access token expiry as last seen in the source
+	// dead holds fingerprints of refresh tokens that were sent and must never be
+	// sent again by this process, whether or not the state file has the mark.
+	dead map[string]bool
+	// persistMarked: relogin_required was set because new tokens could not be
+	// stored; it is cleared when they have been.
+	persistMarked map[string]bool
+	noRT          map[string]string // account -> credential marker of the last no_refresh_token notice
 }
 
 var _ claude.AccountPicker = (*Pool)(nil)
@@ -179,6 +203,13 @@ func New(o Options) (*Pool, error) {
 		lastSwitch:     map[string]time.Time{},
 		prefer:         map[string]pref{},
 		pend:           map[string]*pending{},
+		picking:        map[string]int{},
+		refreshing:     map[string]bool{},
+		lastRefresh:    map[string]time.Time{},
+		tokenExp:       map[string]time.Time{},
+		dead:           map[string]bool{},
+		persistMarked:  map[string]bool{},
+		noRT:           map[string]string{},
 	}
 	if p.clk == nil {
 		p.clk = clock.Real{}
@@ -260,6 +291,8 @@ func (p *Pool) Pick(ctx context.Context, j *job.Job) (string, bool) {
 		}
 	}
 	for try := 0; try < maxPickTries; try++ {
+		// decide marks the account as being picked (p.picking) when it chooses
+		// one; every path below releases that mark.
 		dec, usedPref := p.decide(j, jobs, dir, model)
 		if dec.Wait {
 			p.setWait(&waitInfo{until: dec.Until, reason: dec.Reason})
@@ -267,6 +300,7 @@ func (p *Pool) Pick(ctx context.Context, j *job.Job) (string, bool) {
 			return "", false
 		}
 		if _, err := p.o.Materializer.Prepare(ctx, dec.Account); err != nil {
+			p.releasePick(dec.Account)
 			p.markUnhealthy(dec.Account)
 			p.log.Warn("account unavailable: cannot prepare its config dir", "account", dec.Account, "job", j.ID, "error", err)
 			if ctx.Err() != nil {
@@ -278,6 +312,7 @@ func (p *Pool) Pick(ctx context.Context, j *job.Job) (string, bool) {
 		p.mu.Lock()
 		p.pend[j.ID] = &pending{account: dec.Account, from: j.Account, reason: dec.Reason, chain: dec.Chain,
 			at: p.clk.Now(), usedPref: usedPref}
+		p.releasePickLocked(dec.Account)
 		p.mu.Unlock()
 		return dec.Account, true
 	}
@@ -297,11 +332,35 @@ func (p *Pool) markUnhealthy(name string) {
 	p.mu.Unlock()
 }
 
+func (p *Pool) releasePick(name string) {
+	p.mu.Lock()
+	p.releasePickLocked(name)
+	p.mu.Unlock()
+}
+
+func (p *Pool) releasePickLocked(name string) {
+	if p.picking[name] <= 1 {
+		delete(p.picking, name)
+		return
+	}
+	p.picking[name]--
+}
+
 // decide runs the engine for one job. The second result reports that the
-// decision honoured a manual preference.
+// decision honoured a manual preference. A chosen account is marked as being
+// picked in the same critical section, so a token refresh (which needs the
+// account idle) cannot start between the decision and the pending entry.
 func (p *Pool) decide(j *job.Job, jobs []*job.Job, dir, model string) (account.Decision, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	dec, usedPref := p.decideLocked(j, jobs, dir, model)
+	if !dec.Wait {
+		p.picking[dec.Account]++
+	}
+	return dec, usedPref
+}
+
+func (p *Pool) decideLocked(j *job.Job, jobs []*job.Job, dir, model string) (account.Decision, bool) {
 	now := p.clk.Now()
 	p.pruneLocked(now, jobs)
 	p.reconcileLocked(now)
@@ -459,6 +518,9 @@ func (p *Pool) tableLocked(cfg *account.Config, now time.Time, jobs []*job.Job, 
 			Running:    running[a.Name],
 			LastUsedAt: p.lastUsed[a.Name],
 			Drained:    p.persisted[a.Name].Drained,
+
+			ReloginRequired: p.persisted[a.Name].Relogin != nil,
+			Refreshing:      p.refreshing[a.Name],
 		}
 		if p.o.Poller != nil {
 			st.Usage, _ = p.o.Poller.Get(a.Name)
@@ -771,6 +833,16 @@ type Row struct {
 	// Unavailable: the account's credentials could not be prepared recently.
 	Unavailable bool
 
+	// Token state (ADR-0013). RefreshEnabled is the account's `refresh`
+	// setting. Relogin: the refresh token is dead; ReloginAt is when that was
+	// found. TokenExpiresAt is the access token's expiry as last seen in the
+	// credential source (zero: not known yet, or no refresh pass runs).
+	RefreshEnabled bool
+	Relogin        bool
+	ReloginAt      time.Time
+	TokenExpiresAt time.Time
+	Refreshing     bool
+
 	Eligible bool
 	// Reason is why the account is not eligible now (empty when it is).
 	Reason string
@@ -802,6 +874,11 @@ func (p *Pool) Table(ctx context.Context) ([]Row, error) {
 		}
 		if a.Priority != nil {
 			r.Priority, r.HasPriority = *a.Priority, true
+		}
+		r.RefreshEnabled, r.Refreshing, r.TokenExpiresAt = a.RefreshEnabled(), p.refreshing[a.Name], p.tokenExp[a.Name]
+		if rs := p.persisted[a.Name].Relogin; rs != nil {
+			r.Relogin = true
+			r.ReloginAt, _ = time.Parse(time.RFC3339, rs.At)
 		}
 		if t := p.holdUntilLocked(a.Name); t.After(now) {
 			r.LimitedUntil = t

@@ -219,6 +219,11 @@ func (c *Client) Unlimit(ctx context.Context, name string) (AccountView, error) 
 	return c.accountAction(ctx, name, "unlimit", nil)
 }
 
+// ReloginDone clears an account's relogin_required mark (after a new sign-in).
+func (c *Client) ReloginDone(ctx context.Context, name string) (AccountView, error) {
+	return c.accountAction(ctx, name, "relogin-done", nil)
+}
+
 // RefreshAccount polls the account's usage now. A *StatusError with Status 429
 // and RetryAfter says the poller is blocked or was asked too soon.
 func (c *Client) RefreshAccount(ctx context.Context, name string) (AccountView, error) {

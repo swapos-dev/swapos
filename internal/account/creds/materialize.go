@@ -39,6 +39,9 @@ type Materializer struct {
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
+	// pend holds refreshed credentials that could not be stored (see
+	// RefreshIfNeeded); guarded by mu, used under the account's lock.
+	pend map[string]*pendingCreds
 
 	// fsCheck replaces onTmpfs in tests.
 	fsCheck func(string) (bool, error)
@@ -246,6 +249,10 @@ func (m *Materializer) Prepare(ctx context.Context, account string) (string, err
 		return "", errors.New("creds: no credential source")
 	}
 	defer m.lock(account)()
+	// A job must never start with a refresh token the server already replaced.
+	if pend, err := m.flushLocked(ctx, account); pend {
+		return "", err
+	}
 
 	rr, err := m.openRunRoot(true)
 	if err != nil {
@@ -311,6 +318,16 @@ type syncOutcome struct {
 func (o syncOutcome) err() error { return errors.Join(o.errs...) }
 
 func (m *Materializer) syncLocked(ctx context.Context, account string) syncOutcome {
+	pend, ferr := m.flushLocked(ctx, account)
+	out := m.syncLockedInner(ctx, account)
+	if pend && ferr != nil {
+		out.errs = append(out.errs, ferr)
+		out.credsSafe = false
+	}
+	return out
+}
+
+func (m *Materializer) syncLockedInner(ctx context.Context, account string) syncOutcome {
 	fail := func(err error) syncOutcome { return syncOutcome{errs: []error{err}} }
 	if err := ctx.Err(); err != nil {
 		return fail(err)

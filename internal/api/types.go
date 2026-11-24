@@ -137,6 +137,16 @@ type AccountView struct {
 	// Unavailable: the account's credentials could not be prepared recently.
 	Unavailable bool `json:"unavailable,omitempty"`
 
+	// Token state (ADR-0013): RefreshEnabled is the account's `refresh`
+	// setting; Relogin means the refresh token is dead and the account needs a
+	// new sign-in (since ReloginAt); TokenExpiresAt is the access token's expiry
+	// as last seen in the credential source (zero: not known).
+	RefreshEnabled bool      `json:"refresh_enabled"`
+	Relogin        bool      `json:"relogin_required,omitempty"`
+	ReloginAt      time.Time `json:"relogin_at,omitzero"`
+	TokenExpiresAt time.Time `json:"token_expires_at,omitzero"`
+	Refreshing     bool      `json:"refreshing,omitempty"`
+
 	// Eligible: the account could take a new job now; Reason says why not.
 	Eligible bool   `json:"eligible"`
 	Reason   string `json:"reason,omitempty"`

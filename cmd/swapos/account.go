@@ -18,7 +18,7 @@ import (
 // `swapos account …` shows and changes the account pool of swaposd
 // (docs/accounts.md, docs/api.md).
 func init() {
-	register("account", "account pool: swapos account <ls|drain|undrain|unlimit|set>",
+	register("account", "account pool: swapos account <ls|drain|undrain|unlimit|relogin-done|set>",
 		func(args []string) int { return runAccount(args, os.Stdout, os.Stderr) })
 }
 
@@ -27,6 +27,7 @@ const accountUsage = `usage:
   swapos account drain <name>
   swapos account undrain <name>
   swapos account unlimit <name>
+  swapos account relogin-done <name>
   swapos account set <name> --expires YYYY-MM-DD|RFC3339|none
 
   ls         the account table: usage windows, running sessions and whether the
@@ -37,6 +38,8 @@ const accountUsage = `usage:
   unlimit    drop the limit swaposd holds an account under (a limit event it
              recorded from a job's transcript) when you know it is not real
   refresh    at most 4 per account and hour; asking more is answered 429
+  relogin-done  clear the "relogin required" mark of an account after you signed
+             in again (it also clears by itself once the stored login changes)
   set        override expires_at of an account (none = use accounts.yaml again)
 
 global flag: --socket PATH (default: $SWAPOS_SOCKET, else the daemon's default socket)
@@ -55,7 +58,7 @@ func runAccount(args []string, stdout, stderr io.Writer) int {
 	case "-h", "--help", "help":
 		fmt.Fprintln(stdout, accountUsage)
 		return 0
-	case "ls", "list", "drain", "undrain", "unlimit", "set":
+	case "ls", "list", "drain", "undrain", "unlimit", "relogin-done", "set":
 	default:
 		fmt.Fprintf(stderr, "swapos account: unknown subcommand %q\n\n%s\n", verb, accountUsage)
 		return 2
@@ -91,7 +94,7 @@ func runAccount(args []string, stdout, stderr io.Writer) int {
 		if len(pos) > 0 {
 			return fail("unexpected argument %s", pos[0])
 		}
-	case "drain", "undrain", "unlimit":
+	case "drain", "undrain", "unlimit", "relogin-done":
 		if len(pos) != 1 {
 			return fail("exactly one account name is required")
 		}
@@ -130,6 +133,11 @@ func runAccount(args []string, stdout, stderr io.Writer) int {
 		var v api.AccountView
 		if v, runErr = c.Unlimit(ctx, pos[0]); runErr == nil {
 			fmt.Fprintf(stdout, "%s: limit hold dropped (%s)\n", v.Name, accountState(v, time.Now()))
+		}
+	case "relogin-done":
+		var v api.AccountView
+		if v, runErr = c.ReloginDone(ctx, pos[0]); runErr == nil {
+			fmt.Fprintf(stdout, "%s: relogin mark cleared (%s)\n", v.Name, accountState(v, time.Now()))
 		}
 	case "set":
 		var v api.AccountView
@@ -181,15 +189,15 @@ func accountLs(ctx context.Context, c *api.Client, stdout, stderr io.Writer, asJ
 // times are testable.
 func printAccounts(w io.Writer, rows []api.AccountView, now time.Time) {
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tKIND\t5H\tWEEKLY\tMODEL-WEEKLY\tRESETS\tEXPIRES\tRUN\tSTATE\tREASON")
+	fmt.Fprintln(tw, "NAME\tKIND\t5H\tWEEKLY\tMODEL-WEEKLY\tRESETS\tEXPIRES\tRUN\tTOKEN\tSTATE\tREASON")
 	for _, r := range rows {
 		reason := r.Reason
 		if len(r.Usage) == 0 && r.Poll.LastError != "" {
 			reason = joinNonEmpty("; ", reason, "usage unknown ("+r.Poll.LastError+")")
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n", r.Name, r.Kind,
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", r.Name, r.Kind,
 			pct(r.Usage, "5h"), pct(r.Usage, "weekly"), modelWeekly(r.Usage), resets(r.Usage, now),
-			expiresShort(r.ExpiresAt), r.Running, accountState(r, now), dash(oneLine(reason, 70)))
+			expiresShort(r.ExpiresAt), r.Running, tokenState(r, now), accountState(r, now), dash(oneLine(reason, 70)))
 	}
 	tw.Flush()
 }
@@ -256,6 +264,31 @@ func expiresText(t time.Time) string {
 		return "not set (accounts.yaml applies)"
 	}
 	return t.UTC().Format(time.RFC3339)
+}
+
+// tokenState is the TOKEN column (ADR-0013): ok, expires in N min, relogin
+// required, refresh off. A running account shows ok: its job refreshes the
+// login itself, and the stored expiry may lag behind until the job ends.
+func tokenState(v api.AccountView, now time.Time) string {
+	switch {
+	case v.Relogin:
+		return "relogin required"
+	case v.Kind == "api_key":
+		return "-"
+	case !v.RefreshEnabled:
+		return "refresh off"
+	case v.Refreshing:
+		return "refreshing"
+	case v.Running > 0:
+		return "ok"
+	case v.TokenExpiresAt.IsZero():
+		return "-"
+	case !v.TokenExpiresAt.After(now):
+		return "expired"
+	case v.TokenExpiresAt.Sub(now) > 15*time.Minute:
+		return "ok"
+	}
+	return fmt.Sprintf("expires in %d min", int(v.TokenExpiresAt.Sub(now).Round(time.Minute)/time.Minute))
 }
 
 // accountState is one word for the STATE column.

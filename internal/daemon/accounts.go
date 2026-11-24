@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/swapos-dev/swapos/internal/account"
@@ -33,6 +34,8 @@ const (
 	limitStartSlack = 2 * time.Second
 	// pollerStopTimeout is how long shutdown waits for the usage poller.
 	pollerStopTimeout = 5 * time.Second
+	// refreshStopTimeout is how long shutdown waits for a token refresh in flight.
+	refreshStopTimeout = 55 * time.Second
 )
 
 // accountPool is the pool and what runs beside it.
@@ -44,6 +47,8 @@ type accountPool struct {
 	// pollerDone is closed when the poller's Run has returned; nil when no
 	// usage source is configured (limit events still work).
 	pollerDone chan struct{}
+	// refreshDone is closed when the token refresh loop (ADR-0013) has returned.
+	refreshDone chan struct{}
 }
 
 // newAccountPool loads accounts.yaml and builds the pool with its credential
@@ -75,11 +80,23 @@ func newAccountPool(ctx context.Context, cfg *Config, store *job.Store, log *slo
 	sources := usageSources(cfg, mat.ConfigDir)
 	poller := &usage.Poller{Sources: sources, Clock: clock.Real{}}
 
+	// Operator calls on the account routes and token refresh outcomes are
+	// logged; without that log the pool does not start (a drain, a limit
+	// override or a relogin mark nobody can trace is not wanted).
+	alog, err := audit.OpenAccounts(filepath.Join(cfg.StateDir, "audit"))
+	if err != nil {
+		return nil, fmt.Errorf("account audit log: %w", err)
+	}
 	p, err := pool.New(pool.Options{
 		Config:       acfg,
 		Materializer: mat,
 		Poller:       poller,
 		Clock:        clock.Real{},
+		// Refreshing the tokens of idle accounts (ADR-0013); per account it can
+		// be switched off with `refresh: false` in accounts.yaml.
+		Refresher:     mat,
+		TokenEndpoint: newTokenEndpoint(),
+		Audit:         tokenAudit(alog, log),
 		Jobs: func(ctx context.Context) ([]*job.Job, error) {
 			return store.List(ctx, job.Queued, job.Running, job.Stalled, job.Overrun, job.SuspendedLimit, job.WaitingReset, job.Paused)
 		},
@@ -97,15 +114,14 @@ func newAccountPool(ctx context.Context, cfg *Config, store *job.Store, log *slo
 		Logger:   log,
 	})
 	if err != nil {
+		alog.Close()
 		return nil, err
 	}
-	// Operator calls on the account routes are logged; without that log the pool
-	// does not start (a drain or a limit override nobody can trace is not wanted).
-	alog, err := audit.OpenAccounts(filepath.Join(cfg.StateDir, "audit"))
-	if err != nil {
-		return nil, fmt.Errorf("account audit log: %w", err)
-	}
-	ap := &accountPool{pool: p, poller: poller, audit: alog}
+	ap := &accountPool{pool: p, poller: poller, audit: alog, refreshDone: make(chan struct{})}
+	go func() {
+		defer close(ap.refreshDone)
+		p.RunTokenRefresh(ctx)
+	}()
 	if len(sources) > 0 {
 		ap.pollerDone = make(chan struct{})
 		go func() {
@@ -120,6 +136,29 @@ func newAccountPool(ctx context.Context, cfg *Config, store *job.Store, log *slo
 	log.Info("account pool enabled", "accounts_file", cfg.AccountsFile, "accounts", len(acfg.Accounts),
 		"pooling", acfg.Pool.Enabled, "usage_endpoint", cfg.Usage.Endpoint, "header_probe", cfg.Usage.HeaderProbe)
 	return ap, nil
+}
+
+// newTokenEndpoint builds the OAuth token endpoint client; tests replace it so
+// that no test can reach the real endpoint.
+var newTokenEndpoint = func() creds.TokenEndpoint {
+	return &creds.HTTPTokenEndpoint{UserAgent: "swapos/" + version.Version}
+}
+
+// tokenAudit writes the outcome of a token refresh (or of a relogin mark change)
+// to the account audit log. Outcomes and times only, never a token.
+func tokenAudit(alog *audit.AccountLog, log *slog.Logger) func(account, outcome, detail string) {
+	return func(acct, outcome, detail string) {
+		rec := audit.AccountRecord{
+			Time: time.Now(), Route: "token-refresh", Account: acct, PeerUID: -1, PeerPID: -1,
+			Result: "ok", Detail: strings.TrimSpace(outcome + " " + detail),
+		}
+		if strings.HasPrefix(outcome, "error") {
+			rec.Result = "error"
+		}
+		if err := alog.AppendAccount(rec); err != nil {
+			log.Error("account audit write failed", "route", rec.Route, "error", err)
+		}
+	}
 }
 
 // usageSources builds the sources the config enables, best first: the usage
@@ -144,6 +183,14 @@ func (a *accountPool) stop(log *slog.Logger) {
 		return
 	}
 	defer a.audit.Close()
+	if a.refreshDone != nil {
+		// a refresh in flight is not aborted (its response would be lost)
+		select {
+		case <-a.refreshDone:
+		case <-time.After(refreshStopTimeout):
+			log.Warn("token refresh did not stop in time")
+		}
+	}
 	if a.pollerDone == nil {
 		return
 	}

@@ -63,6 +63,8 @@ func (a poolAPI) Accounts(ctx context.Context) ([]api.AccountView, error) {
 			ExpiresAt: r.ExpiresAt, Running: r.Running, Drained: r.Drained,
 			LimitedUntil: r.LimitedUntil, Unavailable: r.Unavailable,
 			Eligible: r.Eligible, Reason: r.Reason,
+			RefreshEnabled: r.RefreshEnabled, Relogin: r.Relogin, ReloginAt: r.ReloginAt,
+			TokenExpiresAt: r.TokenExpiresAt, Refreshing: r.Refreshing,
 		}
 		if r.HasPriority {
 			p := r.Priority
@@ -81,6 +83,9 @@ func (a poolAPI) Accounts(ctx context.Context) ([]api.AccountView, error) {
 
 func (a poolAPI) Drain(_ context.Context, name string) error   { return mapErr(a.p.Drain(name)) }
 func (a poolAPI) Undrain(_ context.Context, name string) error { return mapErr(a.p.Undrain(name)) }
+func (a poolAPI) ReloginDone(_ context.Context, name string) error {
+	return mapErr(a.p.ReloginDone(name))
+}
 func (a poolAPI) Unlimit(_ context.Context, name string) error { return mapErr(a.p.Unlimit(name)) }
 
 // Refresh polls now. A poller that is blocked (a 429, backoff) or was asked

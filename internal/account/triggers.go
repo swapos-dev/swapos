@@ -180,6 +180,12 @@ func (c *Config) filtersFor(a *Account, st State, req Request, now time.Time, us
 	if a.Budget.MonthUSD > 0 && st.SpentMonthUSD >= a.Budget.MonthUSD {
 		out = append(out, blocker{kind: "budget", reason: fmt.Sprintf("month budget used up (%g of %g USD)", st.SpentMonthUSD, a.Budget.MonthUSD)})
 	}
+	if st.ReloginRequired {
+		out = append(out, blocker{kind: "relogin", reason: "login is dead: relogin required"})
+	}
+	if st.Refreshing {
+		out = append(out, blocker{kind: "refresh", reason: "token refresh in progress"})
+	}
 	out = append(out, c.triggersFor(a, st, req, now, usage)...)
 
 	capacity := c.Policy.Concurrency

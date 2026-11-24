@@ -27,9 +27,19 @@ type accountState struct {
 	Drained bool `json:"drained,omitempty"`
 	// ExpiresAt overrides accounts.yaml expires_at (RFC 3339, UTC).
 	ExpiresAt string `json:"expires_at,omitempty"`
+	// Relogin is set when the account's refresh token is dead (ADR-0013).
+	Relogin *reloginState `json:"relogin_required,omitempty"`
 }
 
-func (a accountState) empty() bool { return !a.Drained && a.ExpiresAt == "" }
+// reloginState records that an account needs a new sign-in: when it was found
+// out, and the SHA-256 of the refresh token that died (never the token). The
+// mark is cleared when the source credentials carry another refresh token.
+type reloginState struct {
+	At          string `json:"at"` // RFC 3339, UTC
+	Fingerprint string `json:"fingerprint,omitempty"`
+}
+
+func (a accountState) empty() bool { return !a.Drained && a.ExpiresAt == "" && a.Relogin == nil }
 
 type stateFile struct {
 	Version  int                     `json:"version"`
@@ -81,6 +91,11 @@ func loadState(path string) (map[string]accountState, error) {
 		if st.ExpiresAt != "" {
 			if _, err := time.Parse(time.RFC3339, st.ExpiresAt); err != nil {
 				return nil, fmt.Errorf("pool: state file %s: account %q: bad expires_at", path, name)
+			}
+		}
+		if st.Relogin != nil {
+			if _, err := time.Parse(time.RFC3339, st.Relogin.At); err != nil {
+				return nil, fmt.Errorf("pool: state file %s: account %q: bad relogin_required.at", path, name)
 			}
 		}
 	}

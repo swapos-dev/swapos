@@ -114,6 +114,7 @@ type rig struct {
 	pool   *Pool
 	dir    string
 	logs   logBuf
+	ref    *fakeRefresher // set before build to enable token refresh
 
 	mu      sync.Mutex
 	jobs    []*job.Job
@@ -136,7 +137,7 @@ func newRig(t *testing.T, yml string) *rig {
 
 func (r *rig) build(cfg *account.Config) *Pool {
 	r.t.Helper()
-	p, err := New(Options{
+	opt := Options{
 		Config: cfg, Materializer: r.mat, Poller: r.poller, Clock: r.clk, StateDir: r.dir,
 		Logger: slog.New(slog.NewTextHandler(&r.logs, nil)),
 		Jobs: func(context.Context) ([]*job.Job, error) {
@@ -158,7 +159,11 @@ func (r *rig) build(cfg *account.Config) *Pool {
 			r.events = append(r.events, evRec{id, kind, detail})
 			r.mu.Unlock()
 		},
-	})
+	}
+	if r.ref != nil {
+		opt.Refresher, opt.TokenEndpoint, opt.Audit = r.ref, noEndpoint{}, r.ref.audit
+	}
+	p, err := New(opt)
 	if err != nil {
 		r.t.Fatal(err)
 	}
