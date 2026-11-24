@@ -39,6 +39,8 @@ daemon_running() {
   esac
   kill -0 "$pid" 2>/dev/null || return 1
   # Guard against a recycled pid: the executable must be our swaposd binary.
+  # After dev/build.sh replaced the binary, the kernel reports the old one as
+  # "<path> (deleted)"; that is still our daemon.
   exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
-  [ "$exe" = "$BIN_DIR/swaposd" ]
+  [ "$exe" = "$BIN_DIR/swaposd" ] || [ "$exe" = "$BIN_DIR/swaposd (deleted)" ]
 }
