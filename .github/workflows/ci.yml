@@ -22,6 +22,12 @@ jobs:
         run: test -z "$(gofmt -l .)"
       - run: go vet ./...
       - run: go test -race ./...
+      # Real cgroup v2 test: skips itself if controllers cannot be enabled on the runner.
+      - name: cgroup integration
+        run: |
+          sudo mkdir -p /sys/fs/cgroup/swapos-ci
+          sudo env PATH="$PATH" SWAPOS_CGROUP_TEST=1 SWAPOS_CGROUP_ROOT=/sys/fs/cgroup/swapos-ci \
+            go test -run Integration -count=1 -v ./internal/cgroup/
       - run: make build
 
   secrets:

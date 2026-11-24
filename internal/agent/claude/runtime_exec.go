@@ -1,0 +1,144 @@
+package claude
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"syscall"
+
+	"github.com/swapos-dev/swapos/internal/cgroup"
+)
+
+// Cgroup is the per-job process container the runtime needs (internal/cgroup.Group
+// satisfies it).
+type Cgroup interface {
+	// OpenDir returns the group directory for CgroupFD, or nil to start without one.
+	// The caller closes it after the child has started.
+	OpenDir() (*os.File, error)
+	AddProc(pid int) error
+	Kill() error
+	WaitEmpty(ctx context.Context) error
+	Populated() (bool, error)
+	Stats() (cpuUsec, ioBytes uint64, err error)
+	Remove() error
+}
+
+// CgroupFactory creates (or reuses) the group of a job. It must be idempotent:
+// Restart after a daemon restart calls it for a group that already exists.
+type CgroupFactory interface {
+	Create(name string, lim cgroup.Limits) (Cgroup, error)
+}
+
+// ManagerCgroups adapts a real *cgroup.Manager.
+type ManagerCgroups struct{ M *cgroup.Manager }
+
+// Create implements CgroupFactory.
+func (f ManagerCgroups) Create(name string, lim cgroup.Limits) (Cgroup, error) {
+	g, err := f.M.Create(name, lim)
+	if err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+// NoopCgroups starts processes without any cgroup. For tests and hosts without a
+// delegated cgroup; Kill does nothing, so it gives no tree-kill guarantee.
+type NoopCgroups struct{}
+
+// Create implements CgroupFactory.
+func (NoopCgroups) Create(string, cgroup.Limits) (Cgroup, error) { return noopGroup{}, nil }
+
+type noopGroup struct{}
+
+func (noopGroup) OpenDir() (*os.File, error)      { return nil, nil }
+func (noopGroup) AddProc(int) error               { return nil }
+func (noopGroup) Kill() error                     { return nil }
+func (noopGroup) WaitEmpty(context.Context) error { return nil }
+func (noopGroup) Populated() (bool, error)        { return false, nil }
+func (noopGroup) Stats() (uint64, uint64, error)  { return 0, 0, nil }
+func (noopGroup) Remove() error                   { return nil }
+
+// ProcSpec is one process to start.
+type ProcSpec struct {
+	Args      []string // full argv, Args[0] is the binary
+	Dir       string
+	Env       []string
+	Stdout    *os.File
+	Stderr    *os.File
+	CgroupDir *os.File // start directly inside this cgroup when non-nil
+}
+
+// Process is a started process.
+type Process interface {
+	PID() int
+	Wait() error
+	Signal(os.Signal) error
+	// InCgroup reports whether it was started inside CgroupDir. When false the
+	// runtime moves it with AddProc.
+	InCgroup() bool
+}
+
+// Starter starts processes. The default uses os/exec.
+type Starter interface {
+	Start(ProcSpec) (Process, error)
+}
+
+// ExecStarter is the os/exec Starter. With a CgroupDir it uses
+// SysProcAttr.CgroupFD (clone3 CLONE_INTO_CGROUP, Linux 5.7+) so no child can
+// escape before being moved; if the kernel refuses, it starts normally and
+// reports InCgroup() == false.
+type ExecStarter struct{}
+
+type execProc struct {
+	cmd      *exec.Cmd
+	inCgroup bool
+}
+
+func (p *execProc) PID() int                 { return p.cmd.Process.Pid }
+func (p *execProc) Wait() error              { return p.cmd.Wait() }
+func (p *execProc) Signal(s os.Signal) error { return p.cmd.Process.Signal(s) }
+func (p *execProc) InCgroup() bool           { return p.inCgroup }
+
+func newCmd(s ProcSpec, withCgroup bool) *exec.Cmd {
+	cmd := exec.Command(s.Args[0], s.Args[1:]...)
+	cmd.Dir, cmd.Env = s.Dir, s.Env
+	cmd.Stdout, cmd.Stderr = s.Stdout, s.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if withCgroup {
+		cmd.SysProcAttr.UseCgroupFD = true
+		cmd.SysProcAttr.CgroupFD = int(s.CgroupDir.Fd())
+	}
+	return cmd
+}
+
+// Start implements Starter.
+func (ExecStarter) Start(s ProcSpec) (Process, error) {
+	if len(s.Args) == 0 {
+		return nil, errors.New("claude: empty argv")
+	}
+	if s.CgroupDir != nil {
+		cmd := newCmd(s, true)
+		err := cmd.Start()
+		if err == nil {
+			return &execProc{cmd: cmd, inCgroup: true}, nil
+		}
+		if !cgroupFDUnsupported(err) {
+			return nil, err
+		}
+	}
+	cmd := newCmd(s, false)
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return &execProc{cmd: cmd}, nil
+}
+
+func cgroupFDUnsupported(err error) bool {
+	for _, e := range []error{syscall.EINVAL, syscall.ENOSYS, syscall.E2BIG, syscall.EOPNOTSUPP} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return false
+}
