@@ -1,0 +1,173 @@
+package claude
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// Files a job can write are untrusted input (ADR-0014 §2, §5). A transcript, a
+// sub-agent file or a meta file may be replaced by a FIFO (a plain open would
+// block the supervisor tick forever), a symlink (to a secret or a device), a
+// device or an endless file.
+const (
+	// DefaultMaxWindow is the most of one transcript the probe reads: the last
+	// 64 MiB. Older bytes are skipped (the first, partial line is dropped).
+	DefaultMaxWindow int64 = 64 << 20
+	// maxMetaBytes bounds agent-<id>.meta.json.
+	maxMetaBytes = 64 << 10
+	// maxSubagentFiles bounds how many sub-agent transcripts one job's probe follows.
+	maxSubagentFiles = 256
+	// maxSubagentScan bounds how many directory entries are examined per tick.
+	maxSubagentScan = 1024
+	// maxPending bounds the open tool calls kept per transcript.
+	maxPending = 4096
+	// maxLine is the longest transcript line parsed; longer lines are skipped.
+	maxLine = 1 << 20
+)
+
+// ErrNotRegular is returned for a transcript that is a FIFO, device, directory
+// or symlink.
+var ErrNotRegular = errors.New("claude: transcript is not a regular file")
+
+// openUntrusted opens a job-written file read-only without blocking and without
+// following a symlink in the last path element, and accepts only a regular file
+// (checked with fstat on the open descriptor, so it cannot change under us).
+// Parent directories are resolved by the kernel: use openUnder for a path below
+// a job-writable directory.
+func openUntrusted(path string) (*os.File, os.FileInfo, error) {
+	if openFlags == os.O_RDONLY { // platform without O_NOFOLLOW: best effort
+		if fi, err := os.Lstat(path); err == nil && !fi.Mode().IsRegular() {
+			return nil, nil, fmt.Errorf("%w: %s", ErrNotRegular, path)
+		}
+	}
+	f, err := os.OpenFile(path, openFlags, 0)
+	if err != nil {
+		return nil, nil, err // ELOOP for a symlink, ENOENT, ...
+	}
+	return regularOnly(f, path)
+}
+
+func regularOnly(f *os.File, path string) (*os.File, os.FileInfo, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, nil, fmt.Errorf("%w: %s (%s)", ErrNotRegular, path, fi.Mode().Type())
+	}
+	return f, fi, nil
+}
+
+// underRoots opens each directory of rel (below store) as its own os.Root, so a
+// symlink in any component can only point inside the directory that holds it and
+// never to a sibling job's tree. It returns the innermost root and a close func.
+func underRoots(store, rel string) (*os.Root, func(), error) {
+	cur, err := os.OpenRoot(store)
+	if err != nil {
+		return nil, nil, err
+	}
+	closers := []*os.Root{cur}
+	closeAll := func() {
+		for _, r := range closers {
+			r.Close()
+		}
+	}
+	if rel != "." && rel != "" {
+		for _, c := range strings.Split(rel, string(filepath.Separator)) {
+			next, err := cur.OpenRoot(c)
+			if err != nil {
+				closeAll()
+				return nil, nil, err
+			}
+			closers = append(closers, next)
+			cur = next
+		}
+	}
+	return cur, closeAll, nil
+}
+
+// relUnder returns path relative to store, or an error if it is not below it.
+func relUnder(store, path string) (string, error) {
+	rel, err := filepath.Rel(store, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("claude: %s is not below the session store", path)
+	}
+	return rel, nil
+}
+
+// openUnder is openUntrusted for a file below the session store: every directory
+// on the way is opened through os.Root (see underRoots).
+func openUnder(store, path string) (*os.File, os.FileInfo, error) {
+	rel, err := relUnder(store, path)
+	if err != nil {
+		return nil, nil, err
+	}
+	root, closeAll, err := underRoots(store, filepath.Dir(rel))
+	if err != nil {
+		return nil, nil, err
+	}
+	defer closeAll()
+	f, err := root.OpenFile(filepath.Base(rel), openFlags, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	return regularOnly(f, path)
+}
+
+// openDir opens a job-writable directory for listing: through os.Root below the
+// store when store is set, else with O_DIRECTORY|O_NOFOLLOW.
+func openDir(store, path string) (*os.File, error) {
+	if store == "" {
+		return os.OpenFile(path, dirFlags, 0)
+	}
+	rel, err := relUnder(store, path)
+	if err != nil {
+		return nil, err
+	}
+	root, closeAll, err := underRoots(store, rel)
+	if err != nil {
+		return nil, err
+	}
+	defer closeAll()
+	return root.Open(".")
+}
+
+// readUntrustedFile reads a small job-written file, at most max bytes (longer
+// files are truncated, which makes them fail to parse).
+func readUntrustedFile(open func() (*os.File, os.FileInfo, error), max int64) ([]byte, error) {
+	f, _, err := open()
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, max))
+}
+
+// readLineCapped reads one line without its newline, holding at most max bytes;
+// a longer line is consumed whole and reported with tooLong. At EOF it returns
+// the last (unterminated) line together with io.EOF.
+func readLineCapped(br *bufio.Reader, max int) (line []byte, tooLong bool, err error) {
+	for {
+		chunk, isPrefix, e := br.ReadLine()
+		if e != nil {
+			return line, tooLong, e
+		}
+		if !tooLong {
+			if len(line)+len(chunk) > max {
+				tooLong, line = true, nil
+			} else {
+				line = append(line, chunk...)
+			}
+		}
+		if !isPrefix {
+			return line, tooLong, nil
+		}
+	}
+}

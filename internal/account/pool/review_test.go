@@ -141,13 +141,15 @@ func TestReadingOlderThanTheEventDoesNotCorroborate(t *testing.T) {
 	}
 }
 
-func TestNoUsageSourceKeepsTheFullReset(t *testing.T) {
+// With no usage source nothing confirms an event, so other jobs see the account
+// limited for the unconfirmed hold only, never to the (possibly forged) reset.
+func TestNoUsageSourceHoldsOnlyTenMinutes(t *testing.T) {
 	r := newRigNoSource(t)
 	if err := r.pool.Limited("a", claude.LimitEvent{ResetsAt: t0.Add(400 * time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.row("a").LimitedUntil; !got.Equal(t0.Add(maxLimitHorizon)) {
-		t.Fatalf("LimitedUntil = %v, want 8 days (clamped)", got)
+	if got := r.row("a").LimitedUntil; !got.Equal(t0.Add(unconfirmedHold)) {
+		t.Fatalf("LimitedUntil = %v, want 10 minutes", got)
 	}
 	if !strings.Contains(r.logs.String(), "no usage source") {
 		t.Errorf("not logged\n%s", r.logs.String())
@@ -155,12 +157,28 @@ func TestNoUsageSourceKeepsTheFullReset(t *testing.T) {
 	if u, _ := r.poller.Get("a"); u.Windows[account.Window5h].UsedPct != 100 {
 		t.Fatalf("usage = %+v", u)
 	}
-	// a shorter event does not shorten a full hold
-	if err := r.pool.Limited("a", fiveHour(time.Hour)); err != nil {
+	r.clk.Advance(unconfirmedHold + time.Second)
+	if row := r.row("a"); !row.Eligible || !row.LimitedUntil.IsZero() {
+		t.Fatalf("a after the hold = %+v", row)
+	}
+}
+
+// One transcript entry handed over on every supervisor tick must not renew the
+// hold: the job that wrote it could otherwise keep the account limited for good.
+func TestSameEventDoesNotRenewTheHold(t *testing.T) {
+	r := newRig(t, twoAccounts)
+	r.noRefresh()
+	ev := claude.LimitEvent{At: t0, ResetsAt: t0.Add(5 * time.Hour), RateLimitType: "five_hour"}
+	if err := r.pool.Limited("a", ev); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.row("a").LimitedUntil; !got.Equal(t0.Add(maxLimitHorizon)) {
-		t.Fatalf("shortened to %v", got)
+	r.clk.Advance(9 * time.Minute)
+	if err := r.pool.Limited("a", ev); err != nil { // the next tick, same entry
+		t.Fatal(err)
+	}
+	r.clk.Advance(2 * time.Minute)
+	if row := r.row("a"); !row.Eligible {
+		t.Fatalf("hold renewed by the same entry: %+v", row)
 	}
 }
 

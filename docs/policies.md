@@ -27,8 +27,47 @@ in this order (later layers come after earlier ones):
   sub-directory.
 - `SWAPOS_POLICY_PATH` (colon-separated directories) replaces the whole search path.
   Tests and operators who want a fixed set use it; every directory then counts as one
-  layer, in the order given.
+  layer, in the order given. It is ignored when the hook runs as a job (below).
 - Policies are loaded on every hook call; nothing is cached.
+
+**Hooks running as a job (ADR-0014 §4).** swaposd sets `SWAPOS_JOB_ID` in the
+environment of every job's agent processes. A hook is in *job mode* when
+`SWAPOS_JOB_ID` is non-empty **or** its effective uid is listed in
+`/etc/swapos/job-uids` (one decimal uid per line, `#` comments).
+
+The variable alone is not enough: a job can set environment for its hooks through
+a project `.claude/settings.json` `env` key, blank `SWAPOS_JOB_ID` and point
+`SWAPOS_POLICY_PATH` at a permissive file. The marker file closes that. It is
+written by the image or installer for `job_user` (the image task creates it) and
+counts only if it is root-owned, not a symlink, not writable by group or others,
+and every parent directory is root-owned and closed to others. (Comparing the euid
+with the state dir owner does not work: the job's own state dir is owned by the job
+uid.)
+
+**Fail closed.** If the marker cannot be trusted (missing, wrong owner or mode, a
+symlink, unreadable) but `/etc/swapos` exists, any non-root euid is treated as a
+job, so breaking or deleting the marker cannot switch the gate off. A trusted
+marker that does not list the uid, and euid 0, are not job mode. A machine without
+`/etc/swapos` (the non-root dev harness) keeps today's behaviour. The daemon
+refuses to start with `job_user` unless the marker lists its uid.
+
+In job mode, `~` in a rule's `match.path` means the passwd home of the euid, not
+`$HOME` (a job can set `HOME` for its hooks; a rule on `~/.ssh/**` must not move
+with it). Outside job mode `~` is `$HOME` as before.
+
+- `SWAPOS_POLICY_PATH` is **ignored**.
+- The system layer `/etc/swapos/policies.d/` is the only trusted layer. It is read
+  only if the directory and every file in it are owned by root, are not writable
+  by group or others, and are not symlinks, and no parent directory is writable by
+  someone else (a sticky directory such as `/tmp` is accepted). Otherwise loading
+  fails and the hook answers `ask`. Put operator `allow` rules there; the image
+  keeps `/etc/swapos` root-owned.
+- The user layer (`$XDG_CONFIG_HOME`, `~/.config`; the job's HOME) and the project
+  layer are untrusted, like the project layer today: they can add `ask` and
+  `deny` rules, but `allow` is a load error and they cannot redefine another
+  layer's rule.
+
+Outside a job (a person's own machine, the dev harness) nothing changes.
 
 **Project policies cannot `allow`.** A repository is untrusted input: if it could
 ship `allow` rules, cloning it would pre-approve tool calls. A project rule with
@@ -197,7 +236,15 @@ audit log loses records; it does not turn a `deny` into an `allow` or an `ask`.
 or `GET /v1/audit` (`docs/api.md`). Both files are merged by time; lines that cannot be parsed
 are skipped and counted. Nothing rotates or prunes the files yet.
 
-**Known limit.** Jobs run under the same uid as the daemon. An agent that runs shell commands can
+**Fallback import (ADR-0014 §6).** When a job ends, the daemon can import
+`<job_state_dir>/<job-id>/audit/policy-fallback.jsonl` with `audit.ImportJobFallback`.
+The file is job-written, so it is untrusted: it is opened through an `os.Root` of the job
+state dir with `O_NOFOLLOW|O_NONBLOCK` (a symlink or FIFO is refused), must be a regular
+file, and is read up to 8 MiB and 20 000 lines, 64 KiB per line. Each valid line becomes a
+record with `unverified: true` and `job_id` set by the importer (what the file claimed is
+overwritten); invalid lines are counted and skipped.
+
+**Known limit.** Without `job_user` (see `docs/swaposd.md`) jobs run under the same uid as the daemon. An agent that runs shell commands can
 therefore read the audit files, and can post forged records to the daemon's socket or append to
 the fallback file. The log is evidence of what the hook saw in a normal run, not a tamper-proof
 trail. Running each job as its own user is future work.

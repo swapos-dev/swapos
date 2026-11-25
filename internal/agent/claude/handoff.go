@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"unicode/utf8"
 
@@ -23,6 +22,10 @@ const (
 	maxNoteBytes    = 1 << 10
 	maxLastCommands = 15
 	maxLastNotes    = 5
+	// The transcript is job-written, so the brief's lists are bounded too.
+	maxHandoffFiles     = 200
+	maxHandoffPathBytes = 512
+	maxHandoffTodos     = 100
 )
 
 const briefHeader = "You are continuing a task in a fresh session (SwapOS context handoff from session %s). " +
@@ -54,14 +57,11 @@ func (r *Runtime) agentHandoff(session string) string {
 	if err != nil || path == "" {
 		return ""
 	}
-	f, err := os.Open(path)
+	f, _, err := openUntrusted(path) // job-written: no FIFO, symlink or device
 	if err != nil {
 		return ""
 	}
 	defer f.Close()
-	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
-		return ""
-	}
 	b, _ := io.ReadAll(io.LimitReader(f, maxHandoffFile+1))
 	s := strings.TrimSpace(string(b))
 	if len(b) > maxHandoffFile {
@@ -91,21 +91,35 @@ type todoItem struct {
 // agent wrote none: the original task, files touched, the last todo list, the
 // last Bash commands and the last assistant notes. The file is streamed.
 func BuildHandoff(transcriptPath string) (string, error) {
-	f, err := os.Open(transcriptPath)
+	f, info, err := openUntrusted(transcriptPath)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+	return buildHandoffFrom(f, info.Size())
+}
 
+func buildHandoffFrom(f io.ReaderAt, size int64) (string, error) {
 	var task string
 	var files []string
 	seen := map[string]bool{}
 	var todos []todoItem
 	var cmds, notes []string
 
-	br := bufio.NewReaderSize(f, 256<<10)
+	// The transcript is job-written: read only its last DefaultMaxWindow bytes
+	// (the first line of such a window is partial and dropped), and skip lines
+	// longer than maxLine.
+	off := max(0, size-DefaultMaxWindow)
+	dropFirst := off > 0
+	br := bufio.NewReaderSize(io.NewSectionReader(f, off, size-off), 256<<10)
 	for {
-		line, rerr := br.ReadBytes('\n')
+		line, tooLong, rerr := readLineCapped(br, maxLine)
+		if dropFirst {
+			dropFirst, line, tooLong = false, nil, false
+		}
+		if tooLong {
+			line = nil
+		}
 		if e, ok := parseEntry(bytes.TrimSpace(line)); ok && !e.IsSidechain {
 			blocks, text := e.content()
 			switch e.Type {
@@ -186,9 +200,9 @@ func foldTool(b block, files []string, seen map[string]bool, cmds []string, todo
 		if p == "" {
 			p = in.NotebookPath
 		}
-		if p != "" && !seen[p] {
+		if p != "" && !seen[p] && len(files) < maxHandoffFiles {
 			seen[p] = true
-			files = append(files, p)
+			files = append(files, clip(p, maxHandoffPathBytes))
 		}
 	case "Bash":
 		var in struct {
@@ -205,7 +219,7 @@ func foldTool(b block, files []string, seen map[string]bool, cmds []string, todo
 			Todos []todoItem `json:"todos"`
 		}
 		if json.Unmarshal(b.Input, &in) == nil {
-			todos = in.Todos
+			todos = in.Todos[:min(len(in.Todos), maxHandoffTodos)]
 		}
 	}
 	return files, cmds, todos

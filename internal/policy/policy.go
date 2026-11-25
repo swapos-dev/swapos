@@ -14,9 +14,11 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -79,30 +81,87 @@ var systemDir = "/etc/swapos/policies.d"
 type layerDir struct {
 	dir   string
 	layer string
+	// untrusted layers are writable by whoever runs the agent (a repository, a
+	// job's HOME): they may only add restrictions (no allow, no overrides).
+	untrusted bool
+	// mustBeRootOwned: the directory and its files must be owned by trustedUID
+	// and not writable by anyone else (job mode system layer, ADR-0014 §4).
+	mustBeRootOwned bool
 }
 
+// EnvJobID is set by swaposd in the environment of every agent process tree it
+// starts as a job (ADR-0014 §3). Its presence is what puts a hook in job mode.
+const EnvJobID = "SWAPOS_JOB_ID"
+
+// JobUIDsFile lists the uids jobs run as, one decimal uid per line, `#` comments.
+// The image or installer writes it for `job_user`. A variable so tests can point
+// elsewhere; production code never changes it.
+var JobUIDsFile = "/etc/swapos/job-uids"
+
+// JobMode reports whether the process runs as a job: $SWAPOS_JOB_ID is set, OR
+// the effective uid is listed in the root-owned marker file JobUIDsFile.
+//
+// The env var alone is not enough: a job can set environment for its hooks
+// through a project .claude/settings.json "env" key and blank it. The marker
+// cannot be edited by the job; it counts only if it is root-owned, not a
+// symlink, not writable by group or others, with trusted ancestors (same check
+// as the system policy dir). An untrusted or missing marker is ignored and the
+// env rule applies. A "euid differs from the state dir owner" test does not work:
+// the job's state dir is owned by the job uid.
+//
+// Fail closed: if the marker cannot be trusted (missing, wrong owner or mode, a
+// symlink, unreadable) but its directory (/etc/swapos) exists, a non-root euid is
+// treated as a job, so breaking the marker cannot switch the gate off. A trusted
+// marker that does not list the uid, or euid 0, is not job mode. A machine
+// without /etc/swapos (the non-root dev harness) keeps today's behaviour.
+func JobMode() bool {
+	if os.Getenv(EnvJobID) != "" {
+		return true
+	}
+	uid := geteuid()
+	listed, trusted := markerState(JobUIDsFile, uid)
+	if trusted {
+		return listed
+	}
+	if uid == 0 {
+		return false
+	}
+	fi, err := os.Stat(filepath.Dir(JobUIDsFile))
+	return err == nil && fi.IsDir()
+}
+
+// geteuid is replaceable in tests.
+var geteuid = os.Geteuid
+
+// trustedUID is the uid that must own the job-mode policy directory. A variable
+// so tests can use their own uid.
+var trustedUID uint32 = 0
+
 // searchDirs returns the policy directories in merge order. SWAPOS_POLICY_PATH
-// (colon-separated) replaces the whole search path.
+// (colon-separated) replaces the whole search path, except in job mode, where it
+// is ignored: the system layer is read only from a root-owned directory and the
+// user (HOME/XDG) and project layers are untrusted, restrictions only.
 //
 // The project layer is <cwd>/.swapos/policies.d. Because an agent can `cd` into a
 // sub-directory and the hook's cwd follows it, every ancestor of cwd is searched
 // too (outermost first), plus $CLAUDE_PROJECT_DIR; otherwise project gates would
 // silently vanish after a `cd`.
 func searchDirs(cwd string) []layerDir {
-	if v := os.Getenv("SWAPOS_POLICY_PATH"); v != "" {
+	job := JobMode()
+	if v := os.Getenv("SWAPOS_POLICY_PATH"); v != "" && !job {
 		var out []layerDir
 		for _, d := range strings.Split(v, ":") {
 			if d != "" {
-				out = append(out, layerDir{d, "path"})
+				out = append(out, layerDir{dir: d, layer: "path"})
 			}
 		}
 		return out
 	}
-	out := []layerDir{{systemDir, "system"}}
+	out := []layerDir{{dir: systemDir, layer: "system", mustBeRootOwned: job}}
 	if x := os.Getenv("XDG_CONFIG_HOME"); x != "" {
-		out = append(out, layerDir{filepath.Join(x, "swapos", "policies.d"), "user"})
+		out = append(out, layerDir{dir: filepath.Join(x, "swapos", "policies.d"), layer: "user", untrusted: job})
 	} else if h, err := os.UserHomeDir(); err == nil {
-		out = append(out, layerDir{filepath.Join(h, ".config", "swapos", "policies.d"), "user"})
+		out = append(out, layerDir{dir: filepath.Join(h, ".config", "swapos", "policies.d"), layer: "user", untrusted: job})
 	}
 	seen := map[string]bool{}
 	var proj []string
@@ -131,7 +190,7 @@ func searchDirs(cwd string) []layerDir {
 		add(p)
 	}
 	for _, d := range proj {
-		out = append(out, layerDir{d, "project"})
+		out = append(out, layerDir{dir: d, layer: "project", untrusted: true})
 	}
 	return out
 }
@@ -144,12 +203,24 @@ func Load(cwd string) (*Set, error) {
 	set := &Set{}
 	byID := map[string]int{}
 	for li, l := range searchDirs(cwd) {
+		if l.mustBeRootOwned {
+			if err := checkTrustedDir(l.dir); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+		}
 		files, err := listFiles(l.dir)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		for _, f := range files {
+			if l.mustBeRootOwned {
+				if err := checkTrustedFile(f); err != nil {
+					errs = append(errs, err)
+					continue
+				}
+			}
 			rules, err := parseFile(f)
 			if err != nil {
 				errs = append(errs, err)
@@ -157,17 +228,21 @@ func Load(cwd string) (*Set, error) {
 			}
 			for _, r := range rules {
 				r.Source, r.Layer, r.layer = f, l.layer, li
-				if l.layer == "project" && r.Decision == Allow {
-					errs = append(errs, fmt.Errorf("%s: rule %q: project policies may not use decision allow (an untrusted repository could pre-approve tool calls); put allow rules in the user or system layer", f, r.ID))
+				if l.untrusted && r.Decision == Allow {
+					if l.layer == "project" {
+						errs = append(errs, fmt.Errorf("%s: rule %q: project policies may not use decision allow (an untrusted repository could pre-approve tool calls); put allow rules in the user or system layer", f, r.ID))
+					} else {
+						errs = append(errs, fmt.Errorf("%s: rule %q: %s policies may not use decision allow while running as a job (the job can write them); put allow rules in the system layer %s", f, r.ID, l.layer, systemDir))
+					}
 					continue
 				}
 				if idx, dup := byID[r.ID]; dup {
 					old := set.Rules[idx]
 					switch {
-					case l.layer == "project":
+					case l.untrusted:
 						// "overridable" means a later system/user/path layer may override;
-						// an (untrusted) project never may.
-						errs = append(errs, fmt.Errorf("%s: rule %q redefines a rule from %s; project policies cannot override rules", f, r.ID, old.Source))
+						// an untrusted layer (project, or a job's own HOME) never may.
+						errs = append(errs, fmt.Errorf("%s: rule %q redefines a rule from %s; %s policies cannot override rules", f, r.ID, old.Source, l.layer))
 					case old.layer == li:
 						errs = append(errs, fmt.Errorf("%s: rule %q is already defined in %s", f, r.ID, old.Source))
 					case !old.Overridable:
@@ -370,9 +445,37 @@ func expandHomeAll(in []string) []string {
 
 func expandHome(s string) string {
 	if s == "~" || strings.HasPrefix(s, "~/") {
-		if h, err := os.UserHomeDir(); err == nil && h != "" {
+		if h := homeDir(); h != "" {
 			return h + s[1:]
 		}
 	}
 	return s
+}
+
+// lookupHome returns the passwd home of a uid; replaceable in tests.
+var lookupHome = func(uid int) (string, error) {
+	u, err := user.LookupId(strconv.Itoa(uid))
+	if err != nil {
+		return "", err
+	}
+	return u.HomeDir, nil
+}
+
+// homeDir is the home directory `~` in path patterns stands for. In job mode it
+// is the passwd home of the euid: $HOME is job-controlled (a project settings
+// `env` key can set it), so honouring it would let a job move "~/.ssh/**" gates
+// to a directory of its choice. If the lookup fails in job mode, "~" stays
+// unexpanded and matches nothing. Outside job mode it is $HOME as before.
+func homeDir() string {
+	if JobMode() {
+		h, err := lookupHome(geteuid())
+		if err != nil {
+			return ""
+		}
+		return h
+	}
+	if h, err := os.UserHomeDir(); err == nil {
+		return h
+	}
+	return ""
 }

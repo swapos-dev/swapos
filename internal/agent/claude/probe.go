@@ -42,12 +42,26 @@ type ProbeConfig struct {
 	// MaxTail is the read-chunk size and the amount read from a transcript the
 	// first time it is seen. Default 1 MiB.
 	MaxTail int
+	// MaxWindow is the most of a transcript the probe reads: the last MaxWindow
+	// bytes (ADR-0014 §5). Default DefaultMaxWindow (64 MiB).
+	MaxWindow int64
+	// StoreRoot is the session store directory ("projects"). When set, transcripts,
+	// sub-agent files and meta files are opened through os.Root below it, one
+	// directory at a time, so a symlinked <slug> or <session> directory cannot
+	// redirect a read (ADR-0014 §2). Locate's paths must lie below it. When empty
+	// (tests, no isolation) the paths are opened directly, O_NOFOLLOW on the last
+	// element only.
+	StoreRoot string
 	// Windows overrides the context window per exact model id (see ContextUsage).
 	Windows map[string]int64
 	// HandoffFile returns where the agent writes its handoff for a session
 	// (ctxguard.HandoffPath); optional. A non-empty file sets HandoffReady.
 	HandoffFile func(session string) (string, error)
 }
+
+// MaxTranscriptReset caps a reset time read from a transcript: a job can write a
+// limit entry itself, so it may park only itself, and for at most this long.
+const MaxTranscriptReset = 7 * 24 * time.Hour
 
 // SubagentEnd describes a sub-agent that ended on a usage limit.
 type SubagentEnd struct {
@@ -75,6 +89,9 @@ func NewProbe(cfg ProbeConfig) *Probe {
 	}
 	if cfg.MaxTail <= 0 {
 		cfg.MaxTail = 1 << 20
+	}
+	if cfg.MaxWindow <= 0 {
+		cfg.MaxWindow = DefaultMaxWindow
 	}
 	return &Probe{cfg: cfg, jobs: map[string]*jobState{}}
 }
@@ -168,15 +185,12 @@ func (p *Probe) observe(j *job.Job) (supervisor.Observation, error) {
 		}
 		return obs, err
 	}
-	if ents, err := os.ReadDir(js.subDir); err == nil {
-		for _, de := range ents {
-			n := de.Name()
-			if de.IsDir() || !strings.HasPrefix(n, "agent-") || !strings.HasSuffix(n, ".jsonl") {
-				continue
-			}
-			sp := filepath.Join(js.subDir, n)
-			_ = p.read(js.file(sp), sp, false, now) // a sub-agent file vanishing is not an error
+	for _, n := range p.subagentNames(js) {
+		sp := filepath.Join(js.subDir, n)
+		if js.files[sp] == nil && len(js.files) > maxSubagentFiles {
+			break // the cap holds the memory a job can make us keep
 		}
+		_ = p.read(js.file(sp), sp, false, now) // a sub-agent file vanishing is not an error
 	}
 
 	var best, mtime time.Time
@@ -196,7 +210,7 @@ func (p *Probe) observe(j *job.Job) (supervisor.Observation, error) {
 	if main.ctxTokens == 0 && !main.ctxTried {
 		// The tail read held no usage entry: look further back, once.
 		main.ctxTried = true
-		if u, err := ContextUsage(path, p.cfg.Windows); err == nil && u.Tokens > 0 {
+		if u, err := contextUsage(func() (*os.File, os.FileInfo, error) { return p.open(path) }, p.cfg.Windows); err == nil && u.Tokens > 0 {
 			main.ctxTokens, main.ctxModel = u.Tokens, u.Model
 		}
 	}
@@ -206,8 +220,9 @@ func (p *Probe) observe(j *job.Job) (supervisor.Observation, error) {
 	}
 	if p.cfg.HandoffFile != nil && j.Session != "" {
 		if hp, err := p.cfg.HandoffFile(j.Session); err == nil {
-			if fi, err := os.Stat(hp); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
-				obs.HandoffReady = true
+			if f, fi, err := openUntrusted(hp); err == nil {
+				f.Close()
+				obs.HandoffReady = fi.Size() > 0
 			}
 		}
 	}
@@ -220,6 +235,43 @@ func (p *Probe) observe(j *job.Job) (supervisor.Observation, error) {
 		obs.ToolRunning = true
 	}
 	return obs, nil
+}
+
+// open opens a job-written file (see ProbeConfig.StoreRoot).
+func (p *Probe) open(path string) (*os.File, os.FileInfo, error) {
+	if p.cfg.StoreRoot != "" {
+		return openUnder(p.cfg.StoreRoot, path)
+	}
+	return openUntrusted(path)
+}
+
+// subagentNames lists agent-*.jsonl regular files of the job's sub-agent
+// directory. The directory is job-writable: it is opened without following
+// symlinks, read in batches, and at most maxSubagentScan entries are examined
+// and maxSubagentFiles names returned. Entries that are not regular files
+// (FIFOs, symlinks, directories) are skipped without being opened.
+func (p *Probe) subagentNames(js *jobState) []string {
+	d, err := openDir(p.cfg.StoreRoot, js.subDir)
+	if err != nil {
+		return nil
+	}
+	defer d.Close()
+	var names []string
+	for scanned := 0; scanned < maxSubagentScan && len(names) < maxSubagentFiles; {
+		ents, err := d.ReadDir(128)
+		for _, de := range ents {
+			scanned++
+			n := de.Name()
+			if de.Type().IsRegular() && strings.HasPrefix(n, "agent-") && strings.HasSuffix(n, ".jsonl") && len(names) < maxSubagentFiles {
+				names = append(names, n)
+			}
+		}
+		if err != nil { // io.EOF or a read error: stop either way
+			break
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 func (js *jobState) file(path string) *fileState {
@@ -257,10 +309,11 @@ func (p *Probe) busy(js *jobState, j *job.Job, now time.Time) bool {
 
 // read consumes the bytes appended to path since the last call.
 func (p *Probe) read(fs_ *fileState, path string, isMain bool, now time.Time) error {
-	info, err := os.Stat(path)
+	f, info, err := p.open(path)
 	if err != nil {
 		return err
 	}
+	defer f.Close()
 	if fs_.info != nil && (!os.SameFile(fs_.info, info) || info.Size() < fs_.off) {
 		*fs_ = *newFileState()
 	}
@@ -269,13 +322,11 @@ func (p *Probe) read(fs_ *fileState, path string, isMain bool, now time.Time) er
 	if fs_.info == nil && info.Size() > maxTail {
 		fs_.off, fs_.skipFirst = info.Size()-maxTail, true
 	}
-	fs_.info = info
-
-	f, err := os.Open(path)
-	if err != nil {
-		return err
+	// A job can append without limit: never read more than the last MaxWindow bytes.
+	if info.Size()-fs_.off > p.cfg.MaxWindow {
+		fs_.off, fs_.skipFirst = info.Size()-p.cfg.MaxWindow, true
 	}
-	defer f.Close()
+	fs_.info = info
 	for {
 		remaining := info.Size() - fs_.off
 		if remaining <= 0 {
@@ -341,6 +392,11 @@ func (f *fileState) apply(e *entry, isMain bool, now time.Time) {
 			} else if t, ok := parseResetText(text, ts); ok {
 				f.resetAt = t
 			}
+			// A job can write this entry itself: never trust a reset further out
+			// than MaxTranscriptReset (ADR-0014 §5).
+			if c := now.Add(MaxTranscriptReset); f.resetAt.After(c) {
+				f.resetAt = c
+			}
 			return
 		}
 		if e.Message != nil && e.Message.Model != "<synthetic>" {
@@ -348,7 +404,9 @@ func (f *fileState) apply(e *entry, isMain bool, now time.Time) {
 		}
 		for _, b := range blocks {
 			if b.Type == "tool_use" && b.ID != "" {
-				f.pending[b.ID] = ts
+				if len(f.pending) < maxPending { // a job could open calls without end
+					f.pending[b.ID] = ts
+				}
 			}
 		}
 		return
@@ -361,8 +419,8 @@ func (f *fileState) apply(e *entry, isMain bool, now time.Time) {
 }
 
 // readToolUseID reads the parent's tool_use id from agent-<id>.meta.json.
-func readToolUseID(path string) string {
-	b, err := os.ReadFile(path)
+func (p *Probe) readToolUseID(path string) string {
+	b, err := readUntrustedFile(func() (*os.File, os.FileInfo, error) { return p.open(path) }, maxMetaBytes)
 	if err != nil {
 		return ""
 	}
@@ -391,7 +449,7 @@ func (p *Probe) EndedSubagents(jobID string) []SubagentEnd {
 			continue
 		}
 		id := strings.TrimSuffix(strings.TrimPrefix(base, "agent-"), ".jsonl")
-		out = append(out, SubagentEnd{AgentID: id, ToolUseID: readToolUseID(filepath.Join(js.subDir, "agent-"+id+".meta.json")), Reason: "usage_limit"})
+		out = append(out, SubagentEnd{AgentID: id, ToolUseID: p.readToolUseID(filepath.Join(js.subDir, "agent-"+id+".meta.json")), Reason: "usage_limit"})
 	}
 	sort.Slice(out, func(i, k int) bool { return out[i].AgentID < out[k].AgentID })
 	return out

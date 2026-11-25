@@ -52,6 +52,12 @@ type Record struct {
 	Reason      string    `json:"reason"`
 	InputSHA256 string    `json:"input_sha256"`
 	Summary     string    `json:"summary"`
+	// JobID is the job the record belongs to. The daemon (or the importer) sets
+	// it; a hook never does.
+	JobID string `json:"job_id,omitempty"`
+	// Unverified marks a record the daemon did not receive over the API: it was
+	// read from a file the job could write (ADR-0014 §6, the audit fallback).
+	Unverified bool `json:"unverified,omitempty"`
 }
 
 // ValidDecision reports whether d is one of allow, ask, deny, error.

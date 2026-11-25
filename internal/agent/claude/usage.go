@@ -54,15 +54,15 @@ func windowFor(model string, windows map[string]int64) int64 {
 // It reads the last 4 MiB and only scans the whole file when that tail holds no
 // usage entry. No usage at all is not an error: the zero Usage is returned.
 func ContextUsage(transcriptPath string, windows map[string]int64) (Usage, error) {
-	f, err := os.Open(transcriptPath)
+	return contextUsage(func() (*os.File, os.FileInfo, error) { return openUntrusted(transcriptPath) }, windows)
+}
+
+func contextUsage(open func() (*os.File, os.FileInfo, error), windows map[string]int64) (Usage, error) {
+	f, info, err := open()
 	if err != nil {
 		return Usage{}, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return Usage{}, err
-	}
 	size := info.Size()
 	off := int64(0)
 	if size > usageTail {
@@ -72,8 +72,10 @@ func ContextUsage(transcriptPath string, windows map[string]int64) (Usage, error
 	if err != nil || found || off == 0 {
 		return u, err
 	}
-	// No usage in the tail: scan the whole file (streamed, never held in memory).
-	u, _, err = scanUsage(io.NewSectionReader(f, 0, size), false, windows)
+	// No usage in the tail: scan further back, streamed, but never more than the
+	// last DefaultMaxWindow bytes (the file is job-written).
+	off = max(0, size-DefaultMaxWindow)
+	u, _, err = scanUsage(io.NewSectionReader(f, off, size-off), off > 0, windows)
 	return u, err
 }
 
@@ -84,11 +86,11 @@ func scanUsage(r io.Reader, dropFirst bool, windows map[string]int64) (Usage, bo
 	var best Usage
 	found := false
 	for {
-		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
+		line, tooLong, err := readLineCapped(br, maxLine) // job-written: skip huge lines
+		if len(line) > 0 || tooLong {
 			if dropFirst {
 				dropFirst = false
-			} else if e, ok := parseEntry(bytes.TrimSpace(line)); ok {
+			} else if e, ok := parseEntry(bytes.TrimSpace(line)); ok && !tooLong {
 				if n := e.contextTokens(); n > 0 {
 					ts, _ := e.time()
 					best = Usage{Tokens: n, Model: e.Message.Model, At: ts, Window: windowFor(e.Message.Model, windows)}

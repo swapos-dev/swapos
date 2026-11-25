@@ -219,12 +219,12 @@ keeps them current per account (ADR-0012). Three sources feed it, best first:
 2. **Limit events** (always on). The synthetic `rate_limit` entry in a job
    transcript sets the named window (`five_hour` to `5h`, `seven_day` to
    `weekly`, `seven_day_<model>` to `weekly:<model>`; an unknown type sets both
-   `5h` and `weekly`) to 100 % until `resetsAt` (at most 8 days out). Only a
+   `5h` and `weekly`) to 100 % for 10 minutes, or until `resetsAt` (at most 7 days
+   out) once a usage reading of 99 % or more confirms it (see Limits). Only a
    main-chain synthetic entry with a fresh timestamp counts, and swaposd passes
    events only for the job's own account, read from the job's own transcript.
    It is applied at once, is
-   replaced by a newer poll for the windows that poll reports, and holds until
-   its reset, not only for `usage_stale_after`.
+   replaced by a newer poll for the windows that poll reports.
 3. **Header probe** (opt-in). One 1-token request to a cheap model, reading
    the `anthropic-ratelimit-unified-*` headers. It spends quota, so it is off
    by default and only asked when the endpoint cannot answer. Turn it on in
@@ -386,16 +386,28 @@ A first start on an account is not a switch and has no such event.
 `rate_limit` entry from the end of the job's own main transcript, only if it is
 dated within the job's current process (`ParseLimitEvent`, ADR-0012; the file is
 opened with `O_NOFOLLOW|O_NONBLOCK` and checked to be a regular file). A job
-writes its own transcript, so the entry is **not trusted on its own**:
+writes its own transcript, so the entry is **not trusted on its own**. A limit
+read from a transcript suspends **that job** (the supervisor waits for the reset
+the probe read, which the probe caps at **now + 7 days**); it limits the account
+for everyone only as follows (ADR-0014 §5):
 
+- The probe, handoff builder and context reader open job-written files with
+  `O_RDONLY|O_NONBLOCK|O_NOFOLLOW` and fstat: a FIFO, symlink, device or
+  directory is an error and never blocks. They read only the last **64 MiB** of a
+  transcript (older bytes are skipped), at most 256 sub-agent files, and 64 KiB of
+  a `.meta.json`.
 - The event alone holds the job's account (never another) for **10 minutes**,
-  the poller's copy of it too, and starts a usage refresh.
+  the poller's copy of it too, and starts a usage refresh at once (it obeys the
+  poller's spacing and backoff, so at most one poll per account per interval).
 - A reading from a usage source (endpoint or header probe) taken after the event
   that shows one of its windows at **99 % or more** extends the hold to the
-  event's reset time (at most 8 days). A reading that shows the windows below
+  event's reset time (at most 7 days). A reading that shows the windows below
   99 % ends the hold and drops the event.
-- With **no usage source** enabled there is nothing to check against: the hold
-  lasts until the reset time, and swaposd logs that.
+- With **no usage source** enabled nothing can confirm the event: other jobs see
+  the account limited for the 10 minutes only, never to the event's reset, and
+  swaposd logs that. The job that wrote the entry is suspended by its own
+  supervisor until the reset it read (capped at 7 days). The same transcript
+  entry, handed over again on later ticks, does not renew the hold.
 - An event whose reset is more than 6 hours away while the account's latest
   reading for that window is below 50 % is logged as a warning.
 - `swapos account unlimit <name>` drops the hold and the poller's events by

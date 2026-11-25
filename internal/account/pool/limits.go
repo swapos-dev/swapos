@@ -10,7 +10,10 @@ import (
 )
 
 // A limit event is text in a transcript the job itself can write, so it is not
-// trusted on its own: a job could park its account for days. The pool holds an
+// trusted on its own: a job could park its account for days (ADR-0014 §5: the
+// event suspends that job only; the account is limited for everyone only when a
+// usage source confirms, so each event schedules an immediate usage poll, which
+// obeys the poller's own spacing and backoff). The pool holds an
 // account for unconfirmedHold on the event alone, asks the poller for a fresh
 // reading, and extends the hold to the event's reset only when a usage source
 // reports the window at corroboratePct or more. A reading below that clears it.
@@ -28,7 +31,7 @@ const (
 
 // limitHold is the pool's record of a limit event for an account.
 type limitHold struct {
-	until   time.Time // the event's reset, at most 8 days out
+	until   time.Time // the event's reset, at most 7 days out
 	windows []string  // the policy windows the event limits
 	at      time.Time // when the event was recorded
 	full    bool      // hold until `until`: corroborated, or nothing to check against
@@ -100,8 +103,10 @@ func (p *Pool) reconcileLocked(now time.Time) {
 // job ran on (ADR-0012; see daemon.exitProbe). Because a job can write such an
 // entry itself, the event alone holds the account for 10 minutes and starts a
 // usage refresh; a source reading of 99 % or more for the window extends the
-// hold to ev.ResetsAt (at most 8 days), a lower reading ends it. Without a usage
-// source the whole reset time is used.
+// hold to ev.ResetsAt (at most 7 days), a lower reading ends it. Without a usage
+// source nothing confirms the event, so other jobs see the account limited for
+// at most those 10 minutes (the job that wrote it is suspended by its own
+// supervisor until the reset).
 func (p *Pool) Limited(name string, ev claude.LimitEvent) error {
 	p.mu.Lock()
 	if _, ok := p.cfg.Account(name); !ok {
@@ -112,6 +117,16 @@ func (p *Pool) Limited(name string, ev claude.LimitEvent) error {
 	if !ev.ResetsAt.After(now) {
 		p.mu.Unlock()
 		return nil
+	}
+	// The supervisor hands over the same transcript entry on every tick. An entry
+	// already taken must not renew the 10-minute hold, or one forged line would
+	// keep the account limited for everyone for as long as the job lives.
+	if !ev.At.IsZero() {
+		if p.eventAt[name].Equal(ev.At) {
+			p.mu.Unlock()
+			return nil
+		}
+		p.eventAt[name] = ev.At
 	}
 	until := minTime(ev.ResetsAt, now.Add(maxLimitHorizon))
 	windows := usage.LimitWindows(ev.RateLimitType)
@@ -127,10 +142,11 @@ func (p *Pool) Limited(name string, ev claude.LimitEvent) error {
 		}
 	}
 	if old := p.holds[name]; old == nil || !old.full || !old.until.After(until) {
-		p.holds[name] = &limitHold{until: until, windows: windows, at: now, full: !sources}
+		// Never "full" here: only a usage reading confirms (reconcileLocked).
+		p.holds[name] = &limitHold{until: until, windows: windows, at: now}
 	}
 	if !sources {
-		p.log.Info("limit event held to its reset: no usage source to check it against", "account", name, "until", until)
+		p.log.Info("limit event held for other jobs only briefly: no usage source to confirm it", "account", name, "hold", unconfirmedHold)
 	}
 	p.mu.Unlock()
 
@@ -138,9 +154,8 @@ func (p *Pool) Limited(name string, ev claude.LimitEvent) error {
 		return nil
 	}
 	pev := ev
-	if sources {
-		pev.ResetsAt = minTime(ev.ResetsAt, now.Add(unconfirmedHold)) // the poller's copy is short too
-	}
+	// The poller's copy is short too, with or without a source.
+	pev.ResetsAt = minTime(until, now.Add(unconfirmedHold))
 	err := p.o.Poller.Limit(name, pev)
 	if sources {
 		p.spawn(func() {

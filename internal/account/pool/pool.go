@@ -52,9 +52,9 @@ const (
 	pendingTTL = 10 * time.Minute
 	// preferTTL: a manual preference that no pick ever used is dropped.
 	preferTTL = 24 * time.Hour
-	// maxLimitHorizon is the longest a limit event is trusted (the poller clamps
-	// its windows the same way).
-	maxLimitHorizon = 8 * 24 * time.Hour
+	// maxLimitHorizon is the longest a limit event is trusted (ADR-0014 §5: the
+	// same 7 days the probe caps transcript resets at; the poller's own clamp is 8).
+	maxLimitHorizon = 7 * 24 * time.Hour
 	// maxAltConfigs bounds the cached configs of manual strategy chains.
 	maxAltConfigs = 32
 	// pruneGrace: manual state of a job that is not in the job list is kept this
@@ -147,6 +147,7 @@ type Pool struct {
 	alt            map[string]*account.Config // strategy override -> config
 	lastUsed       map[string]time.Time
 	holds          map[string]*limitHold  // limit events from transcripts, by account
+	eventAt        map[string]time.Time   // timestamp of the last limit event taken per account
 	altOrder       []string               // keys of alt, oldest first
 	exited         map[string]time.Time   // job id -> start stamp of the run whose exit was synced
 	refreshes      map[string][]time.Time // account -> manual refreshes in the last hour
@@ -196,6 +197,7 @@ func New(o Options) (*Pool, error) {
 		alt:            map[string]*account.Config{},
 		lastUsed:       map[string]time.Time{},
 		holds:          map[string]*limitHold{},
+		eventAt:        map[string]time.Time{},
 		exited:         map[string]time.Time{},
 		refreshes:      map[string][]time.Time{},
 		spawn:          func(f func()) { go f() },

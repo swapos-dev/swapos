@@ -42,6 +42,8 @@ func newEnv(t *testing.T) *env {
 		Alive:  func(*job.Job) (bool, error) { return e.alive, nil },
 		Stats:  func(*job.Job) (uint64, uint64, error) { return e.cpu, e.io, nil },
 		Clock:  e.clk,
+		// the session store is e.dir: reads go through os.Root below it
+		StoreRoot: e.dir,
 	})
 	return e
 }
@@ -215,7 +217,8 @@ func TestLimitTextFallback(t *testing.T) {
 		{"You've hit your weekly limit · resets 12pm (UTC)", ts(12, 0, 0)},
 		{"You've hit your weekly limit · resets Nov 27, 6am (UTC)", time.Date(2026, 11, 27, 6, 0, 0, 0, time.UTC)},
 		{"You've hit your limit · resets 10:10am (UTC)", time.Date(2026, 11, 25, 10, 10, 0, 0, time.UTC)}, // not strictly after → next day
-		{"You've hit your weekly limit · resets Nov 1, 6am (UTC)", time.Date(2027, 11, 1, 6, 0, 0, 0, time.UTC)},
+		// Far-out resets are capped at now+MaxTranscriptReset (the job wrote the line).
+		{"You've hit your weekly limit · resets Nov 1, 6am (UTC)", t0.Add(MaxTranscriptReset)},
 	} {
 		t.Run(tc.text, func(t *testing.T) {
 			e := newEnv(t)
