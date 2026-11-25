@@ -1,6 +1,6 @@
 # ADR-0013: Token refresh for idle accounts
 
-- Status: accepted
+- Status: accepted; amended by ADR-0014 (run copy owner, lock paths)
 - Date: 2026-11-24
 - Amends: ADR-0012 ("swaposd does not refresh tokens")
 

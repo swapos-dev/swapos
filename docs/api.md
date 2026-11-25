@@ -19,7 +19,8 @@ Clients (`swapos job`) pick the socket in this order: `--socket PATH`, the
   others, otherwise the daemon refuses to listen.
 - Every connection is checked with `SO_PEERCRED`. It is accepted only if the peer
   process runs as the daemon's own uid or as root (uid 0). Anything else is closed
-  at once and logged. On a platform without `SO_PEERCRED` every connection is
+  at once and logged. ADR-0014 adds a job socket for agent jobs with its own
+  peer rule and a small route set; that change is not implemented yet. On a platform without `SO_PEERCRED` every connection is
   refused.
 - On start the daemon removes a leftover socket only if the path is a socket and
   nothing accepts on it. A live socket, a regular file, a symlink or a directory

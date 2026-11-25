@@ -1,6 +1,6 @@
 # ADR-0004: Sessions belong to SwapOS, not to an account
 
-- Status: accepted (spike passed 2026-11-23)
+- Status: accepted (spike passed 2026-11-23); amended by ADR-0014 (store owner)
 - Date: 2026-11-23
 
 ## Context
