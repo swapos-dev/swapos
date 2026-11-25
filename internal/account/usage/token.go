@@ -75,6 +75,20 @@ func tokenFromConfigDir(dir string, now time.Time) (string, error) {
 	if len(data) > maxCredentialsSize {
 		return "", ErrCredentialsTooLarge
 	}
+	return tokenFromData(data, now)
+}
+
+// TokenFromCredentials is TokenFromConfigDir on the bytes of a credentials file
+// that the caller read safely (creds.Materializer.ReadConfigFile): the same
+// checks of size, shape, scope and expiry, with no file access.
+func TokenFromCredentials(data []byte) (string, error) {
+	if len(data) > maxCredentialsSize {
+		return "", ErrCredentialsTooLarge
+	}
+	return tokenFromData(data, time.Now())
+}
+
+func tokenFromData(data []byte, now time.Time) (string, error) {
 	var c credentials
 	if json.Unmarshal(data, &c) != nil {
 		return "", ErrBadCredentials

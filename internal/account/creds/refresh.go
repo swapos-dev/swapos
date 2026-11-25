@@ -51,6 +51,63 @@ const (
 	ccDirLockSfx  = ".lock"               // next to the config dir
 )
 
+// nowFn is replaceable in tests.
+var nowFn = time.Now
+
+// maxExpiryAhead bounds expiresAt of a credentials file a job wrote: a real
+// refresh gives hours; a far-future value would make every later "is it newer"
+// comparison favour the job's file.
+const maxExpiryAhead = 30 * 24 * time.Hour
+
+// oauthTokenKeys are the claudeAiOauth members a refresh changes; every other
+// member (and every top-level member besides claudeAiOauth) is identity.
+var oauthTokenKeys = map[string]bool{"accessToken": true, "refreshToken": true, "expiresAt": true, "scopes": true}
+
+// checkRefresh decides whether run (credentials a job left in the run copy) may
+// replace stored (the source's login): it must be the same login refreshed. Every
+// identity member present in stored (top level except claudeAiOauth, and the
+// claudeAiOauth members that are not token fields) must be present and equal in
+// run, and expiresAt must be later than stored's and at most 30 days from now.
+// Otherwise ErrInsecure: the source is kept and the event is counted. A stored file
+// that cannot be parsed is not a baseline, so run is accepted (validateFile ran).
+func checkRefresh(stored, run []byte, now time.Time) error {
+	sTop, sOauth, err := splitCredentials(stored)
+	if err != nil {
+		return nil
+	}
+	rTop, rOauth, err := splitCredentials(run)
+	if err != nil {
+		return fmt.Errorf("%w: run credentials are not a credentials file", ErrInsecure)
+	}
+	for k, v := range sTop {
+		if k == "claudeAiOauth" {
+			continue
+		}
+		if rv, ok := rTop[k]; !ok || !bytes.Equal(rv, v) {
+			return fmt.Errorf("%w: run credentials change %q: not a refresh of the stored login", ErrInsecure, k)
+		}
+	}
+	for k, v := range sOauth {
+		if oauthTokenKeys[k] {
+			continue
+		}
+		if rv, ok := rOauth[k]; !ok || !bytes.Equal(rv, v) {
+			return fmt.Errorf("%w: run credentials change %q: not a refresh of the stored login", ErrInsecure, k)
+		}
+	}
+	rexp, ok := oauthExpiry(rOauth)
+	if !ok {
+		return fmt.Errorf("%w: run credentials have no valid expiresAt", ErrInsecure)
+	}
+	if sexp, ok := oauthExpiry(sOauth); ok && !rexp.After(sexp) {
+		return fmt.Errorf("%w: run credentials expire no later than the stored login", ErrInsecure)
+	}
+	if rexp.After(now.Add(maxExpiryAhead)) {
+		return fmt.Errorf("%w: run credentials expire more than 30 days ahead", ErrInsecure)
+	}
+	return nil
+}
+
 // ErrNoCredentials means the source has no credentials file for the account.
 var ErrNoCredentials = errors.New("creds: account has no credentials")
 
@@ -232,12 +289,14 @@ func (m *Materializer) RefreshIfNeeded(ctx context.Context, account string, ep T
 	}
 
 	// The run area, when it exists: Claude Code's lock dirs and the run copy.
-	var rr, ar *os.Root
+	// ac is <run>/<account>, ar its config/ (the CLAUDE_CONFIG_DIR).
+	job := m.jobUIDOf(account)
+	var ac, ar *os.Root
 	if r, err := m.openRunRoot(false); err == nil {
-		rr = r
-		defer rr.Close()
-		if a, err := openChild(rr, m.runDir(), account, false); err == nil {
-			ar = a
+		defer r.Close()
+		if a, c, err := m.openAccount(r, account, false, job); err == nil {
+			ac, ar = a, c
+			defer ac.Close()
 			defer ar.Close()
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return fail(err)
@@ -247,12 +306,12 @@ func (m *Materializer) RefreshIfNeeded(ctx context.Context, account string, ep T
 	}
 	hasRunCopy := false
 	if ar != nil {
-		if _, err := readIn(ar, m.ConfigDir(account), CredentialsFile); err == nil {
+		if _, err := readInJob(ar, m.ConfigDir(account), CredentialsFile, job); err == nil {
 			hasRunCopy = true
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return fail(err)
 		}
-		release, busy, err := takeCCLocks(rr, ar, account, time.Now())
+		release, busy, err := takeCCLocks(ac, ar, time.Now())
 		if err != nil {
 			return fail(err)
 		}
@@ -283,7 +342,7 @@ func (m *Materializer) RefreshIfNeeded(ctx context.Context, account string, ep T
 	storeErr := m.storeRetry(ctx, account, newRaw)
 	var errs []error
 	if hasRunCopy {
-		if err := writeIn(ar, CredentialsFile, newRaw); err != nil {
+		if err := writeInOwner(ar, CredentialsFile, newRaw, job); err != nil {
 			errs = append(errs, fmt.Errorf("creds: write run copy %s: %w", account, unwrapPath(err)))
 		}
 	}
@@ -413,20 +472,22 @@ func (m *Materializer) writeRunCopy(account string, raw []byte) error {
 		return err
 	}
 	defer rr.Close()
-	ar, err := openChild(rr, m.runDir(), account, false)
+	job := m.jobUIDOf(account)
+	ac, ar, err := m.openAccount(rr, account, false, job)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	defer ac.Close()
 	defer ar.Close()
-	if _, err := readIn(ar, m.ConfigDir(account), CredentialsFile); errors.Is(err, fs.ErrNotExist) {
+	if _, err := readInJob(ar, m.ConfigDir(account), CredentialsFile, job); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return err
 	}
-	if err := writeIn(ar, CredentialsFile, raw); err != nil {
+	if err := writeInOwner(ar, CredentialsFile, raw, job); err != nil {
 		return fmt.Errorf("creds: write run copy %s: %w", account, unwrapPath(err))
 	}
 	return nil
@@ -529,10 +590,11 @@ func marshalNoEscape(v any) ([]byte, error) {
 }
 
 // takeCCLocks makes Claude Code's own lock directories (mkdir based): the
-// refresh lock inside the account's run dir and "<run dir>.lock" next to it.
+// refresh lock inside the config dir (<account>/config/.oauth_refresh.lock) and
+// "config.lock" next to it in the account dir (<account>/config.lock), ADR-0014.
 // busy is true when one is held by someone else and is younger than lockStale;
 // an older one is stale and is taken over. release removes the ones made here.
-func takeCCLocks(rr, ar *os.Root, account string, now time.Time) (release func(), busy bool, err error) {
+func takeCCLocks(ac, ar *os.Root, now time.Time) (release func(), busy bool, err error) {
 	var held []func()
 	releaseAll := func() {
 		for i := len(held) - 1; i >= 0; i-- {
@@ -542,7 +604,7 @@ func takeCCLocks(rr, ar *os.Root, account string, now time.Time) (release func()
 	for _, l := range []struct {
 		root *os.Root
 		name string
-	}{{ar, ccRefreshLock}, {rr, account + ccDirLockSfx}} {
+	}{{ar, ccRefreshLock}, {ac, configName + ccDirLockSfx}} {
 		rel, ok, err := mkLock(l.root, l.name, now)
 		if err != nil {
 			releaseAll()

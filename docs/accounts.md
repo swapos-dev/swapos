@@ -162,7 +162,16 @@ never loaded or synced. Leftover `.tmp-*` files older than a minute are swept on
 
 **Materializer** (default run dir `/run/swapos/accounts`, a tmpfs):
 
-- `Prepare` creates `<RunDir>/<account>` (0700) and writes the files (0600). With
+- **Run copy layout (ADR-0014).** `<RunDir>/<account>/` is the directory that is
+  job-owned while a job runs; `<RunDir>/<account>/config/` is the
+  `CLAUDE_CONFIG_DIR` (`ConfigDir(account)`; `AccountDir(account)` is the parent).
+  Claude Code makes its sibling lock dir `<account>/config.lock` in the parent, which
+  is why the job must own it. Older run copies (files directly in `<account>/`) are
+  not migrated: the run dir is a tmpfs, so they are gone after a reboot, and a stale
+  one is re-materialized by the next `Acquire`/`Prepare` (remove it with `Discard`
+  if the owner rule below rejects it). The run dir itself is root's and 0700, or
+  0711 once a job uid is in use, so the job can reach its own `<account>/`.
+- `Prepare` creates `<RunDir>/<account>/config` (0700) and writes the files (0600). With
   `RequireTmpfs` it checks the nearest existing ancestor before creating a new
   run dir, checks the run dir afterwards, and removes a run dir it just created
   if that check fails. Non-Linux systems report "unsupported".
@@ -184,20 +193,89 @@ never loaded or synced. Leftover `.tmp-*` files older than a minute are swept on
 - `Sync` copies changed run-dir files to the source (a refresh survives a reboot).
   A symlink, a file that is not 0600 or not owned by the euid is an error and is
   not read.
-- `Remove` runs `Sync`, then deletes the run dir. The dir is kept and an error
-  returned while the run-dir credentials differ from the source and could not be
-  stored (invalid, identity mismatch, store failure). One exception: a file the
-  job made insecure (chmod, symlink, foreign owner) does not block the delete when
-  the credentials are unreadable or equal to the source. `Discard` deletes the
-  run dir without syncing; it is the explicit way out after `ErrIdentity` or a
-  broken token.
+- `Remove` runs `Sync`, then deletes `<RunDir>/<account>` (no symlink followed).
+  The dir is kept and an error returned while the run-dir credentials differ from
+  the source and could not be stored (invalid, identity mismatch, store failure)
+  **and whenever a file is `ErrInsecure`**: a file the job made insecure (chmod,
+  symlink, foreign owner, not a regular file) might hold a refreshed token, so it is
+  never "safe to delete" (before ADR-0014 an unreadable or equal credentials file
+  was an exception; that is gone). `Discard` deletes the run dir without syncing;
+  it is the explicit way out after `ErrIdentity`, `ErrInsecure` that an operator
+  has looked at, or a broken token. Both refuse with `ErrInUse` while a job holds
+  the copy.
+- **Job-owned run copy (`Acquire`, ADR-0014 §2).**
+  `Acquire(ctx, account, jobUID) (configDir, release func() error, err)`:
+  - The first `Acquire` materializes the copy like `Prepare`, then, when
+    `jobUID >= 0`, gives `<account>/` and everything in it to `jobUID` (dirs 0700,
+    files 0600, gid unchanged) through `os.Root` and open descriptors (`Lchown` on
+    symlinks): never `chown`/`chmod` by path. A planted symlink is re-owned as a
+    link, not followed. Concurrent jobs of one account share the copy (reference
+    count); they must pass the same `jobUID` (one shared job user in v1).
+    `jobUID == -1` is today's behaviour: nothing is chowned.
+  - `release` runs after the job's cgroup is empty. It is idempotent. The last
+    release syncs the credentials back to the source, then deletes the copy. If the
+    sync or the owner check fails, the copy is kept and the error returned.
+  - **Owner rule.** Credential files and the directories owned by the daemon euid
+    or, while acquired (and until the copy is gone), by the job uid are accepted.
+    Anything else (other owner, symlink, non-regular file, mode other than 0600 /
+    0700) is `ErrInsecure`: it blocks `Remove` and the last `release`, a next
+    `Acquire` is refused, and it is reported: `Materializer.InsecureCount()` grows
+    on every such event and `Materializer.Insecure()` lists the accounts that are
+    blocked, with the last error. The daemon should log an alert when the count
+    grows. A token the job refreshed in a job-owned file is synced, not deleted.
+  - Reads are `O_NOFOLLOW|O_NONBLOCK`, regular files only with exactly one hard
+    link, size-capped (`.credentials.json` 64 KiB, `.claude.json` 16 MiB). Writes
+    (also the refresh write-back, which hands the new file to the job uid while a
+    job holds the copy) are temp file + rename inside the `os.Root`.
+  - **Handle chain.** The job-owned dirs are never opened by path as a whole. Run
+    dir (root-owned) → `<account>` → `config`, each opened through the previous
+    handle and checked: not a symlink, same device and inode as the `Lstat` before
+    the open (a name swapped in between, even by `RENAME_EXCHANGE`, is refused), a
+    directory, owner daemon or job uid, mode 0700. `OpenConfigRoot(account)` returns
+    the `*os.Root` of `config` this way; the runtime's session links are made on it
+    (`RuntimeConfig.ConfigRoot`, required with `JobUID`).
+    `ReadConfigFile(account, name)` reads an allowlisted file the same way under the
+    account's lock; the usage poller reads the access token through it.
+  - **Hard links and bounds.** `handOver` refuses a regular file whose link count is
+    not 1 (a job can hard-link a root-owned file into its tree) and does not chown
+    symlinks; it is bounded (depth 16, 4096 entries per directory, 65536 in all):
+    over a bound is `ErrInsecure` and the copy is kept. `CheckProtectedHardlinks()`
+    reports an error unless `fs.protected_hardlinks` is 1; the daemon calls it at
+    start when `job_user` is set.
+  - **A job-written credentials file enters the source only as a refresh of the
+    stored login.** Every identity member present in the stored file (top-level
+    members except `claudeAiOauth`, and the `claudeAiOauth` members other than
+    `accessToken`, `refreshToken`, `expiresAt`, `scopes`) must be present and equal;
+    `expiresAt` must be later than the stored one and at most 30 days ahead. Else the
+    file is not stored, the error is `ErrInsecure` (counted, copy kept, source
+    unchanged). `FileSource` keeps the previous source file as `<file>.prev`.
+  - **Daemon wiring** (done by `internal/daemon`, not in this package): replace
+    `Prepare` at job start with `Acquire(ctx, account, jobUID)` (jobUID `-1` without
+    `job_user`), keep `release` with the job, call it when the job's cgroup is empty
+    (replaces the final `Sync` + `Remove`); log `InsecureCount()` growth as an alert.
+    `EnsureRunDir` leaves an acquired account alone.
 - **Run `Remove` and the last `Sync` only after the claude process has exited.**
   One mutex per account serialises SwapOS' own `Prepare`, `Sync` and `Remove`, but
   it cannot stop Claude Code from rewriting a token after the final `Sync`.
 
 **Shared session store.** The store holds transcripts with account details, so
-every directory the runtime creates in it (`<slug>`, `file-history`, `locks`) and the
+every directory the runtime creates in it (`<slug>`, `file-history`) and the
 per-account `projects/` and `file-history/` parents are mode 0700, whatever the umask.
+With a job user (ADR-0014, amends ADR-0004) the store and those directories belong to
+the job uid, because the job writes its transcripts there (`RuntimeConfig.JobUID`;
+unset keeps the daemon as owner). The daemon works on the store and on the config dir
+only through an `os.Root` and descriptors opened with `O_NOFOLLOW`: a symlink planted
+in `projects/`, `file-history/`, the store or the config dir is refused
+(`ErrUnsafeStore`) and nothing is created or changed outside the tree. With a job
+user, a missing config dir is an error (`Acquire` makes it), not created.
+
+**Session locks** (one flock per session id) live in a root-only directory outside
+the job-writable store: `RuntimeConfig.LockDir`, `<state_dir>/locks` in the daemon.
+It is required when `JobUID` is set; unset it defaults to `<Store>/locks` as before.
+A set `LockDir` must not be the store or inside it (symlinks resolved), must be owned
+by the daemon euid and have mode exactly 0700; otherwise the job is refused
+(`ErrUnsafeStore`), the directory is not repaired. The lock files are opened with
+`O_NOFOLLOW`, regular files only, mode 0600.
 
 ## Usage
 
@@ -272,7 +350,7 @@ critical section under the account's lock, after a `Sync` in the same section.
   missing refresh token is logged and audited once per change of the credentials,
   not on every pass.
 - **Claude Code's lock directories.** While refreshing, SwapOS holds
-  `<run dir>/<account>/.oauth_refresh.lock` and `<run dir>/<account>.lock` (mkdir
+  `<run dir>/<account>/config/.oauth_refresh.lock` and `<run dir>/<account>/config.lock` (mkdir
   based, as Claude Code does), so a stray Claude Code process cannot refresh at the
   same moment. A lock directory younger than 60 s that SwapOS did not make means
   Claude Code is active: nothing is done and the next pass tries again. An older

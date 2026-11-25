@@ -81,7 +81,7 @@ while [ $# -gt 0 ]; do
 done
 echo "$CLAUDE_CONFIG_DIR" >> ` + log + `
 case "$CLAUDE_CONFIG_DIR" in
-  */a)
+  */a/config)
     ts=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
     reset=$(( $(date +%s) + 7200 ))
     for d in "$CLAUDE_CONFIG_DIR"/projects/*/; do
@@ -117,7 +117,7 @@ func TestPoolModeRunsJobOnPoolAccount(t *testing.T) {
 	if err != nil || !strings.Contains(string(args), "--session-id") {
 		t.Fatalf("claude args: %q, %v", args, err)
 	}
-	if _, err := os.Stat(filepath.Join(runDir, "main", ".credentials.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(runDir, "main", "config", ".credentials.json")); err != nil {
 		t.Fatalf("config dir was not materialised: %v", err)
 	}
 	if !strings.Contains(r.logs.String(), "account pool enabled") {
@@ -199,7 +199,7 @@ func TestLimitOnOneAccountMovesJobToTheOther(t *testing.T) {
 	}
 	runs, _ := os.ReadFile(logPath)
 	lines := strings.Fields(string(runs))
-	if len(lines) < 2 || !strings.HasSuffix(lines[0], "/a") || !strings.HasSuffix(lines[len(lines)-1], "/b") {
+	if len(lines) < 2 || !strings.HasSuffix(lines[0], "/a/config") || !strings.HasSuffix(lines[len(lines)-1], "/b/config") {
 		t.Fatalf("claude runs = %v", lines)
 	}
 

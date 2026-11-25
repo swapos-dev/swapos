@@ -475,7 +475,7 @@ func TestDefaults(t *testing.T) {
 	if (&Materializer{}).runDir() != DefaultRunDir {
 		t.Error("default run dir")
 	}
-	if (&Materializer{}).ConfigDir("a") != filepath.Join(DefaultRunDir, "a") {
+	if (&Materializer{}).ConfigDir("a") != filepath.Join(DefaultRunDir, "a", "config") {
 		t.Error("ConfigDir")
 	}
 }
@@ -505,8 +505,8 @@ func TestSweepStaleTemps(t *testing.T) {
 	}
 	// Prepare sweeps the run dir
 	m, _, _, run := newMat(t)
-	mustMkdir(t, filepath.Join(run, "a"), 0o700)
-	rold := filepath.Join(run, "a", tmpPrefix+"dead")
+	mustMkdir(t, filepath.Join(run, "a", "config"), 0o700)
+	rold := filepath.Join(run, "a", "config", tmpPrefix+"dead")
 	mustWrite(t, rold, "x", 0o600)
 	_ = os.Chtimes(rold, past, past)
 	if _, err := m.Prepare(ctx, "a"); err != nil {
@@ -525,7 +525,7 @@ func TestPrepare(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dir != filepath.Join(run, "a") || dir != m.ConfigDir("a") {
+	if dir != filepath.Join(run, "a", "config") || dir != m.ConfigDir("a") {
 		t.Errorf("dir = %s", dir)
 	}
 	for _, d := range []string{run, dir} {
@@ -573,7 +573,7 @@ func TestPrepareWithoutCredentialsLeavesNoDir(t *testing.T) {
 
 func TestEnsureRunDir(t *testing.T) {
 	m, src, root, run := newMat(t)
-	cp := filepath.Join(run, "a", CredentialsFile)
+	cp := filepath.Join(run, "a", "config", CredentialsFile)
 
 	// no login in the source: nothing is created, no error
 	mustMkdir(t, filepath.Join(root, "none"), 0o700)
@@ -603,7 +603,7 @@ func TestEnsureRunDir(t *testing.T) {
 	if err := os.Remove(cp); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(run, "a", ProfileFile)); err != nil {
+	if err := os.Remove(filepath.Join(run, "a", "config", ProfileFile)); err != nil {
 		t.Fatal(err)
 	}
 	if wrote, err := m.EnsureRunDir(ctx, "a"); err != nil || !wrote {
@@ -624,7 +624,7 @@ func TestEnsureRunDir(t *testing.T) {
 		t.Error("re-login not materialized")
 	}
 	// the run dir's own newer token is never overwritten by an older source
-	replace(t, filepath.Join(run, "a"), CredentialsFile, credV3)
+	replace(t, filepath.Join(run, "a", "config"), CredentialsFile, credV3)
 	if wrote, err := m.EnsureRunDir(ctx, "a"); err != nil || wrote {
 		t.Errorf("newer run dir: wrote=%v err=%v", wrote, err)
 	}
@@ -697,10 +697,10 @@ func TestPrepareRunDirChecks(t *testing.T) {
 	})
 	t.Run("symlinked run file", func(t *testing.T) {
 		m, _, _, run := newMat(t)
-		mustMkdir(t, filepath.Join(run, "a"), 0o700)
+		mustMkdir(t, filepath.Join(run, "a", "config"), 0o700)
 		target := filepath.Join(t.TempDir(), "t")
 		mustWrite(t, target, credV1, 0o600)
-		if err := os.Symlink(target, filepath.Join(run, "a", CredentialsFile)); err != nil {
+		if err := os.Symlink(target, filepath.Join(run, "a", "config", CredentialsFile)); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := m.Prepare(ctx, "a"); !errors.Is(err, ErrInsecure) {
@@ -791,7 +791,7 @@ func TestSyncDetectsRefresh(t *testing.T) {
 	if changed, err := m.Sync(ctx, "a"); err != nil || changed {
 		t.Fatalf("clean sync: changed=%v err=%v", changed, err)
 	}
-	mustWrite(t, filepath.Join(run, "a", CredentialsFile), credV2, 0o600)
+	mustWrite(t, filepath.Join(run, "a", "config", CredentialsFile), credV2, 0o600)
 	changed, err := m.Sync(ctx, "a")
 	if err != nil || !changed {
 		t.Fatalf("sync after refresh: changed=%v err=%v", changed, err)
@@ -817,7 +817,7 @@ func TestSyncBigProfileWithRotatedToken(t *testing.T) {
 	if _, err := m.Prepare(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
-	mustWrite(t, filepath.Join(run, "a", CredentialsFile), credV2, 0o600)
+	mustWrite(t, filepath.Join(run, "a", "config", CredentialsFile), credV2, 0o600)
 	changed, err := m.Sync(ctx, "a")
 	if err != nil || !changed {
 		t.Fatalf("changed=%v err=%v", changed, err)
@@ -830,8 +830,8 @@ func TestSyncBigProfileWithRotatedToken(t *testing.T) {
 	}
 	// and the 2 MiB profile itself may change along with the token
 	big2 := strings.Replace(big, "u1", "u2", 1)
-	mustWrite(t, filepath.Join(run, "a", ProfileFile), big2, 0o600)
-	mustWrite(t, filepath.Join(run, "a", CredentialsFile), credV3, 0o600)
+	mustWrite(t, filepath.Join(run, "a", "config", ProfileFile), big2, 0o600)
+	mustWrite(t, filepath.Join(run, "a", "config", CredentialsFile), credV3, 0o600)
 	if changed, err := m.Sync(ctx, "a"); err != nil || !changed {
 		t.Fatalf("changed=%v err=%v", changed, err)
 	}
@@ -856,8 +856,8 @@ func TestSyncFilesAreIndependent(t *testing.T) {
 			if _, err := m.Prepare(ctx, "a"); err != nil {
 				t.Fatal(err)
 			}
-			mod(t, filepath.Join(run, "a", ProfileFile))
-			mustWrite(t, filepath.Join(run, "a", CredentialsFile), credV2, 0o600)
+			mod(t, filepath.Join(run, "a", "config", ProfileFile))
+			mustWrite(t, filepath.Join(run, "a", "config", CredentialsFile), credV2, 0o600)
 			changed, err := m.Sync(ctx, "a")
 			if err == nil || !changed {
 				t.Fatalf("changed=%v err=%v", changed, err)
@@ -876,8 +876,8 @@ func TestSyncFilesAreIndependent(t *testing.T) {
 		if _, err := m.Prepare(ctx, "a"); err != nil {
 			t.Fatal(err)
 		}
-		mustWrite(t, filepath.Join(run, "a", CredentialsFile), "{broken "+secret, 0o600)
-		mustWrite(t, filepath.Join(run, "a", ProfileFile), `{"userID":"changed"}`, 0o600)
+		mustWrite(t, filepath.Join(run, "a", "config", CredentialsFile), "{broken "+secret, 0o600)
+		mustWrite(t, filepath.Join(run, "a", "config", ProfileFile), `{"userID":"changed"}`, 0o600)
 		changed, err := m.Sync(ctx, "a")
 		if !errors.Is(err, ErrBadFile) || !changed {
 			t.Fatalf("changed=%v err=%v", changed, err)
@@ -905,8 +905,8 @@ func TestIdentityPin(t *testing.T) {
 			if _, err := m.Prepare(ctx, "a"); err != nil {
 				t.Fatal(err)
 			}
-			mustWrite(t, filepath.Join(run, "a", CredentialsFile), credV2, 0o600)
-			mustWrite(t, filepath.Join(run, "a", ProfileFile), prof, 0o600)
+			mustWrite(t, filepath.Join(run, "a", "config", CredentialsFile), credV2, 0o600)
+			mustWrite(t, filepath.Join(run, "a", "config", ProfileFile), prof, 0o600)
 			changed, err := m.Sync(ctx, "a")
 			if !errors.Is(err, ErrIdentity) || changed {
 				t.Fatalf("changed=%v err=%v", changed, err)
@@ -937,8 +937,8 @@ func TestIdentityPin(t *testing.T) {
 		if _, err := m.Prepare(ctx, "a"); err != nil {
 			t.Fatal(err)
 		}
-		_ = os.Remove(filepath.Join(run, "a", ProfileFile))
-		mustWrite(t, filepath.Join(run, "a", CredentialsFile), credV2, 0o600)
+		_ = os.Remove(filepath.Join(run, "a", "config", ProfileFile))
+		mustWrite(t, filepath.Join(run, "a", "config", CredentialsFile), credV2, 0o600)
 		if _, err := m.Sync(ctx, "a"); !errors.Is(err, ErrIdentity) {
 			t.Errorf("err = %v", err)
 		}
@@ -949,8 +949,8 @@ func TestIdentityPin(t *testing.T) {
 			t.Fatal(err)
 		}
 		np := strings.Replace(profA, "u1", "u9", 1)
-		mustWrite(t, filepath.Join(run, "a", CredentialsFile), credV2, 0o600)
-		mustWrite(t, filepath.Join(run, "a", ProfileFile), np, 0o600)
+		mustWrite(t, filepath.Join(run, "a", "config", CredentialsFile), credV2, 0o600)
+		mustWrite(t, filepath.Join(run, "a", "config", ProfileFile), np, 0o600)
 		if changed, err := m.Sync(ctx, "a"); err != nil || !changed {
 			t.Fatalf("changed=%v err=%v", changed, err)
 		}
@@ -963,7 +963,7 @@ func TestIdentityPin(t *testing.T) {
 		if _, err := m.Prepare(ctx, "a"); err != nil {
 			t.Fatal(err)
 		}
-		mustWrite(t, filepath.Join(run, "a", ProfileFile), swapped, 0o600)
+		mustWrite(t, filepath.Join(run, "a", "config", ProfileFile), swapped, 0o600)
 		if changed, err := m.Sync(ctx, "a"); err != nil || !changed {
 			t.Fatalf("changed=%v err=%v", changed, err)
 		}
@@ -973,7 +973,7 @@ func TestIdentityPin(t *testing.T) {
 		if _, err := m.Prepare(ctx, "a"); err != nil {
 			t.Fatal(err)
 		}
-		_ = os.Remove(filepath.Join(run, "a", ProfileFile))
+		_ = os.Remove(filepath.Join(run, "a", "config", ProfileFile))
 		if changed, err := m.Sync(ctx, "a"); err != nil || changed {
 			t.Errorf("changed=%v err=%v", changed, err)
 		}
@@ -986,7 +986,7 @@ func TestExpiresAtDecidesSourceVsRunDir(t *testing.T) {
 		if _, err := m.Prepare(ctx, "a"); err != nil {
 			t.Fatal(err)
 		}
-		mustWrite(t, filepath.Join(run, "a", CredentialsFile), credV2, 0o600)
+		mustWrite(t, filepath.Join(run, "a", "config", CredentialsFile), credV2, 0o600)
 		// operator logs in again in the source
 		newProf := `{"userID":"relogin"}`
 		mustWrite(t, filepath.Join(root, "a", CredentialsFile), credV3, 0o600)
@@ -994,7 +994,7 @@ func TestExpiresAtDecidesSourceVsRunDir(t *testing.T) {
 		if _, err := m.Prepare(ctx, "a"); err != nil {
 			t.Fatal(err)
 		}
-		if mustRead(t, filepath.Join(run, "a", CredentialsFile)) != credV3 || mustRead(t, filepath.Join(run, "a", ProfileFile)) != newProf {
+		if mustRead(t, filepath.Join(run, "a", "config", CredentialsFile)) != credV3 || mustRead(t, filepath.Join(run, "a", "config", ProfileFile)) != newProf {
 			t.Error("run dir did not pick up the re-login")
 		}
 		if mustRead(t, filepath.Join(root, "a", CredentialsFile)) != credV3 {
@@ -1006,7 +1006,7 @@ func TestExpiresAtDecidesSourceVsRunDir(t *testing.T) {
 		if _, err := m.Prepare(ctx, "a"); err != nil {
 			t.Fatal(err)
 		}
-		mustWrite(t, filepath.Join(run, "a", CredentialsFile), credV2, 0o600)
+		mustWrite(t, filepath.Join(run, "a", "config", CredentialsFile), credV2, 0o600)
 		mustWrite(t, filepath.Join(root, "a", CredentialsFile), credV3, 0o600)
 		if changed, err := m.Sync(ctx, "a"); err != nil || changed {
 			t.Fatalf("changed=%v err=%v", changed, err)
@@ -1019,7 +1019,6 @@ func TestExpiresAtDecidesSourceVsRunDir(t *testing.T) {
 		}
 	})
 	for name, srcCred := range map[string]string{
-		"tie":                        cred("other", 2000),
 		"source lacks expiresAt":     `{"claudeAiOauth":{"accessToken":"s"}}`,
 		"source expiry is not a num": `{"claudeAiOauth":{"accessToken":"s","expiresAt":"x"}}`,
 	} {
@@ -1028,29 +1027,38 @@ func TestExpiresAtDecidesSourceVsRunDir(t *testing.T) {
 			if _, err := m.Prepare(ctx, "a"); err != nil {
 				t.Fatal(err)
 			}
-			mustWrite(t, filepath.Join(run, "a", CredentialsFile), credV2, 0o600)
+			mustWrite(t, filepath.Join(run, "a", "config", CredentialsFile), credV2, 0o600)
 			if _, err := m.Prepare(ctx, "a"); err != nil {
 				t.Fatal(err)
 			}
-			if mustRead(t, filepath.Join(run, "a", CredentialsFile)) != credV2 || mustRead(t, filepath.Join(root, "a", CredentialsFile)) != credV2 {
+			if mustRead(t, filepath.Join(run, "a", "config", CredentialsFile)) != credV2 || mustRead(t, filepath.Join(root, "a", CredentialsFile)) != credV2 {
 				t.Error("run dir did not win")
 			}
 		})
 	}
-	t.Run("run dir lacks expiresAt", func(t *testing.T) {
-		m, _, root, run := newMat(t)
-		if _, err := m.Prepare(ctx, "a"); err != nil {
-			t.Fatal(err)
-		}
-		noExp := `{"claudeAiOauth":{"accessToken":"n"}}`
-		mustWrite(t, filepath.Join(run, "a", CredentialsFile), noExp, 0o600)
-		if _, err := m.Prepare(ctx, "a"); err != nil {
-			t.Fatal(err)
-		}
-		if mustRead(t, filepath.Join(root, "a", CredentialsFile)) != noExp {
-			t.Error("run dir did not win")
-		}
-	})
+	// ADR-0014: a job-written file is a refresh only when it expires later than the
+	// stored login; a tie or a missing expiresAt is rejected and the source kept.
+	for name, runCred := range map[string]string{
+		"tie":                     cred("other", 1000),
+		"run dir lacks expiresAt": `{"claudeAiOauth":{"accessToken":"n"}}`,
+	} {
+		t.Run("source kept on "+name, func(t *testing.T) {
+			m, _, root, run := newMat(t)
+			if _, err := m.Prepare(ctx, "a"); err != nil {
+				t.Fatal(err)
+			}
+			mustWrite(t, filepath.Join(run, "a", "config", CredentialsFile), runCred, 0o600)
+			if _, err := m.Prepare(ctx, "a"); !errors.Is(err, ErrInsecure) {
+				t.Fatalf("err = %v", err)
+			}
+			if mustRead(t, filepath.Join(root, "a", CredentialsFile)) != credV1 {
+				t.Error("source overwritten")
+			}
+			if m.InsecureCount() == 0 {
+				t.Error("no alert")
+			}
+		})
+	}
 }
 
 func TestPrepareKeepsRefreshedToken(t *testing.T) {
@@ -1058,12 +1066,12 @@ func TestPrepareKeepsRefreshedToken(t *testing.T) {
 	if _, err := m.Prepare(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
-	mustWrite(t, filepath.Join(run, "a", CredentialsFile), credV2, 0o600)
-	mustWrite(t, filepath.Join(run, "a", ProfileFile), `{"userID":"u2"}`, 0o600)
+	mustWrite(t, filepath.Join(run, "a", "config", CredentialsFile), credV2, 0o600)
+	mustWrite(t, filepath.Join(run, "a", "config", ProfileFile), `{"userID":"u2"}`, 0o600)
 	if _, err := m.Prepare(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
-	if mustRead(t, filepath.Join(run, "a", CredentialsFile)) != credV2 {
+	if mustRead(t, filepath.Join(run, "a", "config", CredentialsFile)) != credV2 {
 		t.Error("refreshed token overwritten by the source")
 	}
 	if mustRead(t, filepath.Join(root, "a", CredentialsFile)) != credV2 || mustRead(t, filepath.Join(root, "a", ProfileFile)) != `{"userID":"u2"}` {
@@ -1076,18 +1084,18 @@ func TestPrepareRestoresMissingAndBrokenProfile(t *testing.T) {
 	if _, err := m.Prepare(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.Remove(filepath.Join(run, "a", ProfileFile))
+	_ = os.Remove(filepath.Join(run, "a", "config", ProfileFile))
 	if _, err := m.Prepare(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
-	if mustRead(t, filepath.Join(run, "a", ProfileFile)) != profV1 {
+	if mustRead(t, filepath.Join(run, "a", "config", ProfileFile)) != profV1 {
 		t.Error("missing profile not restored")
 	}
-	mustWrite(t, filepath.Join(run, "a", ProfileFile), "{torn", 0o600)
+	mustWrite(t, filepath.Join(run, "a", "config", ProfileFile), "{torn", 0o600)
 	if _, err := m.Prepare(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
-	if mustRead(t, filepath.Join(run, "a", ProfileFile)) != profV1 {
+	if mustRead(t, filepath.Join(run, "a", "config", ProfileFile)) != profV1 {
 		t.Error("broken profile not restored")
 	}
 }
@@ -1097,9 +1105,9 @@ func TestPrepareBrokenCredentialsDoNotBlockProfile(t *testing.T) {
 	if _, err := m.Prepare(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
-	p := filepath.Join(run, "a", CredentialsFile)
+	p := filepath.Join(run, "a", "config", CredentialsFile)
 	mustWrite(t, p, "{trunc "+secret, 0o600)
-	_ = os.Remove(filepath.Join(run, "a", ProfileFile))
+	_ = os.Remove(filepath.Join(run, "a", "config", ProfileFile))
 	_, err := m.Prepare(ctx, "a")
 	if !errors.Is(err, ErrBadFile) {
 		t.Fatalf("err = %v", err)
@@ -1108,7 +1116,7 @@ func TestPrepareBrokenCredentialsDoNotBlockProfile(t *testing.T) {
 	if !strings.HasPrefix(mustRead(t, p), "{trunc") {
 		t.Error("broken token replaced by an older one")
 	}
-	if mustRead(t, filepath.Join(run, "a", ProfileFile)) != profV1 {
+	if mustRead(t, filepath.Join(run, "a", "config", ProfileFile)) != profV1 {
 		t.Error("profile blocked by the broken token")
 	}
 	// Remove refuses (token differs and cannot be stored); Discard resets
@@ -1131,7 +1139,7 @@ func TestRemoveSyncsThenDeletes(t *testing.T) {
 	if _, err := m.Prepare(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
-	mustWrite(t, filepath.Join(run, "a", CredentialsFile), credV2, 0o600)
+	mustWrite(t, filepath.Join(run, "a", "config", CredentialsFile), credV2, 0o600)
 	if err := m.Remove("a"); err != nil {
 		t.Fatal(err)
 	}
@@ -1144,7 +1152,7 @@ func TestRemoveSyncsThenDeletes(t *testing.T) {
 	if _, err := m.Prepare(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
-	if mustRead(t, filepath.Join(run, "a", CredentialsFile)) != credV2 {
+	if mustRead(t, filepath.Join(run, "a", "config", CredentialsFile)) != credV2 {
 		t.Error("re-prepare content")
 	}
 }
@@ -1156,27 +1164,38 @@ func TestRemoveRefusesUnstoredToken(t *testing.T) {
 	}
 	boom := errors.New("boom")
 	m.Source = failingSource{Source: src, storeErr: boom}
-	mustWrite(t, filepath.Join(run, "a", CredentialsFile), credV2, 0o600)
+	mustWrite(t, filepath.Join(run, "a", "config", CredentialsFile), credV2, 0o600)
 	if err := m.Remove("a"); !errors.Is(err, boom) {
 		t.Fatalf("Remove = %v", err)
 	}
-	if mustRead(t, filepath.Join(run, "a", CredentialsFile)) != credV2 {
+	if mustRead(t, filepath.Join(run, "a", "config", CredentialsFile)) != credV2 {
 		t.Error("rotated token dropped although it was not stored")
 	}
 }
 
 func TestRemoveWithInsecureFiles(t *testing.T) {
+	// ADR-0014: an insecure file is never "safe to delete", even when the
+	// credentials look equal to the source: Remove is blocked and reported.
 	t.Run("credentials chmod-ed by the job, equal to source", func(t *testing.T) {
 		m, _, _, run := newMat(t)
 		if _, err := m.Prepare(ctx, "a"); err != nil {
 			t.Fatal(err)
 		}
-		_ = os.Chmod(filepath.Join(run, "a", CredentialsFile), 0o644)
-		if err := m.Remove("a"); err != nil {
+		_ = os.Chmod(filepath.Join(run, "a", "config", CredentialsFile), 0o644)
+		if err := m.Remove("a"); !errors.Is(err, ErrInsecure) {
 			t.Fatalf("Remove = %v", err)
 		}
-		if _, err := os.Lstat(filepath.Join(run, "a")); err == nil {
-			t.Error("run dir kept")
+		if _, err := os.Lstat(filepath.Join(run, "a")); err != nil {
+			t.Error("run dir deleted")
+		}
+		if m.InsecureCount() == 0 || m.Insecure()["a"] == nil {
+			t.Error("no alert state")
+		}
+		if err := m.Discard("a"); err != nil {
+			t.Fatal(err)
+		}
+		if len(m.Insecure()) != 0 {
+			t.Error("alert state kept after Discard")
 		}
 	})
 	t.Run("credentials replaced by a symlink", func(t *testing.T) {
@@ -1186,19 +1205,28 @@ func TestRemoveWithInsecureFiles(t *testing.T) {
 		}
 		target := filepath.Join(t.TempDir(), "t")
 		mustWrite(t, target, credV2, 0o600)
-		p := filepath.Join(run, "a", CredentialsFile)
+		p := filepath.Join(run, "a", "config", CredentialsFile)
 		_ = os.Remove(p)
 		if err := os.Symlink(target, p); err != nil {
 			t.Fatal(err)
 		}
-		if err := m.Remove("a"); err != nil {
+		if err := m.Remove("a"); !errors.Is(err, ErrInsecure) {
 			t.Fatalf("Remove = %v", err)
 		}
+		if _, err := os.Lstat(p); err != nil {
+			t.Error("run copy deleted")
+		}
 		if mustRead(t, target) != credV2 {
-			t.Error("RemoveAll followed the link")
+			t.Error("followed the link")
 		}
 		if mustRead(t, filepath.Join(root, "a", CredentialsFile)) != credV1 {
 			t.Error("source changed")
+		}
+		if err := m.Discard("a"); err != nil {
+			t.Fatal(err)
+		}
+		if mustRead(t, target) != credV2 {
+			t.Error("Discard followed the link")
 		}
 	})
 	t.Run("profile insecure, token stored", func(t *testing.T) {
@@ -1206,13 +1234,16 @@ func TestRemoveWithInsecureFiles(t *testing.T) {
 		if _, err := m.Prepare(ctx, "a"); err != nil {
 			t.Fatal(err)
 		}
-		mustWrite(t, filepath.Join(run, "a", CredentialsFile), credV2, 0o600)
-		_ = os.Chmod(filepath.Join(run, "a", ProfileFile), 0o666)
-		if err := m.Remove("a"); err != nil {
+		mustWrite(t, filepath.Join(run, "a", "config", CredentialsFile), credV2, 0o600)
+		_ = os.Chmod(filepath.Join(run, "a", "config", ProfileFile), 0o666)
+		if err := m.Remove("a"); !errors.Is(err, ErrInsecure) {
 			t.Fatalf("Remove = %v", err)
 		}
 		if mustRead(t, filepath.Join(root, "a", CredentialsFile)) != credV2 {
-			t.Error("token not stored before deleting")
+			t.Error("token not stored")
+		}
+		if _, err := os.Lstat(filepath.Join(run, "a")); err != nil {
+			t.Error("run dir deleted")
 		}
 	})
 	t.Run("symlinked account dir is not deleted blindly", func(t *testing.T) {
@@ -1258,7 +1289,7 @@ func TestSyncRefusesInsecureRunFiles(t *testing.T) {
 			if _, err := m.Prepare(ctx, "a"); err != nil {
 				t.Fatal(err)
 			}
-			mod(t, filepath.Join(run, "a"))
+			mod(t, filepath.Join(run, "a", "config"))
 			if _, err := m.Sync(ctx, "a"); !errors.Is(err, ErrInsecure) {
 				t.Fatalf("err = %v", err)
 			}
@@ -1328,8 +1359,8 @@ func TestSyncNothingPrepared(t *testing.T) {
 
 func TestSyncCreatesMissingSourceAccount(t *testing.T) {
 	m, _, root, run := newMat(t)
-	mustMkdir(t, filepath.Join(run, "n"), 0o700)
-	mustWrite(t, filepath.Join(run, "n", CredentialsFile), credV2, 0o600)
+	mustMkdir(t, filepath.Join(run, "n", "config"), 0o700)
+	mustWrite(t, filepath.Join(run, "n", "config", CredentialsFile), credV2, 0o600)
 	changed, err := m.Sync(ctx, "n")
 	if err != nil || !changed {
 		t.Fatalf("changed=%v err=%v", changed, err)
@@ -1365,7 +1396,7 @@ func TestSourceErrorsPropagate(t *testing.T) {
 	}
 	boom := errors.New("boom")
 	m.Source = failingSource{Source: src, storeErr: boom}
-	mustWrite(t, filepath.Join(run, "a", CredentialsFile), credV2, 0o600)
+	mustWrite(t, filepath.Join(run, "a", "config", CredentialsFile), credV2, 0o600)
 	if _, err := m.Sync(ctx, "a"); !errors.Is(err, boom) {
 		t.Errorf("sync store: %v", err)
 	}
@@ -1410,7 +1441,7 @@ func TestConcurrentPrepareSync(t *testing.T) {
 					return
 				}
 				if i == 0 && j == 5 {
-					replace(t, filepath.Join(run, "a"), CredentialsFile, credV2)
+					replace(t, filepath.Join(run, "a", "config"), CredentialsFile, credV2)
 				}
 				if _, err := m.Sync(ctx, "a"); err != nil {
 					t.Errorf("sync: %v", err)
@@ -1423,7 +1454,7 @@ func TestConcurrentPrepareSync(t *testing.T) {
 	if mustRead(t, filepath.Join(root, "a", CredentialsFile)) != credV2 {
 		t.Error("refresh not in the source")
 	}
-	if mustRead(t, filepath.Join(run, "a", CredentialsFile)) != credV2 {
+	if mustRead(t, filepath.Join(run, "a", "config", CredentialsFile)) != credV2 {
 		t.Error("run dir lost the refresh")
 	}
 }

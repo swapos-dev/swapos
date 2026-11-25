@@ -50,6 +50,9 @@ var (
 	// ErrIdentity means the run-dir profile names another account than the
 	// source does, so nothing from the run dir is stored.
 	ErrIdentity = errors.New("creds: run dir belongs to a different account identity")
+	// ErrInUse means a job holds the account's run copy (Acquire without its
+	// release yet), so it cannot be removed or discarded.
+	ErrInUse = errors.New("creds: account run copy is in use")
 )
 
 // Files maps an allowlisted file name to its content.

@@ -55,17 +55,17 @@ func startMatPool(t *testing.T, work, file, credDir, runDir string) (*accountPoo
 func TestStartupMaterializesIntoExistingEmptyDir(t *testing.T) {
 	work := t.TempDir()
 	file, credDir, runDir := poolFiles(t, work, matYAML, "a") // b has no login
-	if err := os.Mkdir(filepath.Join(runDir, "a"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(runDir, "a", "config"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(filepath.Join(runDir, "b"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(runDir, "b", "config"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	startMatPool(t, work, file, credDir, runDir)
-	if tok, err := usage.TokenFromConfigDir(filepath.Join(runDir, "a")); err != nil || tok != testToken {
+	if tok, err := usage.TokenFromConfigDir(filepath.Join(runDir, "a", "config")); err != nil || tok != testToken {
 		t.Fatalf("token of a: %q, %v", tok, err)
 	}
-	if _, err := os.Lstat(filepath.Join(runDir, "b", ".credentials.json")); err == nil {
+	if _, err := os.Lstat(filepath.Join(runDir, "b", "config", ".credentials.json")); err == nil {
 		t.Error("b got a credentials file without a login")
 	}
 }
@@ -88,7 +88,7 @@ func TestRunningPoolMaterializesLateLogin(t *testing.T) {
 
 	storeLogin(t, credDir, "a")
 	ap.pool.RefreshTokens(context.Background())
-	if tok, err := usage.TokenFromConfigDir(filepath.Join(runDir, "a")); err != nil || tok != testToken {
+	if tok, err := usage.TokenFromConfigDir(filepath.Join(runDir, "a", "config")); err != nil || tok != testToken {
 		t.Fatalf("token of a after one pass: %q, %v", tok, err)
 	}
 	if _, err := os.Lstat(filepath.Join(runDir, "b")); err == nil {

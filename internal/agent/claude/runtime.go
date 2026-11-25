@@ -79,9 +79,22 @@ type RuntimeConfig struct {
 	Accounts AccountPicker
 	Cgroups  CgroupFactory
 	Store    string // shared session store root (ADR-0004)
-	Logs     string // per-job stdout/stderr directory root
-	Clock    clock.Clock
-	Starter  Starter
+	// LockDir holds the per-session flock files. Empty means <Store>/locks, which
+	// is only acceptable while jobs share the daemon uid; with JobUID set it is
+	// required and must be a root-only directory outside Store (ADR-0014:
+	// <state_dir>/locks).
+	LockDir string
+	// JobUID, when set, is the uid of the job user (ADR-0014): the session store
+	// and the directories the daemon makes in a config dir are handed to it. Nil
+	// leaves every owner unchanged.
+	JobUID *int
+	// ConfigRoot opens the account's config dir as an *os.Root through the
+	// root-owned handle chain (creds.Materializer.OpenConfigRoot). Required with
+	// JobUID: the job-owned config dir is never opened by path.
+	ConfigRoot func(account string) (*os.Root, error)
+	Logs       string // per-job stdout/stderr directory root
+	Clock      clock.Clock
+	Starter    Starter
 	// BaseEnv is the environment given to claude; nil means os.Environ().
 	BaseEnv []string
 	// Settings is inline JSON (or a file path) passed as `--settings` to every
@@ -411,7 +424,25 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 	}
 	r.sessions[session] = j.ID
 	r.mu.Unlock()
-	fl, err := acquireFileLock(c.Store, session)
+	owner, lockDir := noOwner, c.LockDir
+	if c.JobUID != nil {
+		owner = *c.JobUID
+		if lockDir == "" {
+			r.unregister(session)
+			return errors.New("claude: JobUID needs a root-only LockDir outside the session store")
+		}
+		if c.ConfigRoot == nil {
+			r.unregister(session)
+			return errors.New("claude: JobUID needs ConfigRoot (creds.Materializer.OpenConfigRoot)")
+		}
+	}
+	if lockDir == "" {
+		lockDir = filepath.Join(c.Store, "locks")
+	} else if err := checkLockDir(lockDir, c.Store); err != nil {
+		r.unregister(session)
+		return err
+	}
+	fl, err := acquireFileLock(lockDir, session)
 	if err != nil {
 		r.unregister(session)
 		return err
@@ -424,7 +455,7 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 		}
 	}()
 
-	if err := ensureLinks(configDir, c.Store, spec.Dir, session); err != nil {
+	if err := r.links(account, configDir, spec.Dir, session, owner); err != nil {
 		return err
 	}
 	cg, err := r.group(j.ID)

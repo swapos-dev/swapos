@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -69,7 +70,7 @@ func newAccountPool(ctx context.Context, cfg *Config, store *job.Store, log *slo
 	// and by the pool's refresh pass later on (a login that appears while the
 	// daemon runs).
 	for _, a := range acfg.Accounts {
-		if fi, err := os.Lstat(filepath.Join(mat.ConfigDir(a.Name), creds.CredentialsFile)); err == nil && fi.Mode().IsRegular() {
+		if _, err := mat.ReadConfigFile(a.Name, creds.CredentialsFile); err == nil {
 			continue
 		}
 		pctx, cancel := context.WithTimeout(ctx, prepareTimeout)
@@ -80,7 +81,7 @@ func newAccountPool(ctx context.Context, cfg *Config, store *job.Store, log *slo
 		}
 	}
 
-	sources := usageSources(cfg, mat.ConfigDir)
+	sources := usageSourcesTok(cfg, matToken(mat))
 	poller := &usage.Poller{Sources: sources, Clock: clock.Real{}}
 
 	// Operator calls on the account routes and token refresh outcomes are
@@ -168,7 +169,27 @@ func tokenAudit(alog *audit.AccountLog, log *slog.Logger) func(account, outcome,
 // endpoint, then the opt-in header probe. Both read the token from the
 // account's config dir at request time and never create it.
 func usageSources(cfg *Config, configDir func(account string) string) []usage.Source {
-	token := func(name string) (string, error) { return usage.TokenFromConfigDir(configDir(name)) }
+	return usageSourcesTok(cfg, func(name string) (string, error) { return usage.TokenFromConfigDir(configDir(name)) })
+}
+
+// matToken reads an account's access token through the creds layer (os.Root
+// handle chain, owner and hard-link checks, the account's lock), never by path:
+// the run copy is job-owned while a job runs.
+func matToken(mat *creds.Materializer) func(account string) (string, error) {
+	return func(name string) (string, error) {
+		b, err := mat.ReadConfigFile(name, creds.CredentialsFile)
+		switch {
+		case err == nil:
+			return usage.TokenFromCredentials(b)
+		case errors.Is(err, fs.ErrNotExist):
+			return "", usage.ErrNoToken
+		default:
+			return "", usage.ErrBadCredentials // class only; never the path or content
+		}
+	}
+}
+
+func usageSourcesTok(cfg *Config, token func(account string) (string, error)) []usage.Source {
 	ua := "swapos/" + version.Version
 	var sources []usage.Source
 	if cfg.Usage.Endpoint {
