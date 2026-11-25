@@ -7,7 +7,9 @@
 ## Context
 
 ADR-0012 reads account usage from the OAuth usage endpoint with the account's
-access token. Access tokens live about an hour. Claude Code refreshes them only
+access token. Access tokens are short-lived: 8 hours as observed with a
+subscription login on 2026-11-25 (this ADR first said about an hour). swaposd
+relies on the stored expiry, not on a fixed lifetime. Claude Code refreshes tokens only
 while it runs, so an account that has no job for a while shows "usage unknown",
 and the ADR-0005 policy cannot rank it well. ADR-0012 left refreshing out because
 of one hazard, which the OAuth reference states precisely:

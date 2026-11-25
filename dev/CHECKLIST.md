@@ -40,14 +40,15 @@ between; use the same account in a Claude session elsewhere if you want to see t
 
 swaposd refreshes only an **idle** account whose access token expires within 15 minutes
 (`RefreshWindow`) or has expired, at most once per 10 minutes, checked every 60 s. An access
-token lives about an hour, so after a fresh login you wait until TOKEN drops below 15 min.
-It cannot be forced earlier without touching the token files, which you must not do.
+token lives a few hours (8 observed with a subscription login on 2026-11-25), so after a
+fresh login the first refresh can be most of a working day away. It cannot be forced
+earlier without touching the token files, which you must not do.
 
-1. `swapos account ls`: read TOKEN (`expires in N min`).
-2. Leave the daemon running and idle until N is below 15. Do not submit jobs on `test1`
-   meanwhile (a running job refreshes the login itself and the column shows `ok`).
-3. Within a minute of crossing the window TOKEN may show `refreshing`, then a new
-   `expires in …` of about an hour.
+1. `swapos account ls`: TOKEN shows `ok` while more than 15 minutes are left.
+2. Leave the daemon running and idle. Do not submit jobs on `test1` meanwhile (a running
+   job refreshes the login itself and the column shows `ok`).
+3. Within a minute of crossing the window TOKEN may show `expires in N min` or
+   `refreshing`, then `ok` again. This can be too brief to see; the audit log is the proof.
 4. Read the audit log:
 
 ```sh

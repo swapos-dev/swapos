@@ -244,8 +244,9 @@ after the last attempt and honours any active block.
 
 ## Token refresh
 
-An access token lives about an hour, and Claude Code refreshes it only while it
-runs. An account without a job for a while would show "usage unknown". So swaposd
+An access token lives a few hours (8 observed with a subscription login on
+2026-11-25; swaposd reads the stored expiry), and Claude Code refreshes it only
+while it runs. An account without a job for a while would show "usage unknown". So swaposd
 refreshes the token of an idle account shortly before it expires (ADR-0013,
 amending ADR-0012). The endpoint is Claude Code's own
 (`https://platform.claude.com/v1/oauth/token`); it is not part of the public API
