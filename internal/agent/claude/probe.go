@@ -54,6 +54,10 @@ type ProbeConfig struct {
 	StoreRoot string
 	// Windows overrides the context window per exact model id (see ContextUsage).
 	Windows map[string]int64
+	// OpenHandoff, when set, opens the agent's handoff file for a session itself
+	// (without a path the probe could be redirected through: Runtime.OpenHandoff)
+	// and takes precedence over HandoffFile. The caller closes the file.
+	OpenHandoff func(session string) (*os.File, os.FileInfo, error)
 	// HandoffFile returns where the agent writes its handoff for a session
 	// (ctxguard.HandoffPath); optional. A non-empty file sets HandoffReady.
 	HandoffFile func(session string) (string, error)
@@ -218,7 +222,12 @@ func (p *Probe) observe(j *job.Job) (supervisor.Observation, error) {
 		obs.ContextTokens = main.ctxTokens
 		obs.ContextWindow = windowFor(main.ctxModel, p.cfg.Windows)
 	}
-	if p.cfg.HandoffFile != nil && j.Session != "" {
+	if p.cfg.OpenHandoff != nil && j.Session != "" {
+		if f, fi, err := p.cfg.OpenHandoff(j.Session); err == nil {
+			f.Close()
+			obs.HandoffReady = fi.Size() > 0
+		}
+	} else if p.cfg.HandoffFile != nil && j.Session != "" {
 		if hp, err := p.cfg.HandoffFile(j.Session); err == nil {
 			if f, fi, err := openUntrusted(hp); err == nil {
 				f.Close()

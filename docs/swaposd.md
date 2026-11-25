@@ -31,6 +31,9 @@ All keys are optional. Durations are Go durations (`30s`, `10m`). Unknown keys a
 | `logs_dir` | `<state_dir>/logs` | per-job `stdout.jsonl` and `stderr.log` |
 | `cgroup_root` | auto | per-job cgroups below this directory. Empty = `/sys/fs/cgroup/swapos` if it exists and is writable, else cgroups are off. `none` = off. |
 | `account.name`, `account.config_dir` | empty | the one static account (`CLAUDE_CONFIG_DIR`); both or neither. Must be empty when `accounts_file` exists. |
+| `job_user` | empty | the unprivileged user (name or numeric uid) agent processes run as; **root daemon only**, a non-root daemon with `job_user` is a config error. Empty = jobs share the daemon's uid and the daemon logs `jobs share the daemon uid: no isolation` at start. The image sets `swapos-job`. See "Job isolation". |
+| `job_home_root` | `/var/lib/swapos-job/home` | per-job `HOME` is `<job_home_root>/<job-id>`; used only with `job_user` |
+| `job_state_dir` | `/var/lib/swapos-job/state` | per-job `SWAPOS_STATE_DIR` is `<job_state_dir>/<job-id>`; used only with `job_user` |
 | `accounts_file` | `/etc/swapos/accounts.yaml` | the account policy (`docs/accounts.md`). If the file exists swaposd runs the account pool; if not, the static `account` above is used (unchanged behaviour) |
 | `credentials_dir` | `/var/lib/swapos/accounts` | the credential store, `<dir>/<account>/.credentials.json` and `.claude.json` (owner-only; `docs/accounts.md`, "Credentials") |
 | `accounts_run_dir` | `/run/swapos/accounts` | where each account's `CLAUDE_CONFIG_DIR` is materialised, one directory per account |
@@ -99,10 +102,118 @@ usage:
 | `<state_dir>/handoff/` | | agent-written handoffs (context guard) |
 | `<state_dir>/audit/` | dir `0700`, files `0600` | policy audit log: `policy.jsonl` (written by the daemon), `policy-fallback.jsonl` (written by hooks while the daemon was unreachable); see `docs/policies.md` |
 | socket | `0600`, directory `0700` | the API |
+| `<job_home_root>/`, `<job_state_dir>/` | `0711`, root | with `job_user`: per-job `<job-id>/` below them, `0700`, job user (see "Job isolation") |
 
 If the audit log cannot be opened (for example a symlink sits at `policy.jsonl`), the daemon logs
 `audit log disabled` and keeps running; `/v1/audit` then answers `501` and the hooks write their
 fallback file.
+
+## Job isolation
+
+ADR-0014. This part covers the daemon side of it: the job user, the per-job directories and the
+environment. The job socket and the transcript/policy changes are separate work.
+
+**Job user (`job_user`).** When swaposd runs as root and `job_user` is set, every agent process
+tree starts with that uid and gid, **no supplementary groups** and `no_new_privs`. Go's
+`SysProcAttr` cannot set `no_new_privs`, so the agent is started as
+`swapos __exec -- <claude …>`: that hidden helper sets `PR_SET_NO_NEW_PRIVS`, reads it back
+(it refuses to run the agent if it is not set) and `execve`s the agent in place. The job is started
+**directly inside its cgroup** (`clone3` with `CLONE_INTO_CGROUP`, Linux 5.7+, cgroup v2).
+With `job_user` set there is no fallback: if cgroups are off or the kernel cannot do it, the job is
+refused (`job_user is set but the job cannot be started inside its cgroup`), because moving the pid
+after start leaves a window in which a fork escapes the cgroup. The daemon logs an error at start
+when `job_user` is set and cgroups are disabled.
+
+`job_user` must exist in `/etc/passwd` (read in pure Go, no cgo) and must not be root or in group
+root.
+
+**Binaries.** At start the daemon resolves `claude_binary` and `swapos_binary` to absolute paths
+and **refuses to start** if either, or any directory or symlink above it (as written and with
+symlinks resolved), is writable by the job user: owned by the job uid, group-writable with the job
+gid, or world-writable. Sticky directories such as `/tmp` do not count. The same holds for the two
+job roots below, which are also refused when they are symlinks; they are created relative to
+directory handles (`os.Root`), after the ancestors have been checked, never by path.
+
+**Per-job directories.** The roots `job_home_root` and `job_state_dir` are created `0711` and
+root-owned (they are not below `state_dir`, which is `0700`, because the job user must be able to
+walk to its HOME). For every job the daemon creates `<root>/<job-id>`, mode `0700`, owned by the job
+user, through `os.Root` (nothing is followed out of the root). `HOME` and `SWAPOS_STATE_DIR` of the
+agent point there and cannot be overridden by the job spec's `extra_env`. The directories are fresh
+per job (no shell rc, git or npm config survives into the next job) and are kept while the job is
+not finished, so a restarted job keeps its HOME. A sweep every `tick` removes the directories of
+jobs that are `done`, `failed` or `cancelled`, and of jobs the store does not know. Removal never
+follows symlinks: whatever the job planted below its HOME is unlinked, not followed. A removal that
+fails is logged and retried at the next sweep.
+
+Job logs stay root-owned: the daemon opens `stdout.jsonl` and `stderr.log` and passes them to the
+agent as file descriptors.
+
+**Working directory check.** With `job_user` set, `POST /v1/jobs` answers `400`
+(`workdir must be owned by the job user`) when `spec.dir`, resolved through symlinks, is not owned
+by the job uid, or when the git directories behind it are not (the `.git` entry, the gitdir it
+points to and, for a linked worktree, the common dir; read without running git). The check runs
+after the request body is fully decoded (a body with trailing data is a `400` of its own), and
+again at every job start; a job whose directory changed hands fails with the same reason. The
+message is generic on purpose: the path, owner and uid go to the daemon log only. Existing
+root-owned worktrees must be `chown`ed to the job user.
+
+**`/etc/swapos/job-uids`.** With `job_user` set the daemon refuses to start unless this file
+exists, is a regular file (not a symlink) owned by root, is not group/other-writable, sits where
+the job user cannot write, and lists the job uid (one uid per line, `#` comments). The policy
+hooks use it to tell a job from a trusted caller (ADR-0014 §4). The image creates it.
+
+**Handoff.** With `job_user` the context-guard hook writes the handoff below the job's own state
+dir (`<job_state_dir>/<job-id>/handoff/<session>.md`), and the daemon reads it there, opening it
+inside that root without following symlinks, without blocking on a FIFO, regular files only,
+capped at 32 KiB. Without `job_user` it stays `<state_dir>/handoff/<session>.md`.
+
+**Credentials, locks and the store (pool mode).** Every job launch takes the account's run copy
+with `Acquire(account, job uid)` (uid `-1` without `job_user`) and gives it back when the job's
+whole process tree is gone: the agent has exited and its cgroup is empty, or the job is stopped or
+killed for a restart. The last holder's release syncs the credentials back and deletes the copy;
+a restart takes a new lease. With `job_user` the daemon also opens the config dir through
+`OpenConfigRoot` (never by path), keeps the session locks in `<state_dir>/locks` (root, `0700`)
+and hands the session store to the job uid. Transcripts are read through `os.Root` below
+`session_store`, with or without `job_user`. `job_user` needs the account pool: a static
+`account:` is refused at start. The daemon also refuses to start with `job_user` unless
+`fs.protected_hardlinks` is 1 (`sysctl fs.protected_hardlinks=1`). When a job made its run copy
+insecure (a credential file with a foreign owner, a symlink, extra hard links) and the copy was
+kept, the daemon logs an `ALERT` at error level, once per change, naming the accounts.
+
+**Releasing the run copy.** A reaper (every `tick`) releases the lease of any job whose agent has
+exited and whose cgroup is empty, whatever state the job is in, so a `Stop` that failed (a tool
+outlived the kill) does not pin the copy; a finished job's failed `Stop` is logged by the tick. When
+a job resumes on another account the old copy is released only after the job's cgroup has been
+killed and is empty; if that fails the start fails and is retried. **At start**, before the pool
+starts, every run copy found in `accounts_run_dir` is a leftover from an earlier daemon (leases are
+in memory): unless a job cgroup still has processes, each is taken with `Acquire` and released at
+once, which syncs a refreshed token back and deletes the copy (it is materialized afresh on next
+use), and the daemon logs what it did. A copy that was tampered with is kept and reported as an
+`ALERT`.
+
+**Audit fallback.** When a job is finished, its hooks' `policy-fallback.jsonl` is imported into the
+daemon audit log (as records marked unverified, with the job id set by the daemon) before the job's
+state dir is removed. A marker in `<state_dir>/audit-imported` makes this happen once, even if the
+removal is retried or the daemon restarts in between. With the audit log disabled nothing is
+imported.
+
+**Refused jobs fail.** A job the daemon can never start as configured (no cgroup fd with
+`job_user`, a working directory not owned by the job user, no base environment) goes to `failed`
+with the reason instead of being retried every tick.
+
+**Environment.** Agent processes get an allowlist, not the daemon's environment: `PATH` (the
+daemon's), `HOME`, `LANG`, `LC_*`, `TERM`, `TZ`, `CLAUDE_CONFIG_DIR`, `DISABLE_AUTOUPDATER=1`,
+`SWAPOS_SOCKET`, `SWAPOS_STATE_DIR`, `SWAPOS_JOB_ID` (the job's id; the spec cannot override it,
+nor `HOME`, `SWAPOS_STATE_DIR` or `CLAUDE_CONFIG_DIR`), `SWAPOS_CONTEXT_SOFT`/`SWAPOS_CONTEXT_HARD`
+and the variables of the job spec (`extra_env`). Nothing else the daemon was started with is passed on: tokens,
+proxies, `LD_*`, `SSH_AUTH_SOCK`, other `SWAPOS_*` tunables such as `SWAPOS_POLICY_PATH`. **This
+applies with and without `job_user`** (it is safer, and it is a change for hosts that relied on an
+inherited variable: pass it through the job's `extra_env`). Without `job_user`, `HOME` is the
+daemon's own; with it, the per-job HOME.
+
+**Without a job user** (a non-root daemon, the dev harness, a user's own machine) jobs run as the
+daemon's uid exactly as before and the daemon logs `jobs share the daemon uid: no isolation` once
+at start. A root daemon without `job_user` logs the same warning: the isolation is off.
 
 ## Start, stop, restart
 

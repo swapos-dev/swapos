@@ -101,6 +101,15 @@ type Config struct {
 	RequireTmpfs bool  `yaml:"require_tmpfs"`
 	Usage        Usage `yaml:"usage"`
 
+	// JobUser is the unprivileged user (name or numeric uid) agent processes run
+	// as (ADR-0014 §1). Empty = jobs share the daemon's uid. Requires a root daemon.
+	JobUser string `yaml:"job_user"`
+	// JobHomeRoot and JobStateDir hold the per-job HOME and SWAPOS_STATE_DIR
+	// (<dir>/<job-id>, 0700, owned by the job user), created at job start and
+	// removed once the job is finished. Only used when JobUser is set.
+	JobHomeRoot string `yaml:"job_home_root"`
+	JobStateDir string `yaml:"job_state_dir"`
+
 	// ManagedSettings is the managed settings file checked when
 	// hooks.delivery is "managed".
 	ManagedSettings string `yaml:"managed_settings"`
@@ -140,6 +149,8 @@ func Defaults() Config {
 		AccountsFile:    DefaultAccountsFile,
 		CredentialsDir:  DefaultCredentialsDir,
 		AccountsRunDir:  DefaultAccountsRunDir,
+		JobHomeRoot:     DefaultJobHomeRoot,
+		JobStateDir:     DefaultJobStateDir,
 		Usage:           Usage{Endpoint: true, HeaderProbeModel: DefaultHeaderProbeModel},
 	}
 }
@@ -230,6 +241,7 @@ func (c *Config) Validate() error {
 		{"state_dir", c.StateDir}, {"socket", c.Socket}, {"session_store", c.SessionStore},
 		{"logs_dir", c.LogsDir}, {"managed_settings", c.ManagedSettings}, {"cgroup_root", c.CgroupRoot}, {"account.config_dir", c.Account.ConfigDir},
 		{"accounts_file", c.AccountsFile}, {"credentials_dir", c.CredentialsDir}, {"accounts_run_dir", c.AccountsRunDir},
+		{"job_home_root", c.JobHomeRoot}, {"job_state_dir", c.JobStateDir},
 	} {
 		if p.val != "" && !filepath.IsAbs(p.val) && !(p.name == "cgroup_root" && p.val == CgroupOff) {
 			bad("%s must be an absolute path, got %q", p.name, p.val)
@@ -282,6 +294,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Account.Name != "" && !nameRe.MatchString(c.Account.Name) {
 		bad("account.name %q must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}", c.Account.Name)
+	}
+	if err := c.checkJobUser(); err != nil {
+		errs = append(errs, err)
 	}
 	if c.Usage.HeaderProbe && strings.TrimSpace(c.Usage.HeaderProbeModel) == "" {
 		bad("usage.header_probe_model must not be empty when usage.header_probe is on")

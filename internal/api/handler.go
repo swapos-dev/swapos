@@ -75,11 +75,19 @@ type Option func(*handler)
 // WithAudit enables the /v1/audit routes. Without it they answer 501.
 func WithAudit(a AuditLog) Option { return func(h *handler) { h.audit = a } }
 
+// WithSubmitValidator vets every submitted job spec after the request has been
+// fully decoded and validated. A non-nil error answers 400 with its text, so
+// it must not carry details the caller should not see.
+func WithSubmitValidator(v func(ctx context.Context, spec job.RunSpec) error) Option {
+	return func(h *handler) { h.validateSpec = v }
+}
+
 type handler struct {
-	b       Backend
-	logs    LogsFunc
-	version string
-	audit   AuditLog
+	validateSpec func(ctx context.Context, spec job.RunSpec) error
+	b            Backend
+	logs         LogsFunc
+	version      string
+	audit        AuditLog
 
 	accounts  Accounts
 	acctAudit AccountAuditor
@@ -199,7 +207,9 @@ func decode(w http.ResponseWriter, r *http.Request, v any, optional bool) bool {
 		}
 		return false
 	}
-	if dec.More() {
+	// More() is not enough: it reports false before a stray "}" or "]". The only
+	// thing allowed after the value is the end of the body.
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body: trailing data")
 		return false
 	}
@@ -268,6 +278,12 @@ func (h *handler) submit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		d[i] = v
+	}
+	if h.validateSpec != nil {
+		if err := h.validateSpec(r.Context(), req.Spec); err != nil {
+			writeErr(w, http.StatusBadRequest, "%v", err)
+			return
+		}
 	}
 	j, err := h.b.SubmitWithSpec(r.Context(), supervisor.Spec{
 		ID: req.ID, ParentID: req.ParentID, Project: req.Project, Session: req.Session, Account: req.Account,

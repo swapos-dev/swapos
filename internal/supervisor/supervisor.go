@@ -153,6 +153,11 @@ func (s *Supervisor) Submit(ctx context.Context, sp Spec) (*job.Job, error) {
 	return j, s.store.Save(ctx, j, ev)
 }
 
+// ErrPermanent is wrapped by a Runtime.Start error that retrying cannot fix (for
+// example a job user that may only run inside a cgroup that is not available):
+// the supervisor fails the job with the reason instead of retrying every tick.
+var ErrPermanent = errors.New("permanent start failure")
+
 // ErrExists is returned when submitting an id that is already taken.
 var ErrExists = errors.New("job already exists")
 
@@ -280,9 +285,14 @@ func (s *Supervisor) tickActive(ctx context.Context, j *job.Job) error {
 	}
 	if !obs.ProcessAlive {
 		if obs.ExitedOK && !obs.LimitHit {
-			// Best effort: release the job's cgroup. The job is done either way.
-			_ = s.rt.Stop(ctx, j)
-			return s.move(ctx, j, job.Done, "agent exited with status 0")
+			// Best effort: release the job's cgroup. The job is done either way, but a
+			// failed Stop is reported (the tick logs it): something may still run.
+			stopErr := s.rt.Stop(ctx, j)
+			err := s.move(ctx, j, job.Done, "agent exited with status 0")
+			if stopErr != nil {
+				err = errors.Join(fmt.Errorf("stop finished job %s: %w", j.ID, stopErr), err)
+			}
+			return err
 		}
 		if !obs.LimitHit && j.Restarts >= s.cfg.MaxRestarts {
 			if err := s.rt.Stop(ctx, j); err != nil {
@@ -456,6 +466,10 @@ func findEvent(events []job.Event, kind, key, value string) (time.Time, bool) {
 
 func (s *Supervisor) start(ctx context.Context, j *job.Job, reason string) error {
 	if err := s.rt.Start(ctx, j); err != nil {
+		if errors.Is(err, ErrPermanent) {
+			// Retrying every tick cannot help: fail the job with the reason.
+			return errors.Join(err, s.move(ctx, j, job.Failed, "refused: "+err.Error()))
+		}
 		return err
 	}
 	now := s.clock.Now()

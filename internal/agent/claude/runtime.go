@@ -111,6 +111,29 @@ type RuntimeConfig struct {
 	// TODO(SWAPOS-40): wire the memory pre-fetch (ADR-0007 L2) here.
 	HandoffEnricher func(ctx context.Context, j *job.Job, handoff string) (string, error)
 
+	// JobUser, when non-nil, runs every agent process tree as that user with no
+	// supplementary groups and no_new_privs, started directly inside its cgroup;
+	// without a cgroup fd the job is refused (ADR-0014 §1). It needs ExecHelper
+	// (absolute path of the `swapos` binary) and Binary as an absolute path.
+	JobUser    *JobUser
+	ExecHelper string
+	// JobDirs, when non-nil, gives every job its own HOME and SWAPOS_STATE_DIR
+	// (ADR-0014 §2). Set it together with JobUser.
+	JobDirs *JobDirs
+	// CheckWorkdir, when set, vets the job's working directory at every start; a
+	// failure is a permanent refusal (the job fails with the reason).
+	CheckWorkdir func(dir string) error
+
+	// Acquire, when set, hands the account's run copy to the job and returns its
+	// CLAUDE_CONFIG_DIR and a release (creds.Materializer.Acquire). The runtime
+	// holds one lease per job and calls release exactly once, when the job's whole
+	// process tree is gone (the agent has exited and its cgroup is empty, or Stop,
+	// or a kill for a restart). A restart acquires again. Nil means the picker's
+	// ConfigDir is used as is.
+	Acquire func(ctx context.Context, account string) (configDir string, release func() error, err error)
+	// OnReleaseError is told about a release that failed (the run copy is kept).
+	OnReleaseError func(jobID, account string, err error)
+
 	StopGrace   time.Duration // SIGTERM → cgroup kill; default 10s
 	KillTimeout time.Duration // wait for an empty cgroup; default 30s
 }
@@ -144,6 +167,15 @@ type Runtime struct {
 	mu       sync.Mutex
 	jobs     map[string]*jobEntry
 	sessions map[string]string // session id → job id, while a process runs
+	leases   map[string]*lease // job id → the account run copy it holds (Acquire)
+}
+
+// lease is the one hold a job has on its account's run copy.
+type lease struct {
+	account   string
+	dir       string
+	release   func() error
+	launching bool // a start is in progress: nobody else may release it
 }
 
 var _ supervisor.Runtime = (*Runtime)(nil)
@@ -165,7 +197,7 @@ func NewRuntime(cfg RuntimeConfig) *Runtime {
 	if cfg.KillTimeout == 0 {
 		cfg.KillTimeout = 30 * time.Second
 	}
-	return &Runtime{cfg: cfg, jobs: map[string]*jobEntry{}, sessions: map[string]string{}}
+	return &Runtime{cfg: cfg, jobs: map[string]*jobEntry{}, sessions: map[string]string{}, leases: map[string]*lease{}}
 }
 
 // Start launches a new session (j.Session empty) or resumes j.Session.
@@ -273,6 +305,9 @@ func (r *Runtime) Alive(j *job.Job) bool {
 		return true
 	}
 	p, err := e.cg.Populated()
+	if err == nil && !p {
+		r.maybeRelease(j.ID, nil) // orphaned tools may have been the last holders
+	}
 	return err == nil && p
 }
 
@@ -371,6 +406,7 @@ func (r *Runtime) killAndWait(ctx context.Context, jobID string) error {
 			return fmt.Errorf("claude: process of %s not reaped: %w", jobID, wctx.Err())
 		}
 	}
+	r.forceRelease(jobID) // the whole tree is gone: give the run copy back
 	return nil
 }
 
@@ -393,12 +429,22 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 	if err != nil {
 		return err
 	}
+	if c.JobUser != nil && c.JobDirs == nil {
+		// Without per-job HOME and state dirs a job user would share the daemon's.
+		return permanent(errors.New("claude: job_user is set but no per-job directories are configured"))
+	}
+	if c.CheckWorkdir != nil {
+		// Repeats the submit-time check: the directory may have changed hands since.
+		if err := c.CheckWorkdir(spec.Dir); err != nil {
+			return permanent(fmt.Errorf("working directory is not usable by the job user: %w", err))
+		}
+	}
 	account, ok := c.Accounts.Pick(ctx, j)
 	if !ok {
 		return ErrNoAccount
 	}
 	configDir := c.Accounts.ConfigDir(account)
-	if configDir == "" {
+	if configDir == "" && c.Acquire == nil {
 		return fmt.Errorf("claude: account %q has no config dir", account)
 	}
 
@@ -455,6 +501,20 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 		}
 	}()
 
+	if c.Acquire != nil {
+		dir, err := r.takeLease(ctx, j.ID, account)
+		if err != nil {
+			return err
+		}
+		configDir = dir
+		defer func() {
+			r.leaseSettled(j.ID)
+			// Nothing runs (failed launch), or the agent already exited while the
+			// launch was still marked in progress (its own release was skipped):
+			// release now if the tree is gone. A running agent keeps the lease.
+			r.maybeRelease(j.ID, nil)
+		}()
+	}
 	if err := r.links(account, configDir, spec.Dir, session, owner); err != nil {
 		return err
 	}
@@ -476,16 +536,43 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 		defer dir.Close()
 	}
 
-	p, err := c.Starter.Start(ProcSpec{
+	if c.JobUser != nil && (dir == nil || c.ExecHelper == "") {
+		if c.ExecHelper == "" {
+			return permanent(errors.New("claude: job_user is set but the swapos helper binary is unknown"))
+		}
+		return ErrNoCgroupFD
+	}
+	var home, state string
+	if c.JobDirs != nil {
+		if home, state, err = c.JobDirs.Ensure(j.ID); err != nil {
+			return err
+		}
+	}
+	env, err := r.envFor(j.ID, spec, configDir, home, state)
+	if err != nil {
+		return err
+	}
+
+	ps := ProcSpec{
 		Args:      r.argv(spec, prompt, session, newSession),
 		Dir:       spec.Dir,
-		Env:       r.env(spec, configDir),
+		Env:       env,
 		Stdout:    stdout,
 		Stderr:    stderr,
 		CgroupDir: dir,
-	})
+	}
+	if c.JobUser != nil {
+		ps.Credential, ps.ExecHelper = c.JobUser.credential(), c.ExecHelper
+	}
+	p, err := c.Starter.Start(ps)
 	if err != nil {
 		return fmt.Errorf("claude: start: %w", err)
+	}
+	if c.JobUser != nil && !p.InCgroup() {
+		// Never leave a job-user process outside its cgroup.
+		_ = p.Signal(sigkill)
+		_ = p.Wait()
+		return ErrNoCgroupFD
 	}
 	if dir != nil && !p.InCgroup() {
 		if err := cg.AddProc(p.PID()); err != nil {
@@ -506,8 +593,122 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 		fl.release()
 		r.unregister(session)
 		close(e.done)
+		r.maybeRelease(j.ID, e) // the agent is gone; its tools may not be
 	}()
 	return nil
+}
+
+// takeLease returns the account's config dir for a launch of job, acquiring the
+// run copy unless the job already holds it for this account. The lease is marked
+// as launching until leaseSettled, so no exit or probe releases it meanwhile.
+func (r *Runtime) takeLease(ctx context.Context, jobID, account string) (string, error) {
+	r.mu.Lock()
+	l := r.leases[jobID]
+	if l != nil && l.account == account {
+		l.launching = true
+		r.mu.Unlock()
+		return l.dir, nil
+	}
+	r.mu.Unlock()
+	if l != nil {
+		// The job moves to another account. The agent is not running, but tools it
+		// left behind may still hold the old copy: kill the cgroup and wait until it
+		// is empty (killAndWait then releases the old lease). If that fails the
+		// launch fails and is retried; the old copy is never released under a live
+		// process.
+		if err := r.killAndWait(ctx, jobID); err != nil {
+			return "", fmt.Errorf("claude: job %s: previous account %q is still in use: %w", jobID, l.account, err)
+		}
+		r.forceRelease(jobID) // idempotent
+	}
+	dir, release, err := r.cfg.Acquire(ctx, account)
+	if err != nil {
+		return "", err
+	}
+	if dir == "" || release == nil {
+		if release != nil {
+			_ = release()
+		}
+		return "", fmt.Errorf("claude: account %q: acquire returned no config dir", account)
+	}
+	r.mu.Lock()
+	r.leases[jobID] = &lease{account: account, dir: dir, release: release, launching: true}
+	r.mu.Unlock()
+	return dir, nil
+}
+
+func (r *Runtime) leaseSettled(jobID string) {
+	r.mu.Lock()
+	if l := r.leases[jobID]; l != nil {
+		l.launching = false
+	}
+	r.mu.Unlock()
+}
+
+// releaseLease calls l's release (which the caller has already removed from the
+// map, so it runs at most once) and reports a failure.
+func (r *Runtime) releaseLease(jobID string, l *lease) {
+	if err := l.release(); err != nil && r.cfg.OnReleaseError != nil {
+		r.cfg.OnReleaseError(jobID, l.account, err)
+	}
+}
+
+// maybeRelease releases job's lease when its process tree is gone: the agent has
+// exited (own, when given, must still be the job's current process record) and
+// its cgroup is empty. It does nothing while a launch is in progress.
+func (r *Runtime) maybeRelease(jobID string, own *jobEntry) {
+	r.mu.Lock()
+	l, e := r.leases[jobID], r.jobs[jobID]
+	skip := l == nil || l.launching || e.running() || (own != nil && e != own)
+	r.mu.Unlock()
+	if skip {
+		return
+	}
+	if e != nil && e.cg != nil {
+		if populated, err := e.cg.Populated(); err != nil || populated {
+			return // orphaned tools still run: a later Alive/Stop/kill releases
+		}
+	}
+	r.mu.Lock()
+	if r.leases[jobID] != l || l.launching || r.jobs[jobID] != e {
+		r.mu.Unlock()
+		return
+	}
+	delete(r.leases, jobID)
+	r.mu.Unlock()
+	r.releaseLease(jobID, l)
+}
+
+// Reap releases every lease whose job has no process left (the agent exited and
+// its cgroup is empty), whatever state the supervisor thinks the job is in. The
+// daemon calls it every tick: a job that became done or failed is not probed
+// again, and a Stop that failed (a tool outlived the kill) must not pin the
+// account's run copy until the daemon restarts.
+func (r *Runtime) Reap() {
+	r.mu.Lock()
+	ids := make([]string, 0, len(r.leases))
+	for id := range r.leases {
+		ids = append(ids, id)
+	}
+	r.mu.Unlock()
+	for _, id := range ids {
+		r.maybeRelease(id, nil)
+	}
+}
+
+// forceRelease releases job's lease; the caller knows the tree is gone.
+func (r *Runtime) forceRelease(jobID string) {
+	r.mu.Lock()
+	l := r.leases[jobID]
+	if l != nil && !l.launching { // a launch in progress settles its own lease
+		delete(r.leases, jobID)
+	} else {
+		l = nil
+	}
+	r.mu.Unlock()
+	if l != nil {
+		r.releaseLease(jobID, l)
+	}
 }
 
 func (r *Runtime) unregister(session string) {
@@ -542,19 +743,47 @@ func (r *Runtime) argv(s RunSpec, prompt, session string, newSession bool) []str
 	return append(a, "--", prompt)
 }
 
-func (r *Runtime) env(s RunSpec, configDir string) []string {
+// JobIDEnv names the variable that tells hooks and `swapos` calls which job they
+// run in. The daemon sets it; a job spec cannot.
+const JobIDEnv = "SWAPOS_JOB_ID"
+
+// envFor builds the agent environment. The values the daemon owns (the job id,
+// CLAUDE_CONFIG_DIR and, with per-job dirs, HOME and SWAPOS_STATE_DIR, ADR-0014 §2)
+// are removed from the base environment and the job spec first and appended last,
+// so a job spec cannot override them. With a job user the base environment must
+// be given: falling back to the daemon's own would leak it (fail closed).
+func (r *Runtime) envFor(jobID string, s RunSpec, configDir, home, state string) ([]string, error) {
 	base := r.cfg.BaseEnv
 	if base == nil {
+		if r.cfg.JobUser != nil {
+			return nil, permanent(errors.New("claude: job_user is set but no base environment is configured"))
+		}
 		base = os.Environ()
 	}
-	env := make([]string, 0, len(base)+len(s.ExtraEnv)+1)
-	for _, kv := range base {
-		if !strings.HasPrefix(kv, "CLAUDE_CONFIG_DIR=") {
+	owned := map[string]bool{JobIDEnv: true, "CLAUDE_CONFIG_DIR": true}
+	if home != "" {
+		owned["HOME"], owned["SWAPOS_STATE_DIR"] = true, true
+	}
+	// The daemon's own values (in the base environment) that a job spec must not
+	// replace: where the hooks talk to, and the context-guard thresholds.
+	daemonOnly := map[string]bool{
+		"SWAPOS_SOCKET": true, "SWAPOS_STATE_DIR": true, "SWAPOS_CONTEXT_SOFT": true, "SWAPOS_CONTEXT_HARD": true,
+	}
+	env := make([]string, 0, len(base)+len(s.ExtraEnv)+4)
+	for i, list := range [][]string{base, s.ExtraEnv} {
+		for _, kv := range list {
+			k, _, _ := strings.Cut(kv, "=")
+			if owned[k] || (i == 1 && daemonOnly[k]) {
+				continue
+			}
 			env = append(env, kv)
 		}
 	}
-	env = append(env, s.ExtraEnv...)
-	return append(env, "CLAUDE_CONFIG_DIR="+configDir)
+	env = append(env, JobIDEnv+"="+jobID)
+	if home != "" {
+		env = append(env, "HOME="+home, "SWAPOS_STATE_DIR="+state)
+	}
+	return append(env, "CLAUDE_CONFIG_DIR="+configDir), nil
 }
 
 func (r *Runtime) openLogs(jobID string) (stdout, stderr *os.File, err error) {

@@ -42,6 +42,7 @@ const (
 // accountPool is the pool and what runs beside it.
 type accountPool struct {
 	pool   *pool.Pool
+	mat    *creds.Materializer
 	poller *usage.Poller
 	// audit logs the operator calls on the account routes.
 	audit *audit.AccountLog
@@ -64,6 +65,11 @@ func newAccountPool(ctx context.Context, cfg *Config, store *job.Store, log *slo
 		Source:       &creds.FileSource{Dir: cfg.CredentialsDir},
 		RequireTmpfs: cfg.RequireTmpfs,
 	}
+	// A run copy left by an earlier daemon (crash, kill, a release that failed) may
+	// still belong to the job user, which the new daemon's Prepare would refuse as
+	// insecure: adopt and remove such copies before the pool starts.
+	sweepLeftoverRunCopies(ctx, mat, cfg, cfgJobUID(cfg), jobCgroupsPopulated, log)
+
 	// The usage poller reads each token from the account's config dir and must
 	// not create dirs itself, so every account is materialized here when its
 	// config dir has no login yet (an existing but empty dir does not count),
@@ -121,7 +127,7 @@ func newAccountPool(ctx context.Context, cfg *Config, store *job.Store, log *slo
 		alog.Close()
 		return nil, err
 	}
-	ap := &accountPool{pool: p, poller: poller, audit: alog, refreshDone: make(chan struct{})}
+	ap := &accountPool{pool: p, mat: mat, poller: poller, audit: alog, refreshDone: make(chan struct{})}
 	go func() {
 		defer close(ap.refreshDone)
 		p.RunTokenRefresh(ctx)

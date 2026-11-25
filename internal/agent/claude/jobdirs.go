@@ -1,0 +1,154 @@
+package claude
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"sort"
+)
+
+// JobDirs manages the per-job HOME and state directories (ADR-0014 §2):
+// <HomeRoot>/<job-id> and <StateRoot>/<job-id>, mode 0700, owned by the job user.
+//
+// The two roots are owned by the daemon and not writable by the job user, but
+// everything below <root>/<job-id> is job-controlled. All operations therefore
+// go through os.Root (openat-style, never following a symlink out of the root):
+// the entry is created root-owned, chowned by handle, and removed recursively
+// without following links.
+type JobDirs struct {
+	HomeRoot  string
+	StateRoot string
+	UID, GID  int
+}
+
+// Ensure creates the job's HOME and state directories if they are missing and
+// returns their paths. It is idempotent: a restarted job keeps its HOME until it
+// reaches a terminal state.
+func (d *JobDirs) Ensure(jobID string) (home, state string, err error) {
+	if err := checkID("job id", jobID); err != nil {
+		return "", "", err
+	}
+	if err := d.ensureIn(d.HomeRoot, jobID); err != nil {
+		return "", "", fmt.Errorf("claude: job home: %w", err)
+	}
+	if err := d.ensureIn(d.StateRoot, jobID); err != nil {
+		return "", "", fmt.Errorf("claude: job state dir: %w", err)
+	}
+	return d.HomeRoot + "/" + jobID, d.StateRoot + "/" + jobID, nil
+}
+
+func (d *JobDirs) ensureIn(rootPath, id string) error {
+	root, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	fi, err := root.Lstat(id)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return err
+	case !fi.IsDir():
+		// Not something this daemon made (the root is not job-writable): replace it.
+		if err := root.RemoveAll(id); err != nil {
+			return err
+		}
+	}
+	if err := root.Mkdir(id, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	// The directory is root-owned and 0700 until here, so nobody else could enter
+	// it. Chown by handle-relative name; Lchown never follows a final symlink.
+	return root.Lchown(id, d.UID, d.GID)
+}
+
+// Remove deletes the job's HOME and state directories. Symlinks inside them are
+// removed, never followed.
+func (d *JobDirs) Remove(jobID string) error {
+	if err := checkID("job id", jobID); err != nil {
+		return err
+	}
+	return errors.Join(removeIn(d.HomeRoot, jobID), removeIn(d.StateRoot, jobID))
+}
+
+func removeIn(rootPath, id string) error {
+	root, err := os.OpenRoot(rootPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := root.RemoveAll(id); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove %s/%s: %w", rootPath, id, err)
+	}
+	return nil
+}
+
+// IDs lists the job ids that have a directory under either root.
+func (d *JobDirs) IDs() ([]string, error) {
+	seen := map[string]bool{}
+	for _, p := range []string{d.HomeRoot, d.StateRoot} {
+		ents, err := os.ReadDir(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range ents {
+			seen[e.Name()] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for id := range seen {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// SweepHooks let the caller act around the removal of one job's directories:
+// Before runs while they still exist (it may run again after a failed removal),
+// Removed after both are gone.
+type SweepHooks struct {
+	Before  func(jobID string)
+	Removed func(jobID string)
+}
+
+// Sweep removes the directories of every job for which keep returns false:
+// finished jobs and leftovers of jobs the store does not know. It returns the
+// ids it removed. A name that is not a valid job id is left alone.
+func (d *JobDirs) Sweep(keep func(jobID string) bool, hooks ...SweepHooks) ([]string, error) {
+	var h SweepHooks
+	if len(hooks) > 0 {
+		h = hooks[0]
+	}
+	ids, err := d.IDs()
+	if err != nil {
+		return nil, err
+	}
+	var (
+		removed []string
+		errs    []error
+	)
+	for _, id := range ids {
+		if checkID("job id", id) != nil || keep(id) {
+			continue
+		}
+		if h.Before != nil {
+			h.Before(id)
+		}
+		if err := d.Remove(id); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if h.Removed != nil {
+			h.Removed(id)
+		}
+		removed = append(removed, id)
+	}
+	return removed, errors.Join(errs...)
+}

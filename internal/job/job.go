@@ -27,10 +27,10 @@ const (
 )
 
 var transitions = map[State][]State{
-	Queued:         {Running, Cancelled, Paused},
+	Queued:         {Running, Failed, Cancelled, Paused}, // Failed: refused at start for a permanent reason
 	Running:        {SuspendedLimit, Stalled, Overrun, Done, Failed, Cancelled, Paused},
 	SuspendedLimit: {WaitingReset, Running, Cancelled},
-	WaitingReset:   {Running, Cancelled},
+	WaitingReset:   {Running, Failed, Cancelled},
 	Stalled:        {Running, SuspendedLimit, Failed, Cancelled, Paused},
 	Overrun:        {Running, SuspendedLimit, Stalled, Done, Failed, Cancelled, Paused},
 	Paused:         {Queued, Cancelled},

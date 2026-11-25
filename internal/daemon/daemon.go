@@ -49,6 +49,16 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	iso, err := cfg.prepareJobIsolation()
+	if err != nil {
+		return err
+	}
+	if iso == nil {
+		log.Warn(NoIsolationWarning, "uid", os.Geteuid())
+	} else {
+		log.Info("jobs run as the job user", "user", iso.User.Name, "uid", iso.User.UID, "gid", iso.User.GID,
+			"home_root", cfg.JobHomeRoot, "state_root", cfg.JobStateDir)
+	}
 	auditDir := filepath.Join(cfg.StateDir, "audit")
 	for _, d := range []string{cfg.StateDir, cfg.SessionStore, cfg.LogsDir, auditDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
@@ -63,18 +73,25 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 
 	// A broken audit log must not stop the daemon: without it /v1/audit answers
 	// 501 and the hooks write their fallback file instead.
-	var apiOpts []api.Option
+	var (
+		apiOpts   []api.Option
+		auditSink func(audit.Record) error // nil when the audit log is off
+	)
 	if alog, err := audit.Open(auditDir); err != nil {
 		log.Error("audit log disabled", "error", err)
 	} else {
 		defer alog.Close()
 		apiOpts = append(apiOpts, api.WithAudit(alog))
+		auditSink = alog.Append
 	}
 
 	var cgroups claude.CgroupFactory = claude.NoopCgroups{}
 	if root := cfg.ResolveCgroupRoot(); root != "" {
 		cgroups = claude.ManagerCgroups{M: &cgroup.Manager{Root: root}}
 		log.Info("cgroups enabled", "root", root)
+	} else if iso != nil {
+		log.Error("job_user is set but cgroups are disabled: every job will be refused " +
+			"(jobs run as the job user only inside their own cgroup; set cgroup_root or fix /sys/fs/cgroup/swapos)")
 	} else {
 		log.Warn("cgroups disabled: restarts cannot kill orphaned tools")
 	}
@@ -99,7 +116,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 		log.Warn("no account configured: queued jobs wait until one is set in the config")
 	}
 
-	rt := claude.NewRuntime(claude.RuntimeConfig{
+	rcfg := claude.RuntimeConfig{
 		Binary: cfg.ClaudeBinary,
 		Specs: func(id string) (claude.RunSpec, error) {
 			rs, err := store.Spec(context.Background(), id)
@@ -115,14 +132,78 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 		BaseEnv:     baseEnv(cfg),
 		Settings:    settings,
 		HandoffFile: func(session string) (string, error) { return ctxguard.HandoffPath(cfg.StateDir, session) },
-	})
+	}
+	jobUID := -1 // jobs share the daemon's uid
+	if iso != nil {
+		jobUID = int(iso.User.UID)
+	}
+	if ap != nil {
+		// Every launch holds the account's run copy (and, with a job user, hands it
+		// to the job uid) until its process tree is gone; the last release syncs the
+		// credentials back and deletes the copy.
+		mat := ap.mat
+		rcfg.Acquire = func(ctx context.Context, account string) (string, func() error, error) {
+			return mat.Acquire(ctx, account, jobUID)
+		}
+		rcfg.OnReleaseError = func(id, account string, err error) {
+			log.Error("release of the account run copy failed; the copy is kept", "job", id, "account", account, "error", err)
+		}
+		iw := &insecureWatcher{src: mat, log: log}
+		insCtx, stopIns := context.WithCancel(ctx)
+		defer stopIns()
+		go iw.run(insCtx, cfg.Tick)
+	}
+	if iso != nil {
+		if ap == nil {
+			return errors.New("config: job_user needs the account pool (accounts_file): a static `account:` " +
+				"config dir cannot be handed to the job user safely")
+		}
+		locks := filepath.Join(cfg.StateDir, "locks")
+		if err := ensureLockDir(cfg.StateDir, iso.User.UID, iso.User.GID); err != nil {
+			return err
+		}
+		rcfg.ConfigRoot, rcfg.JobUID, rcfg.LockDir = ap.mat.OpenConfigRoot, &jobUID, locks
+		rcfg.Binary, rcfg.JobUser, rcfg.ExecHelper, rcfg.JobDirs = iso.Claude, iso.User, iso.Swapos, iso.Dirs
+		checkDir := workdirChecker(iso.User.UID, log)
+		rcfg.CheckWorkdir = checkDir
+		apiOpts = append(apiOpts, api.WithSubmitValidator(func(_ context.Context, sp job.RunSpec) error {
+			return checkDir(sp.Dir)
+		}))
+		imp, err := newFallbackImporter(cfg.JobStateDir, filepath.Join(cfg.StateDir, "audit-imported"), auditSink, log)
+		if err != nil {
+			return fmt.Errorf("audit import markers: %w", err)
+		}
+		sweepCtx, stopSweep := context.WithCancel(ctx)
+		defer stopSweep()
+		go jobDirSweeper(sweepCtx, cfg.Tick, iso.Dirs, store, imp, log)
+	}
+	rt := claude.NewRuntime(rcfg)
+	if rcfg.Acquire != nil {
+		// Give run copies back as soon as their job's tree is gone, independent of
+		// what the supervisor still does with the job (finished jobs are not probed).
+		reapCtx, stopReap := context.WithCancel(ctx)
+		defer stopReap()
+		go func() {
+			t := time.NewTicker(cfg.Tick)
+			defer t.Stop()
+			for {
+				select {
+				case <-reapCtx.Done():
+					return
+				case <-t.C:
+					rt.Reap()
+				}
+			}
+		}()
+	}
 	probe := &exitProbe{
 		Probe: claude.NewProbe(claude.ProbeConfig{
 			Locate:      rt.Transcript,
 			Alive:       func(j *job.Job) (bool, error) { return rt.Alive(j), nil },
 			Stats:       rt.Stats,
 			Windows:     cfg.ContextWindows,
-			HandoffFile: func(session string) (string, error) { return ctxguard.HandoffPath(cfg.StateDir, session) },
+			StoreRoot:   cfg.SessionStore, // transcripts are opened below it, never by path
+			OpenHandoff: rt.OpenHandoff,   // per-job state dir with job_user, else <state_dir>/handoff
 			Clock:       clock.Real{},
 		}),
 		rt:  rt,
@@ -276,34 +357,6 @@ func (c *Config) supervisorConfig() supervisor.Config {
 		sc.HandoffGrace = c.HandoffGrace
 	}
 	return sc
-}
-
-// baseEnv is the environment of every agent process: the daemon's own, plus the
-// state dir and socket so the hooks and the agent's `swapos` calls talk to this
-// daemon, plus the context thresholds when configured (the context-guard hook
-// reads them from the environment).
-func baseEnv(c *Config) []string {
-	drop := map[string]bool{"SWAPOS_STATE_DIR": true, "SWAPOS_SOCKET": true}
-	if c.ContextSoft > 0 {
-		drop["SWAPOS_CONTEXT_SOFT"] = true
-	}
-	if c.ContextHard > 0 {
-		drop["SWAPOS_CONTEXT_HARD"] = true
-	}
-	var env []string
-	for _, kv := range os.Environ() {
-		if k, _, _ := strings.Cut(kv, "="); !drop[k] {
-			env = append(env, kv)
-		}
-	}
-	env = append(env, "SWAPOS_STATE_DIR="+c.StateDir, "SWAPOS_SOCKET="+c.Socket)
-	if c.ContextSoft > 0 {
-		env = append(env, fmt.Sprintf("SWAPOS_CONTEXT_SOFT=%g", c.ContextSoft))
-	}
-	if c.ContextHard > 0 {
-		env = append(env, fmt.Sprintf("SWAPOS_CONTEXT_HARD=%g", c.ContextHard))
-	}
-	return env
 }
 
 func toClaudeSpec(rs job.RunSpec) claude.RunSpec {

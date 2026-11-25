@@ -3,8 +3,10 @@ package claude
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 
 	"github.com/swapos-dev/swapos/internal/cgroup"
@@ -67,6 +69,13 @@ type ProcSpec struct {
 	Stdout    *os.File
 	Stderr    *os.File
 	CgroupDir *os.File // start directly inside this cgroup when non-nil
+
+	// Credential, when non-nil, starts the process as that uid/gid with no
+	// supplementary groups and no_new_privs, through the re-exec helper
+	// `<ExecHelper> __exec -- <Args>` (ADR-0014 §1). It requires CgroupDir and
+	// never falls back to a start outside the cgroup. Args[0] must be absolute.
+	Credential *syscall.Credential
+	ExecHelper string
 }
 
 // Process is a started process.
@@ -101,10 +110,15 @@ func (p *execProc) Signal(s os.Signal) error { return p.cmd.Process.Signal(s) }
 func (p *execProc) InCgroup() bool           { return p.inCgroup }
 
 func newCmd(s ProcSpec, withCgroup bool) *exec.Cmd {
-	cmd := exec.Command(s.Args[0], s.Args[1:]...)
+	var cmd *exec.Cmd
+	if s.Credential != nil {
+		cmd = exec.Command(s.ExecHelper, append([]string{ExecHelperCommand, "--"}, s.Args...)...)
+	} else {
+		cmd = exec.Command(s.Args[0], s.Args[1:]...)
+	}
 	cmd.Dir, cmd.Env = s.Dir, s.Env
 	cmd.Stdout, cmd.Stderr = s.Stdout, s.Stderr
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Credential: s.Credential}
 	if withCgroup {
 		cmd.SysProcAttr.UseCgroupFD = true
 		cmd.SysProcAttr.CgroupFD = int(s.CgroupDir.Fd())
@@ -116,6 +130,20 @@ func newCmd(s ProcSpec, withCgroup bool) *exec.Cmd {
 func (ExecStarter) Start(s ProcSpec) (Process, error) {
 	if len(s.Args) == 0 {
 		return nil, errors.New("claude: empty argv")
+	}
+	if s.Credential != nil {
+		// A job user never runs outside its cgroup: no fallback (ADR-0014 §1).
+		if s.CgroupDir == nil || !filepath.IsAbs(s.ExecHelper) || !filepath.IsAbs(s.Args[0]) {
+			return nil, ErrNoCgroupFD
+		}
+		cmd := newCmd(s, true)
+		if err := cmd.Start(); err != nil {
+			if cgroupFDUnsupported(err) {
+				return nil, fmt.Errorf("%w: %v", ErrNoCgroupFD, err)
+			}
+			return nil, err
+		}
+		return &execProc{cmd: cmd, inCgroup: true}, nil
 	}
 	if s.CgroupDir != nil {
 		cmd := newCmd(s, true)

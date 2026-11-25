@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"unicode/utf8"
 
@@ -33,7 +34,7 @@ const briefHeader = "You are continuing a task in a fresh session (SwapOS contex
 
 // buildBrief returns the first prompt of the new session.
 func (r *Runtime) buildBrief(ctx context.Context, j *job.Job, old, transcript string) (string, error) {
-	text := r.agentHandoff(old)
+	text := r.agentHandoff(j.ID, old)
 	if text == "" {
 		var err error
 		if text, err = BuildHandoff(transcript); err != nil {
@@ -49,15 +50,30 @@ func (r *Runtime) buildBrief(ctx context.Context, j *job.Job, old, transcript st
 }
 
 // agentHandoff reads the handoff file the agent wrote, or "" if there is none.
-func (r *Runtime) agentHandoff(session string) string {
-	if r.cfg.HandoffFile == nil {
+// The file is job-written, so it is opened without following a final symlink and
+// without blocking on a FIFO, must be a regular file, and is read size-capped. With
+// per-job state dirs (job_user) it is looked up below <state root>/<job-id>.
+func (r *Runtime) agentHandoff(jobID, session string) string {
+	var (
+		f   *os.File
+		err error
+	)
+	switch {
+	case r.cfg.JobDirs != nil:
+		rel, rerr := jobHandoffRel(jobID, session)
+		if rerr != nil {
+			return ""
+		}
+		f, err = openUntrustedIn(r.cfg.JobDirs.StateRoot, rel)
+	case r.cfg.HandoffFile != nil:
+		path, perr := r.cfg.HandoffFile(session)
+		if perr != nil || path == "" {
+			return ""
+		}
+		f, _, err = openUntrusted(path)
+	default:
 		return ""
 	}
-	path, err := r.cfg.HandoffFile(session)
-	if err != nil || path == "" {
-		return ""
-	}
-	f, _, err := openUntrusted(path) // job-written: no FIFO, symlink or device
 	if err != nil {
 		return ""
 	}

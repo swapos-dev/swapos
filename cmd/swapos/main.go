@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 
 	"github.com/swapos-dev/swapos/internal/version"
 )
@@ -35,7 +36,9 @@ func init() {
 func usage() {
 	names := make([]string, 0, len(commands))
 	for n := range commands {
-		names = append(names, n)
+		if !strings.HasPrefix(n, "__") { // internal helpers (swaposd re-exec) stay hidden
+			names = append(names, n)
+		}
 	}
 	sort.Strings(names)
 	fmt.Fprintln(os.Stderr, "usage: swapos <command> [args]\n\ncommands:")

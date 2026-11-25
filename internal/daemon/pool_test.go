@@ -117,8 +117,13 @@ func TestPoolModeRunsJobOnPoolAccount(t *testing.T) {
 	if err != nil || !strings.Contains(string(args), "--session-id") {
 		t.Fatalf("claude args: %q, %v", args, err)
 	}
-	if _, err := os.Stat(filepath.Join(runDir, "main", "config", ".credentials.json")); err != nil {
-		t.Fatalf("config dir was not materialised: %v", err)
+	// The job held the run copy (Acquire) and gave it back when its process tree
+	// was gone: synced to the source and deleted, not left behind.
+	if _, err := os.Stat(filepath.Join(runDir, "main", "config")); !os.IsNotExist(err) {
+		t.Fatalf("run copy still there after the job ended: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(credDir, "main", ".credentials.json")); err != nil {
+		t.Fatalf("credential source lost its login: %v", err)
 	}
 	if !strings.Contains(r.logs.String(), "account pool enabled") {
 		t.Errorf("no pool log line\n%s", r.logs)
