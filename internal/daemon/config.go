@@ -114,6 +114,9 @@ type Config struct {
 	ContextHard  float64       `yaml:"context_hard"`
 	HandoffGrace time.Duration `yaml:"handoff_grace"`
 
+	// MaxReconcileRestarts caps daemon-restart restarts without progress; 0 = 5.
+	MaxReconcileRestarts int `yaml:"max_reconcile_restarts"`
+
 	ContextWindows map[string]int64 `yaml:"context_windows"`
 	Hooks          Hooks            `yaml:"hooks"`
 }

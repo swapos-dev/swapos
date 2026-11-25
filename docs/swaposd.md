@@ -39,6 +39,7 @@ All keys are optional. Durations are Go durations (`30s`, `10m`). Unknown keys a
 | `usage.header_probe` | `false` | also send a 1-token request to read the rate-limit headers; **spends quota** |
 | `usage.header_probe_model` | `claude-haiku-5-5` | the model of that request |
 | `stall_after`, `tool_timeout`, `max_runtime`, `reset_margin`, `handoff_grace` | `0` = supervisor default (10m, 30m, 4h, 2m, 10m) | timers of ADR-0006 |
+| `max_reconcile_restarts` | `0` = 5 | restarts by reconcile (daemon restart or reboot) without progress in between before the job fails as a crash loop; they do not count toward `MaxRestarts` |
 | `context_soft`, `context_hard` | `0` = default (0.70, 0.90) | fractions of the model window (`docs/context-guard.md`); also exported to the hooks as `SWAPOS_CONTEXT_SOFT` / `SWAPOS_CONTEXT_HARD` |
 | `context_windows` | none | map of exact model id to window in tokens |
 | `hooks.delivery` | `flag` | how the hooks reach Claude Code: `flag` = `claude --settings` per job; `managed` = a root-owned managed settings file (ADR-0010). See "Hooks installed for jobs". The image sets `managed`. |
@@ -114,7 +115,8 @@ socket, then tick every `tick`.
   `claude --resume` runs. Without cgroups an orphaned agent from the previous daemon is **not**
   killed (the session lock is released when the old daemon dies), so it can keep running beside
   the resumed one. Keep cgroups enabled on any host where the daemon can be restarted while jobs
-  run.
+  run. These reconcile restarts do not count toward `MaxRestarts`; after
+  `max_reconcile_restarts` of them without progress in between the job fails as a crash loop.
 - A tick error is logged and never fatal; a panic in a tick is logged and recovered. With no
   account configured (or, in pool mode, none eligible), queued jobs stay queued and the daemon
   logs one warning at most every 10 minutes; in pool mode it adds the time an account is

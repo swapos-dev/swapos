@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS jobs (
 	nudged_at         INTEGER NOT NULL DEFAULT 0,
 	reset_at          INTEGER NOT NULL DEFAULT 0,
 	probed_at         INTEGER NOT NULL DEFAULT 0,
-	expected_notified INTEGER NOT NULL DEFAULT 0
+	expected_notified INTEGER NOT NULL DEFAULT 0,
+	reconcile_restarts INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
 CREATE INDEX IF NOT EXISTS jobs_parent ON jobs(parent_id);
@@ -71,7 +72,47 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
+	if err := addMissingColumns(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
 	return &Store{db: db}, nil
+}
+
+// addedColumns are jobs columns that older databases do not have. Each is added
+// with ALTER TABLE when missing, so opening is idempotent.
+var addedColumns = []struct{ name, def string }{
+	{"reconcile_restarts", "INTEGER NOT NULL DEFAULT 0"},
+}
+
+func addMissingColumns(db *sql.DB) error {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info('jobs')`)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			rows.Close()
+			return err
+		}
+		have[n] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, c := range addedColumns {
+		if have[c.name] {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE jobs ADD COLUMN ` + c.name + ` ` + c.def); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close closes the database.
@@ -100,13 +141,13 @@ func b2i(b bool) int {
 
 const cols = `id, parent_id, project, session, account, state, reason, created_at, started_at,
 	finished_at, last_progress, expected_ns, max_runtime_ns, stall_after_ns, restarts, nudges,
-	nudged_at, reset_at, probed_at, expected_notified`
+	nudged_at, reset_at, probed_at, expected_notified, reconcile_restarts`
 
 func args(j *Job) []any {
 	return []any{j.ID, j.ParentID, j.Project, j.Session, j.Account, string(j.State), j.Reason,
 		ns(j.CreatedAt), ns(j.StartedAt), ns(j.FinishedAt), ns(j.LastProgress),
 		int64(j.ExpectedDuration), int64(j.MaxRuntime), int64(j.StallAfter),
-		j.Restarts, j.Nudges, ns(j.NudgedAt), ns(j.ResetAt), ns(j.ProbedAt), b2i(j.ExpectedNotified)}
+		j.Restarts, j.Nudges, ns(j.NudgedAt), ns(j.ResetAt), ns(j.ProbedAt), b2i(j.ExpectedNotified), j.ReconcileRestarts}
 }
 
 // Save inserts or replaces j and appends events, atomically.
@@ -123,7 +164,7 @@ func (s *Store) Save(ctx context.Context, j *Job, events ...Event) error {
 }
 
 func saveTx(ctx context.Context, tx *sql.Tx, j *Job, events []Event) error {
-	ph := strings.TrimSuffix(strings.Repeat("?,", 20), ",")
+	ph := strings.TrimSuffix(strings.Repeat("?,", 21), ",")
 	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO jobs (`+cols+`) VALUES (`+ph+`)`, args(j)...); err != nil {
 		return err
 	}
@@ -165,7 +206,7 @@ func scanJob(r scanner) (*Job, error) {
 	var notified int
 	err := r.Scan(&j.ID, &j.ParentID, &j.Project, &j.Session, &j.Account, &state, &j.Reason,
 		&created, &started, &finished, &progress, &expected, &maxRun, &stall,
-		&j.Restarts, &j.Nudges, &nudged, &reset, &probed, &notified)
+		&j.Restarts, &j.Nudges, &nudged, &reset, &probed, &notified, &j.ReconcileRestarts)
 	if err != nil {
 		return nil, err
 	}

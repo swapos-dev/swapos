@@ -68,7 +68,7 @@ func (s *Supervisor) Retry(ctx context.Context, id string) error {
 	if j.State != job.Failed && j.State != job.Cancelled {
 		return fmt.Errorf("%w: job %s is %s, only failed or cancelled jobs can be retried", ErrInvalidState, id, j.State)
 	}
-	j.Restarts, j.Nudges = 0, 0
+	j.Restarts, j.Nudges, j.ReconcileRestarts = 0, 0, 0
 	j.NudgedAt, j.ResetAt, j.ProbedAt = time.Time{}, time.Time{}, time.Time{}
 	j.StartedAt, j.LastProgress = time.Time{}, time.Time{}
 	j.ExpectedNotified = false

@@ -74,7 +74,10 @@ type Config struct {
 	ResetMargin time.Duration
 	ProbeEvery  time.Duration
 	MaxRestarts int
-	MaxRunning  int // global cap on active jobs; 0 = unlimited
+	// MaxReconcileRestarts caps restarts by Reconcile without progress in between;
+	// 0 = default.
+	MaxReconcileRestarts int
+	MaxRunning           int // global cap on active jobs; 0 = unlimited
 
 	// Context guard (ARCHITECTURE §6.4). Fractions of the model window; zero
 	// values get the defaults in New.
@@ -92,6 +95,8 @@ func DefaultConfig() Config {
 		ResetMargin: 2 * time.Minute,
 		ProbeEvery:  5 * time.Minute,
 		MaxRestarts: 3,
+
+		MaxReconcileRestarts: 5,
 
 		ContextSoft:  0.70,
 		ContextHard:  0.90,
@@ -112,6 +117,9 @@ type Supervisor struct {
 // New returns a supervisor.
 func New(cfg Config, s *job.Store, c clock.Clock, p Probe, rt Runtime, n Notifier) *Supervisor {
 	d := DefaultConfig()
+	if cfg.MaxReconcileRestarts <= 0 {
+		cfg.MaxReconcileRestarts = d.MaxReconcileRestarts
+	}
 	if cfg.ContextSoft <= 0 {
 		cfg.ContextSoft = d.ContextSoft
 	}
@@ -199,6 +207,15 @@ func (s *Supervisor) Reconcile(ctx context.Context) error {
 		if obs.ProcessAlive {
 			continue
 		}
+		if j.ReconcileRestarts >= s.cfg.MaxReconcileRestarts {
+			if err := s.rt.Stop(ctx, j); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			errs = append(errs, s.move(ctx, j, job.Failed,
+				fmt.Sprintf("crash loop: no progress across %d daemon restarts", j.ReconcileRestarts)))
+			continue
+		}
 		errs = append(errs, s.restart(ctx, j, "reconcile: process gone after daemon restart", job.EvReconciled))
 	}
 	return errors.Join(errs...)
@@ -277,6 +294,7 @@ func (s *Supervisor) tickActive(ctx context.Context, j *job.Job) error {
 	}
 	if obs.LastProgress.After(j.LastProgress) {
 		j.LastProgress = obs.LastProgress
+		j.ReconcileRestarts = 0
 	}
 
 	if obs.LimitHit {
@@ -451,9 +469,16 @@ func (s *Supervisor) restart(ctx context.Context, j *job.Job, reason, kind strin
 		return err
 	}
 	now := s.clock.Now()
-	j.Restarts++
+	var detail string
+	if kind == job.EvReconciled {
+		j.ReconcileRestarts++
+		detail = fmt.Sprintf("reconcile restart %d: %s", j.ReconcileRestarts, reason)
+	} else {
+		j.Restarts++
+		detail = fmt.Sprintf("restart %d: %s", j.Restarts, reason)
+	}
 	j.LastProgress = now
-	e := job.Event{JobID: j.ID, At: now, Kind: kind, Detail: fmt.Sprintf("restart %d: %s", j.Restarts, reason)}
+	e := job.Event{JobID: j.ID, At: now, Kind: kind, Detail: detail}
 	if j.State == job.Running {
 		if err := s.store.Save(ctx, j, e); err != nil {
 			return err

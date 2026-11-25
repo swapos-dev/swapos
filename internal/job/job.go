@@ -76,12 +76,15 @@ type Job struct {
 	MaxRuntime       time.Duration // 0 = supervisor default
 	StallAfter       time.Duration // 0 = supervisor default
 
-	Restarts         int
-	Nudges           int
-	NudgedAt         time.Time
-	ResetAt          time.Time // when the account limit resets (waiting_reset)
-	ProbedAt         time.Time // last early-resume probe while waiting
-	ExpectedNotified bool      // parent already told about 1.5× expected
+	Restarts int
+	// ReconcileRestarts counts restarts done by Reconcile since the job last made
+	// progress; they do not count toward Restarts or MaxRestarts.
+	ReconcileRestarts int
+	Nudges            int
+	NudgedAt          time.Time
+	ResetAt           time.Time // when the account limit resets (waiting_reset)
+	ProbedAt          time.Time // last early-resume probe while waiting
+	ExpectedNotified  bool      // parent already told about 1.5× expected
 }
 
 // Event is an entry in a job's timeline.
@@ -122,6 +125,7 @@ func (j *Job) Transition(to State, reason string, now time.Time) (Event, error) 
 	}
 	if to.Terminal() {
 		j.FinishedAt = now
+		j.ReconcileRestarts = 0
 	} else if from.Terminal() {
 		j.FinishedAt = time.Time{} // retried
 	}

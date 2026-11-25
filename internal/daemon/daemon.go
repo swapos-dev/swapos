@@ -263,6 +263,9 @@ func (c *Config) supervisorConfig() supervisor.Config {
 	if c.ResetMargin > 0 {
 		sc.ResetMargin = c.ResetMargin
 	}
+	if c.MaxReconcileRestarts > 0 {
+		sc.MaxReconcileRestarts = c.MaxReconcileRestarts
+	}
 	if c.ContextSoft > 0 {
 		sc.ContextSoft = c.ContextSoft
 	}
