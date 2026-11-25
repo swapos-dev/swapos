@@ -9,9 +9,37 @@ respawn_max=0
 
 depend() {
 	need localmount
-	after net docker swapos-bootinfo
+	after net docker
 }
 
+# Per-job cgroups (internal/cgroup): swaposd creates one child group per job under
+# /sys/fs/cgroup/swapos and enables cpu, memory, io and pids there itself. That only
+# works if (a) the directory exists, (b) the controllers are delegated down from the
+# root, and (c) no process sits in swapos (cgroup v2 "no internal processes").
+# OpenRC (rc_cgroup_mode=unified) runs this service in its own /sys/fs/cgroup/swaposd,
+# a sibling of swapos, so swapos stays empty. Never block the daemon: log and go on.
 start_pre() {
 	checkpath --file --mode 0640 /var/log/swaposd.log
+	swapos_cgroup_setup || ewarn "swapos cgroup setup incomplete; jobs may run without cgroups"
+	return 0
+}
+
+swapos_cgroup_setup() {
+	root=/sys/fs/cgroup
+	dir=$root/swapos
+	[ -r "$root/cgroup.controllers" ] || { ewarn "no cgroup v2 at $root"; return 1; }
+	[ -d "$dir" ] || mkdir "$dir" || { ewarn "cannot create $dir"; return 1; }
+	avail=$(cat "$root/cgroup.controllers")
+	rc=0
+	for c in cpu memory io pids; do
+		case " $avail " in
+		*" $c "*) ;;
+		*) ewarn "cgroup controller $c not offered by the kernel"; continue ;;
+		esac
+		echo "+$c" > "$root/cgroup.subtree_control" 2> /dev/null \
+			|| { ewarn "cannot enable $c in $root"; rc=1; continue; }
+		echo "+$c" > "$dir/cgroup.subtree_control" 2> /dev/null \
+			|| { ewarn "cannot enable $c in $dir"; rc=1; }
+	done
+	return "$rc"
 }

@@ -5,7 +5,7 @@ description="Print SwapOS boot facts to the console"
 
 depend() {
 	need localmount
-	before swaposd
+	after swaposd
 }
 
 start() {
@@ -15,12 +15,16 @@ start() {
 	# mode, owner and group of the managed settings file and its directory (ADR-0010)
 	ms=$(stat -c '%a %u:%g' /etc/claude-code/managed-settings.json 2>/dev/null || echo missing)
 	msdir=$(stat -c '%a %u:%g' /etc/claude-code 2>/dev/null || echo missing)
+	# Controllers delegated to jobs, read after swaposd (and its start_pre) ran.
+	sc=$(tr ' ' ',' < /sys/fs/cgroup/swapos/cgroup.subtree_control 2>/dev/null)
+	if [ -n "$sc" ]; then swcg="ok controllers=$sc"; else swcg="missing"; fi
 	{
 		echo "swapos-boot: managed-settings=$ms"
 		echo "swapos-boot: managed-settings-dir=$msdir"
 		echo "swapos-boot: rootopts=$rootopts"
 		echo "swapos-boot: data=$data"
 		echo "swapos-boot: cgroup=$cg"
+		echo "swapos-boot: swapos-cgroup=$swcg"
 	} > /dev/console
 	return 0
 }

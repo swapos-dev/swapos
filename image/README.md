@@ -64,8 +64,25 @@ The build renders the file with `swaposd --print-managed-settings` and checks it
 
 `swaposd` runs under `supervise-daemon` through `/usr/libexec/swaposd-run`, which
 appends its JSON log to `/var/log/swaposd.log` and to `/dev/console`.
-`swapos-bootinfo` prints root mount options, the data volume source and the
-cgroup filesystem type to the console at boot.
+`swapos-bootinfo` prints root mount options, the data volume source, the
+cgroup filesystem type and the `swapos-cgroup` line to the console at boot. It runs
+after `swaposd`.
+
+### cgroup layout
+
+```
+/sys/fs/cgroup                 cgroup.subtree_control: cpu memory io pids
+├── swaposd/                   OpenRC's own group for the service (rc_cgroup_mode=unified); holds swaposd
+└── swapos/                    created by swaposd's start_pre; no processes; subtree_control: cpu memory io pids
+    └── <job>/                 one group per job, made by swaposd (internal/cgroup); limits applied here
+```
+
+`swaposd` resolves `cgroup_root: auto` to `/sys/fs/cgroup/swapos`. cgroup v2 forbids
+processes in a group that delegates controllers to children, so the daemon must not
+live in `swapos`; OpenRC puts it in the sibling `swaposd`. The `start_pre` of the
+service enables only the controllers listed in `cgroup.controllers`, logs any
+failure and never blocks the daemon. The console line is
+`swapos-boot: swapos-cgroup=ok controllers=cpu,memory,io,pids` (or `missing`).
 
 ## Smoke test (`image/smoke/smoke.sh`)
 
@@ -76,6 +93,7 @@ Boots the qcow2 on a throw-away overlay with a labelled 256 MiB data disk
 - root is mounted read-only;
 - the data volume is mounted at `/var/lib/swapos`;
 - `/sys/fs/cgroup` is cgroup v2;
+- `swapos-cgroup=ok` with at least `memory` and `pids` delegated;
 - `/etc/claude-code/managed-settings.json` is `0644 root:root` and `/etc/claude-code` is `0755 root:root`;
 - `swaposd` does not log a `managed settings …` rejection.
 

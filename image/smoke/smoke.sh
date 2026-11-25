@@ -93,6 +93,26 @@ else
   echo "smoke: FAIL - cgroup v2 not mounted at /sys/fs/cgroup" >&2; fail=1
 fi
 
+# swaposd's start_pre creates /sys/fs/cgroup/swapos and delegates controllers; the
+# bootinfo line is printed after swaposd started, so give it a moment.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  grep -q 'swapos-boot: swapos-cgroup=' "$LOG" && break
+  sleep 2
+done
+swcg="$(grep -o 'swapos-boot: swapos-cgroup=[^[:cntrl:]]*' "$LOG" | tail -n1 | cut -d= -f2- || true)"
+case "$swcg" in
+  "ok controllers="*)
+    echo "smoke: ok - swapos cgroup ($swcg)"
+    for c in memory pids; do
+      # the guest kernel offers memory and pids; a missing one means delegation failed
+      case ",${swcg#ok controllers=}," in
+        *",$c,"*) ;;
+        *) echo "smoke: FAIL - controller $c not delegated to /sys/fs/cgroup/swapos ($swcg)" >&2; fail=1 ;;
+      esac
+    done ;;
+  *) echo "smoke: FAIL - swapos cgroup line is '${swcg:-missing}', want 'ok controllers=...'" >&2; fail=1 ;;
+esac
+
 # Managed settings (ADR-0010): the hooks cannot be switched off by a job only if
 # the file is root-owned and not writable by anyone else.
 ms="$(grep -o 'swapos-boot: managed-settings=[^\r]*' "$LOG" | tail -n1 | cut -d= -f2- | tr -d '\r' || true)"
