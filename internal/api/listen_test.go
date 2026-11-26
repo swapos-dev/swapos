@@ -189,7 +189,7 @@ func TestPeerListenerRejectsOtherUIDs(t *testing.T) {
 	var logbuf syncBuf
 	// Pretend the daemon runs as a uid that is neither ours nor root: our own
 	// connection then looks foreign and must be refused.
-	pl := &peerListener{Listener: raw, self: uint32(os.Getuid()) + 12345, logger: log.New(&logbuf, "", 0)}
+	pl := &peerListener{Listener: raw, self: uint32(os.Getuid()) + 12345, logger: log.New(&logbuf, "", 0), allow: allowed}
 	defer pl.Close()
 	accepted := make(chan struct{}, 1)
 	go func() {

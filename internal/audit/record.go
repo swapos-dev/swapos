@@ -55,6 +55,9 @@ type Record struct {
 	// JobID is the job the record belongs to. The daemon (or the importer) sets
 	// it; a hook never does.
 	JobID string `json:"job_id,omitempty"`
+	// ClientTime is the time a job sent over the job socket. For those records
+	// Time is the daemon's own receive time (a job cannot backdate its records).
+	ClientTime time.Time `json:"client_time,omitzero"`
 	// Unverified marks a record the daemon did not receive over the API: it was
 	// read from a file the job could write (ADR-0014 §6, the audit fallback).
 	Unverified bool `json:"unverified,omitempty"`

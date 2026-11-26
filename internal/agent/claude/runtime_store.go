@@ -332,9 +332,28 @@ func (r *Runtime) Transcript(j *job.Job) (string, error) {
 	if err := checkID("session", j.Session); err != nil {
 		return "", err
 	}
-	spec, err := r.cfg.Specs(j.ID)
+	dir, err := r.sessionDir(j.ID)
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(r.cfg.Store, Slug(spec.Dir), j.Session+".jsonl"), nil
+	return filepath.Join(r.cfg.Store, Slug(dir), j.Session+".jsonl"), nil
+}
+
+// sessionDir is the directory a job's session is filed under: the resolved one
+// recorded at its first start, which is the agent's cwd; without a record (no
+// ResolvedDir, or the job has not started) the spec's, cleaned.
+func (r *Runtime) sessionDir(jobID string) (string, error) {
+	if r.cfg.ResolvedDir != nil {
+		switch dir, err := r.cfg.ResolvedDir(jobID); {
+		case err == nil:
+			return dir, nil
+		case !errors.Is(err, job.ErrNotFound):
+			return "", fmt.Errorf("claude: recorded working directory of %s: %w", jobID, err)
+		}
+	}
+	spec, err := r.cfg.Specs(jobID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(spec.Dir), nil
 }

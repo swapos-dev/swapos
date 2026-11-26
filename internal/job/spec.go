@@ -18,6 +18,10 @@ type RunSpec struct {
 	Effort       string   `json:"effort,omitempty"`
 	AllowedTools []string `json:"allowed_tools,omitempty"`
 	ExtraEnv     []string `json:"extra_env,omitempty"` // KEY=VALUE
+	// InsideParent marks a child submitted over the job socket: at every start
+	// the daemon re-checks that Dir is inside the parent's recorded working
+	// directory (ADR-0014 §6). The job socket sets it; it only ever restricts.
+	InsideParent bool `json:"inside_parent,omitempty"`
 
 	// Resource limits; zero means no limit. Same meaning as cgroup.Limits.
 	CPU       float64 `json:"cpu,omitempty"`        // cores, e.g. 2

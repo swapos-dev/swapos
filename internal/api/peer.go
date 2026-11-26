@@ -43,13 +43,43 @@ func allowed(uid, selfUID uint32) bool { return uid == selfUID || uid == 0 }
 // cannot be read (including every connection on platforms without SO_PEERCRED),
 // are rejected.
 func PeerChecked(l net.Listener, logger *log.Logger) net.Listener {
-	return &peerListener{Listener: l, self: uint32(os.Getuid()), logger: logger}
+	return PeerCheckedFunc(l, logger, allowed)
+}
+
+// PeerCheckedFunc is PeerChecked with its own peer rule: allow gets the peer's
+// uid and the daemon's own uid.
+func PeerCheckedFunc(l net.Listener, logger *log.Logger, allow func(uid, self uint32) bool) net.Listener {
+	return &peerListener{Listener: l, self: uint32(os.Getuid()), logger: logger, allow: allow}
+}
+
+// AdminRule is the peer rule of the admin socket: the daemon's own uid or root,
+// except jobUID (the job user, when there is one): a job never reaches the
+// admin routes (ADR-0014 §6).
+func AdminRule(jobUID *uint32) func(uid, self uint32) bool {
+	return func(uid, self uint32) bool {
+		if jobUID != nil && uid == *jobUID {
+			return false
+		}
+		return allowed(uid, self)
+	}
+}
+
+// JobRule is the peer rule of the job socket: the job user and root. A daemon
+// that is not root has no other uid to offer, so it accepts its own.
+func JobRule(jobUID *uint32) func(uid, self uint32) bool {
+	return func(uid, self uint32) bool {
+		if self != 0 {
+			return uid == self
+		}
+		return uid == 0 || (jobUID != nil && uid == *jobUID)
+	}
 }
 
 type peerListener struct {
 	net.Listener
 	self   uint32
 	logger *log.Logger
+	allow  func(uid, self uint32) bool
 }
 
 func (p *peerListener) Accept() (net.Conn, error) {
@@ -70,7 +100,7 @@ func (p *peerListener) Accept() (net.Conn, error) {
 			p.logf("api: rejected connection: cannot read peer credentials: %v", err)
 			continue
 		}
-		if !allowed(uid, p.self) {
+		if !p.allow(uid, p.self) {
 			uc.Close()
 			p.logf("api: rejected connection from uid %d", uid)
 			continue

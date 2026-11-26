@@ -28,6 +28,8 @@ var (
 	ErrBusy = errors.New("claude: a process is already running for this job or session")
 	// ErrNoAccount means no eligible account is free (ADR-0005).
 	ErrNoAccount = errors.New("claude: no eligible account")
+	// ErrWorkdirRefused marks an OnWorkdir error that fails the job for good.
+	ErrWorkdirRefused = errors.New("claude: working directory refused")
 	// ErrNoSession means the job has no session to resume yet.
 	ErrNoSession = errors.New("claude: job has no session yet")
 	// ErrNotTracked means the runtime has no process record for the job.
@@ -123,6 +125,19 @@ type RuntimeConfig struct {
 	// CheckWorkdir, when set, vets the job's working directory at every start; a
 	// failure is a permanent refusal (the job fails with the reason).
 	CheckWorkdir func(dir string) error
+	// OnWorkdir, when set, is called at every start with the job's working
+	// directory: the daemon records the resolved directory at the first start and
+	// checks the containment of child jobs (ADR-0014 §6). It returns the verified
+	// directory, open; the runtime starts the agent from that handle and checks
+	// the process's cwd against it. An error wrapping ErrWorkdirRefused fails the
+	// job; any other error is retried. A nil result means "no handle": the
+	// runtime then uses the path as before.
+	OnWorkdir func(jobID, dir string) (*VerifiedDir, error)
+	// ResolvedDir, when set, returns the resolved working directory recorded for
+	// a job at its first start (the path its session is filed under), or
+	// job.ErrNotFound before there is one. Transcript uses it, since the spec may
+	// name the directory through a symlink.
+	ResolvedDir func(jobID string) (string, error)
 
 	// Acquire, when set, hands the account's run copy to the job and returns its
 	// CLAUDE_CONFIG_DIR and a release (creds.Materializer.Acquire). The runtime
@@ -439,6 +454,24 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 			return permanent(fmt.Errorf("working directory is not usable by the job user: %w", err))
 		}
 	}
+	var vdir *VerifiedDir
+	if c.OnWorkdir != nil {
+		vd, err := c.OnWorkdir(j.ID, spec.Dir)
+		if err != nil {
+			if errors.Is(err, ErrWorkdirRefused) {
+				return permanent(err)
+			}
+			return err
+		}
+		if vd != nil {
+			// Everything below works on the verified directory, never on the name
+			// the job could have re-pointed since: the links use its resolved
+			// path and the child starts from the open handle.
+			defer vd.File.Close()
+			vdir = vd
+			spec.Dir = vd.Path
+		}
+	}
 	account, ok := c.Accounts.Pick(ctx, j)
 	if !ok {
 		return ErrNoAccount
@@ -564,6 +597,9 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 		Stderr:    stderr,
 		CgroupDir: dir,
 	}
+	if vdir != nil {
+		ps.DirFile = vdir.File
+	}
 	if c.JobUser != nil {
 		ps.Credential, ps.ExecHelper = c.JobUser.credential(), c.ExecHelper
 	}
@@ -582,6 +618,19 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 			_ = p.Signal(sigkill)
 			_ = p.Wait()
 			return fmt.Errorf("claude: move pid %d into cgroup: %w", p.PID(), err)
+		}
+	}
+	if vdir != nil {
+		if res := waitCwd(p.PID(), vdir.File, ps.helper(), cwdCheckWait); res != cwdOK {
+			// Not confirmed in the verified directory: never let it run.
+			_ = cg.Kill()
+			_ = p.Signal(sigkill)
+			_ = p.Wait()
+			if res == cwdElsewhere {
+				return permanent(fmt.Errorf("%w: the process did not start in the verified working directory", ErrWorkdirRefused))
+			}
+			// A timeout proves nothing: the start is tried again.
+			return fmt.Errorf("claude: the working directory of job %s was not confirmed within %s", j.ID, cwdCheckWait)
 		}
 	}
 

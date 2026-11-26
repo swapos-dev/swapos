@@ -19,13 +19,114 @@ Clients (`swapos job`) pick the socket in this order: `--socket PATH`, the
   others, otherwise the daemon refuses to listen.
 - Every connection is checked with `SO_PEERCRED`. It is accepted only if the peer
   process runs as the daemon's own uid or as root (uid 0). Anything else is closed
-  at once and logged. ADR-0014 adds a job socket for agent jobs with its own
-  peer rule and a small route set; that change is not implemented yet. On a platform without `SO_PEERCRED` every connection is
-  refused.
+  at once and logged. With `job_user` set the job user is refused here too (it is never
+  root or the daemon's uid, and the rule names it anyway): agent jobs use the job socket below.
+  On a platform without `SO_PEERCRED` every connection is refused.
 - On start the daemon removes a leftover socket only if the path is a socket and
   nothing accepts on it. A live socket, a regular file, a symlink or a directory
   at that path is an error and is left untouched.
 - There is no authentication beyond this. Do not forward the socket to other hosts.
+
+## Job socket
+
+Agent jobs do not talk to the admin socket. `swaposd` serves a second socket, `job_socket`
+(`docs/swaposd.md`), with a small route set (ADR-0014 §6), and sets `SWAPOS_SOCKET` in every
+job to it (a job spec's `extra_env` cannot change that). The `swapos` commands and the hooks inside
+a job use it without any change.
+
+| Who runs the daemon | Default job socket | Directory | Socket |
+| --- | --- | --- | --- |
+| root | `/run/swapos/job/job.sock` | `root:<job gid>` `0750` (`/run/swapos` itself `0711`) | `0660`, group `<job gid>` |
+| other user | `job/job.sock` in the admin socket's directory | `0700` | `0660` |
+
+With a root daemon and a non-default `socket`, the default is also `job/job.sock` in the directory of
+`socket`. Without `job_user` a root daemon's directory is `0700`.
+
+**Peers.** The job socket accepts the job user and root (a daemon that is not root: its own uid).
+It never grants a route because of a uid.
+
+**Who is calling.** The caller is the job whose cgroup the peer process is in, resolved once when
+the connection is accepted; the caller never sends a job id. The daemon takes a pidfd for the peer
+(`SO_PEERPIDFD`, Linux 6.5; before that `pidfd_open` of the `SO_PEERCRED` pid, see "Linux before
+6.5" below), reads `/proc/<pid>/cgroup`,
+looks only at the `0::` line and requires its path to be exactly `<cgroup_root>/<job-id>` with a
+valid job id (a sub-cgroup, a longer name or a deleted cgroup does not match), then checks that
+the pidfd's process is still alive. A peer that is gone, or in no job cgroup, is **no job** and gets
+`GET /v1/health` only (`403` on everything else). Without cgroups (`cgroup_root: none`, or
+nothing delegated) nobody can be identified: the socket serves health and `POST /v1/audit` (the
+record has no job id and is marked `unverified`), and a job's `swapos job submit` fails with `403`.
+
+**Linux before 6.5.** Without `SO_PEERPIDFD` the pid comes from `SO_PEERCRED` and the pidfd is
+taken afterwards. A connection can wait in the listen backlog, and a peer that exits could have its
+pid reused by a process in another job's cgroup, so that identification is not exact. Such a
+caller still gets health, `POST /v1/audit` (its records are marked `unverified`, and it spends an
+audit budget of its own, not the job's) and reads of its own tree, but `POST /v1/jobs` and
+`POST /v1/jobs/{id}/kill` answer `403` (`… needs Linux >= 6.5 (SO_PEERPIDFD) …`). `swapos job
+submit` and `kill` from inside a job therefore need Linux 6.5 or later.
+
+**Connections.** The job socket is reachable by every job, so it is capped: 256 open connections
+in all and 16 per caller (the job's cgroup; peers that are no job share one group). A connection over a
+limit is closed at once. The caller is resolved in a goroutine of its own, so a slow peer does not
+hold up the accept loop. A failed accept (`EMFILE`, `ENFILE`, `ECONNABORTED`, …) is retried with a
+backoff of 5 ms up to 1 s, as `net/http` does; only closing the listener ends it. The server has `ReadHeaderTimeout` 5 s, `ReadTimeout` 30 s,
+`WriteTimeout` 60 s, `IdleTimeout` 30 s, 16 KiB of headers and the 1 MiB body cap.
+
+| Route | Rule |
+| --- | --- |
+| `GET /v1/health` | always |
+| `POST /v1/audit` | the daemon sets the record's `job_id` from the caller (a `job_id` or `unverified` in the body is overwritten) and its `time` to the receive time; the time the job sent is kept as `client_time`. Body at most 128 KiB; per job 20 records a second (burst 100) and 8 MiB in all, then `429`. The 8 MiB counts the line that is stored (the re-encoded record, which can be larger than the body) and is for the life of the daemon: a spent budget is never refilled by idleness. Without cgroups callers cannot be told apart and the budget is per peer uid; all jobs share one uid, so **one job can exhaust the audit budget of every job** until the daemon restarts (that mode has no isolation between jobs) |
+| `GET /v1/jobs/{id}`, `/events`, `/tree` | the caller's job and its descendants; any other id, existing or not, is `404` (never `403`, so ids cannot be probed) |
+| `POST /v1/jobs` | a **child job** of the caller, see below |
+| `POST /v1/jobs/{id}/kill` | descendants of the caller only (not itself, not an ancestor), else `404`; the reason defaults to `killed by job <caller>` and is cut to 512 bytes |
+| everything else (job list, logs, pause, resume, retry, switch, accounts, `GET /v1/audit`, policy test, unknown paths) | `403` |
+
+**Child submit.** The body is a `SubmitRequest`. The daemon forces or checks:
+
+- `parent_id` is the caller (empty or the caller; any other value is `400`); `id` is assigned by
+  the daemon (a given one is `400`); `session` must be empty (`400`).
+- `account` and `project` are the parent's (empty or the same, else `400`).
+- `spec.dir` must resolve (symlinks followed) to the parent's working directory or a directory
+  below it, else `400`; the resolved path is what is stored. "The parent's working directory" is the
+  one the daemon recorded when the parent first started (resolved path, device and inode, in the job
+  store): if that path no longer leads to the same directory the submit answers `409`, and so does a
+  parent that has no record (restart it). The child is marked `inside_parent`, and the daemon
+  checks the containment again at every start of the child; a child that fails it, or a job whose
+  directory is not the one it first started in, fails with the reason. The check is made on an open
+  handle: the daemon opens the directory (`O_DIRECTORY|O_NOFOLLOW`), compares it with the record,
+  reads its real path from the handle, and **starts the agent from that handle** (with a job user
+  through the `swapos __exec --chdir-fd` helper), so renaming a directory or planting a symlink
+  after the check changes nothing. With a job user the opened directory itself must be owned by the
+  job uid, and the ownership and git-directory check is repeated on it, before it is recorded or
+  used. After the start the daemon compares `/proc/<pid>/cwd` with the handle: a process that runs
+  in another directory has its cgroup killed and the job fails; if the directory cannot be
+  confirmed in time (the helper did not finish) the cgroup is killed and the start is retried. A
+  later start must find the same directory at the same path. A store error at that point is retried,
+  never a pass. The working-directory
+  check of `job_user` (`docs/swaposd.md`) applies as for any submit.
+- `max_runtime` may not exceed the parent's (the supervisor default counts when the parent has none);
+  unset means the parent's. `spec.cpu`, `memory_max`, `pids_max` and `swap_max` may not exceed the
+  parent's limits (unset means the parent's); a parent's `no_swap` stays on. There is no per-job
+  priority in the job model yet, so none is checked.
+- `expected_duration` and `stall_after` may not exceed the parent's (the supervisor's `stall_after`
+  counts when the parent has none; with no `expected_duration` on the parent, the child's own
+  `max_runtime` is the limit); an unset `stall_after` is the parent's, so a child cannot switch off the
+  stall watchdog.
+- `spec.allowed_tools` must be a subset of the parent's list (unset means the parent's list). A
+  parent with no list has nothing pre-approved, so its child's list must be empty (`400`).
+- `spec.extra_env` is an allowlist: a child may set only entries that the parent's own spec
+  `extra_env` sets, with the **same value**; the key must match `[A-Za-z_][A-Za-z0-9_]*` and every
+  entry must be `KEY=VALUE`. Whatever the parent had, these are never allowed (compared
+  case-insensitively): `SWAPOS_*`, `LD_*`, `CLAUDE_*`, `ANTHROPIC_*`, `NODE_*`, `GIT_*`, `SSL_*`,
+  `XDG_*`, `PYTHON*`, `MALLOC_*`, `*_PROXY`, `BASH_ENV`, `ENV`, `GLIBC_TUNABLES`, `GCONV_PATH`,
+  `LOCPATH`, `NLSPATH`, `TMPDIR`, `HOME`, `PATH`, `RUBYOPT`, `RUBYLIB`, `PERL5OPT`, `PERL5LIB`,
+  `PERLLIB`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `PROMPT_COMMAND`,
+  `SHELLOPTS`, `BASHOPTS`, `PS4`, `HOSTALIASES`, `RES_OPTIONS`, `GOFLAGS`, `GOENV`, `GOROOT`,
+  `GOTOOLCHAIN` (`400`). A child gets no variable from its parent's `extra_env` unless it names it.
+- Depth: a job's depth is its number of ancestors; a child may be at depth 4 at most (`409`).
+  At most 16 unfinished children per job and 64 jobs below one root (finished ones count in the 64)
+  (`409`). A caller whose own job is finished cannot submit (`403`).
+- At most 10 submit attempts per minute per tree, counted per root job over a sliding minute, including
+  attempts refused above (`429`, `Retry-After` header and `retry_after`).
 
 ## Conventions
 
@@ -38,6 +139,7 @@ Clients (`swapos job`) pick the socket in this order: `--socket PATH`, the
 | Status | Meaning |
 | --- | --- |
 | 400 | bad input: invalid id, JSON, duration, state or `lines` |
+| 403 | job socket only: the route is not for this caller |
 | 404 | unknown job, or unknown route |
 | 405 | wrong method for the route |
 | 409 | the job's state does not allow it, or the id already exists |

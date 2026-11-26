@@ -32,6 +32,7 @@ All keys are optional. Durations are Go durations (`30s`, `10m`). Unknown keys a
 | `cgroup_root` | auto | per-job cgroups below this directory. Empty = `/sys/fs/cgroup/swapos` if it exists and is writable, else cgroups are off. `none` = off. |
 | `account.name`, `account.config_dir` | empty | the one static account (`CLAUDE_CONFIG_DIR`); both or neither. Must be empty when `accounts_file` exists. |
 | `job_user` | empty | the unprivileged user (name or numeric uid) agent processes run as; **root daemon only**, a non-root daemon with `job_user` is a config error. Empty = jobs share the daemon's uid and the daemon logs `jobs share the daemon uid: no isolation` at start. The image sets `swapos-job`. See "Job isolation". |
+| `job_socket` | root: `/run/swapos/job/job.sock`; other user: `job/job.sock` beside `socket` | the socket jobs talk to (`SWAPOS_SOCKET` in every job): a small route set, the caller identified by its cgroup (`docs/api.md`, "Job socket"). Directory `root:<job gid>` `0750` and socket `0660` with `job_user`, else directory `0700`. With a non-default `socket` a root daemon uses `job/job.sock` beside it. Must differ from `socket`, and with `job_user` must not share its directory. |
 | `job_home_root` | `/var/lib/swapos-job/home` | per-job `HOME` is `<job_home_root>/<job-id>`; used only with `job_user` |
 | `job_state_dir` | `/var/lib/swapos-job/state` | per-job `SWAPOS_STATE_DIR` is `<job_state_dir>/<job-id>`; used only with `job_user` |
 | `accounts_file` | `/etc/swapos/accounts.yaml` | the account policy (`docs/accounts.md`). If the file exists swaposd runs the account pool; if not, the static `account` above is used (unchanged behaviour) |
@@ -102,6 +103,7 @@ usage:
 | `<state_dir>/handoff/` | | agent-written handoffs (context guard) |
 | `<state_dir>/audit/` | dir `0700`, files `0600` | policy audit log: `policy.jsonl` (written by the daemon), `policy-fallback.jsonl` (written by hooks while the daemon was unreachable); see `docs/policies.md` |
 | socket | `0600`, directory `0700` | the API |
+| `job_socket` | `0660`; directory `0750` `root:<job gid>` with `job_user`, else `0700` | the job API; `/run/swapos` is `0711` when it holds both |
 | `<job_home_root>/`, `<job_state_dir>/` | `0711`, root | with `job_user`: per-job `<job-id>/` below them, `0700`, job user (see "Job isolation") |
 
 If the audit log cannot be opened (for example a symlink sits at `policy.jsonl`), the daemon logs
@@ -111,7 +113,7 @@ fallback file.
 ## Job isolation
 
 ADR-0014. This part covers the daemon side of it: the job user, the per-job directories and the
-environment. The job socket and the transcript/policy changes are separate work.
+environment, and the job socket (below). The transcript/policy changes are separate work.
 
 **Job user (`job_user`).** When swaposd runs as root and `job_user` is set, every agent process
 tree starts with that uid and gid, **no supplementary groups** and `no_new_privs`. Go's
@@ -196,6 +198,30 @@ daemon audit log (as records marked unverified, with the job id set by the daemo
 state dir is removed. A marker in `<state_dir>/audit-imported` makes this happen once, even if the
 removal is retried or the daemon restarts in between. With the audit log disabled nothing is
 imported.
+
+**Job socket.** Jobs get `SWAPOS_SOCKET=<job_socket>`, not the admin socket. The admin socket
+refuses the job uid; the job socket accepts the job user and root and serves the small route set of
+`docs/api.md` ("Job socket"): health, audit append, reads and kill inside the caller's own job tree,
+and child submit with the limits listed there. The caller is the job whose cgroup the connecting
+process is in (pidfd + `/proc/<pid>/cgroup`, resolved once per connection), never a uid and never
+something the caller sends. `cgroup_root` therefore matters twice: with `job_user` it is required
+to start jobs, and without cgroups the job socket serves health and audit only (the daemon logs
+that at start). The socket directory is created and fixed through an open handle (a symlink is
+refused); `/run/swapos` is set to `0711` when the job socket directory lies directly below the
+directory of the admin socket. The daemon refuses to start when the directory of `job_socket` is
+`/`, `/run`, `/tmp`, `/var`, `/var/run`, `/etc`, `/usr` or a direct child of one of them
+(`/run/swapos` is fine), or already exists and holds anything but the socket itself, because with
+`job_user` it sets that directory's mode and group, or is a symlink. With `job_user` the job socket
+may not share the directory of the admin socket at all. Without it (a non-root daemon) the shared
+directory is exempt from the system-directory rule and may also hold the admin socket. The job socket is capped at 256 connections (16 per job) and has read, write and idle
+timeouts (`docs/api.md`).
+
+**Working directory record.** At a job's first start the daemon stores its resolved working
+directory (path, device, inode) in the job store (table `workdirs`); later starts must find the same
+directory at the same path, or the job fails with the reason. The job's transcript is read under the
+recorded path, so a `dir` given through a symlink or with a trailing slash works. With `job_user` the
+opened directory must be owned by the job user. Child jobs submitted over the job socket are checked
+against their parent's record at every start (`docs/api.md`).
 
 **Refused jobs fail.** A job the daemon can never start as configured (no cgroup fd with
 `job_user`, a working directory not owned by the job user, no base environment) goes to `failed`

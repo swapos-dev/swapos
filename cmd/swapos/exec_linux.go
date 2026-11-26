@@ -14,6 +14,18 @@ const (
 	prGetNoNewPrivs = 39 // PR_GET_NO_NEW_PRIVS
 )
 
+// fchdirAndClose changes the working directory to the directory open as fd and
+// closes fd, so the agent does not inherit it.
+func fchdirAndClose(fd int) error {
+	if err := syscall.Fchdir(fd); err != nil {
+		return fmt.Errorf("fchdir(%d): %w", fd, err)
+	}
+	if err := syscall.Close(fd); err != nil {
+		return fmt.Errorf("close(%d): %w", fd, err)
+	}
+	return nil
+}
+
 // execNoNewPrivs sets PR_SET_NO_NEW_PRIVS on this thread, checks it, and execs.
 // no_new_privs is a per-task flag: the thread that sets it must be the thread
 // that calls execve, hence LockOSThread.

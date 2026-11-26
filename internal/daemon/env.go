@@ -51,7 +51,7 @@ func allowlistEnv(c *Config, environ []string) []string {
 			env = append(env, "HOME="+v)
 		}
 	}
-	env = append(env, "DISABLE_AUTOUPDATER=1", "SWAPOS_STATE_DIR="+c.StateDir, "SWAPOS_SOCKET="+c.Socket)
+	env = append(env, "DISABLE_AUTOUPDATER=1", "SWAPOS_STATE_DIR="+c.StateDir, "SWAPOS_SOCKET="+c.EffectiveJobSocket())
 	// The configured threshold wins; unconfigured, the daemon's own value (if any)
 	// is passed on, as before.
 	for _, t := range []struct {

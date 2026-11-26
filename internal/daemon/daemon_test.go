@@ -183,7 +183,7 @@ func TestJobRunsToDone(t *testing.T) {
 	out := string(got)
 	for _, want := range []string{
 		"--settings", `"PreToolUse"`, "/usr/bin/swapos hook posttooluse", "--session-id", "-hello",
-		"SWAPOS_STATE_DIR=" + r.cfg.StateDir, "SWAPOS_SOCKET=" + r.cfg.Socket,
+		"SWAPOS_STATE_DIR=" + r.cfg.StateDir, "SWAPOS_SOCKET=" + r.cfg.EffectiveJobSocket(),
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("claude invocation lacks %q:\n%s", want, out)

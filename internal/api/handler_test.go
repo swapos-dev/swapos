@@ -22,6 +22,8 @@ type fakeBackend struct {
 	err     error // returned by every operation when set
 	calls   []string
 	lastSub supervisor.Spec
+	wds     map[string]job.Workdir // recorded working directories, overriding the derived ones
+	nowd    map[string]bool        // jobs with no recorded working directory
 }
 
 func newFake() *fakeBackend {

@@ -24,11 +24,11 @@ var daemonEnviron = []string{
 }
 
 func TestEnvAllowlistDropsDaemonOnlyVariables(t *testing.T) {
-	c := &Config{StateDir: "/var/lib/swapos", Socket: "/run/swapos/swaposd.sock", JobUser: "swapos-job"}
+	c := &Config{StateDir: "/var/lib/swapos", Socket: "/run/swapos/swaposd.sock", JobSocket: "/run/swapos/job/job.sock", JobUser: "swapos-job"}
 	got := envMap(allowlistEnv(c, daemonEnviron))
 	want := map[string]string{
 		"PATH": "/usr/bin:/bin", "LANG": "de_DE.UTF-8", "LC_ALL": "C", "LC_TIME": "en_GB", "TERM": "xterm", "TZ": "UTC",
-		"DISABLE_AUTOUPDATER": "1", "SWAPOS_STATE_DIR": "/var/lib/swapos", "SWAPOS_SOCKET": "/run/swapos/swaposd.sock",
+		"DISABLE_AUTOUPDATER": "1", "SWAPOS_STATE_DIR": "/var/lib/swapos", "SWAPOS_SOCKET": "/run/swapos/job/job.sock",
 	}
 	for k, v := range want {
 		if got[k] != v {

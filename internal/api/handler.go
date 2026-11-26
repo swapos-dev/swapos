@@ -92,6 +92,7 @@ type handler struct {
 	accounts  Accounts
 	acctAudit AccountAuditor
 	log       *slog.Logger
+	js        *jobSocket // set on the job socket's handler only
 }
 
 // NewHandler returns the /v1 API. logs may be nil (the logs route then answers
@@ -244,6 +245,13 @@ func (h *handler) submit(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req, false) {
 		return
 	}
+	h.submitReq(w, r, &req)
+}
+
+// submitReq validates a decoded request and submits it. The job socket's child
+// submit (jobsocket.go) rewrites the request and ends here too, so both doors
+// share every check.
+func (h *handler) submitReq(w http.ResponseWriter, r *http.Request, req *SubmitRequest) {
 	if req.ID == "" {
 		id, err := newID()
 		if err != nil {

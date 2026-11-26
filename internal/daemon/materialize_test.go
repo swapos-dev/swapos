@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/swapos-dev/swapos/internal/account/usage"
 	"github.com/swapos-dev/swapos/internal/job"
@@ -87,9 +88,20 @@ func TestRunningPoolMaterializesLateLogin(t *testing.T) {
 	}
 
 	storeLogin(t, credDir, "a")
-	ap.pool.RefreshTokens(context.Background())
-	if tok, err := usage.TokenFromConfigDir(filepath.Join(runDir, "a", "config")); err != nil || tok != testToken {
-		t.Fatalf("token of a after one pass: %q, %v", tok, err)
+	// The pool's own refresh goroutine runs beside this call. While it holds the
+	// account's idle claim, this pass skips the account and returns before the
+	// other one has written, so wait for whichever of the two does the work.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		ap.pool.RefreshTokens(context.Background())
+		tok, err := usage.TokenFromConfigDir(filepath.Join(runDir, "a", "config"))
+		if err == nil && tok == testToken {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("token of a after a pass: %q, %v", tok, err)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	if _, err := os.Lstat(filepath.Join(runDir, "b")); err == nil {
 		t.Error("b got a dir without a login")

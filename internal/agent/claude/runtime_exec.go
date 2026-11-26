@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"syscall"
 
 	"github.com/swapos-dev/swapos/internal/cgroup"
@@ -69,6 +70,10 @@ type ProcSpec struct {
 	Stdout    *os.File
 	Stderr    *os.File
 	CgroupDir *os.File // start directly inside this cgroup when non-nil
+	// DirFile, when non-nil, is the verified working directory, open. The process
+	// starts in that directory itself, not in whatever Dir now names: via
+	// /proc/self/fd/N, or with a job user through the helper's --chdir-fd.
+	DirFile *os.File
 
 	// Credential, when non-nil, starts the process as that uid/gid with no
 	// supplementary groups and no_new_privs, through the re-exec helper
@@ -76,6 +81,14 @@ type ProcSpec struct {
 	// never falls back to a start outside the cgroup. Args[0] must be absolute.
 	Credential *syscall.Credential
 	ExecHelper string
+}
+
+// helper is the re-exec helper the process is started through, "" without one.
+func (s ProcSpec) helper() string {
+	if s.Credential == nil {
+		return ""
+	}
+	return s.ExecHelper
 }
 
 // Process is a started process.
@@ -112,11 +125,24 @@ func (p *execProc) InCgroup() bool           { return p.inCgroup }
 func newCmd(s ProcSpec, withCgroup bool) *exec.Cmd {
 	var cmd *exec.Cmd
 	if s.Credential != nil {
-		cmd = exec.Command(s.ExecHelper, append([]string{ExecHelperCommand, "--"}, s.Args...)...)
+		pre := []string{ExecHelperCommand}
+		if s.DirFile != nil {
+			// The helper runs as the job user, which may not read /proc/self of a
+			// process that was root a moment ago: it gets the directory as fd 3.
+			pre = append(pre, "--chdir-fd", "3")
+		}
+		cmd = exec.Command(s.ExecHelper, append(append(pre, "--"), s.Args...)...)
 	} else {
 		cmd = exec.Command(s.Args[0], s.Args[1:]...)
 	}
 	cmd.Dir, cmd.Env = s.Dir, s.Env
+	if s.DirFile != nil {
+		if s.Credential != nil {
+			cmd.Dir, cmd.ExtraFiles = "", []*os.File{s.DirFile}
+		} else {
+			cmd.Dir = "/proc/self/fd/" + strconv.Itoa(int(s.DirFile.Fd()))
+		}
+	}
 	cmd.Stdout, cmd.Stderr = s.Stdout, s.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Credential: s.Credential}
 	if withCgroup {

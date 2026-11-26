@@ -109,6 +109,10 @@ type Config struct {
 	// removed once the job is finished. Only used when JobUser is set.
 	JobHomeRoot string `yaml:"job_home_root"`
 	JobStateDir string `yaml:"job_state_dir"`
+	// JobSocket is the socket jobs talk to (ADR-0014 §6): a small route set, the
+	// caller identified by its cgroup. It is SWAPOS_SOCKET in every job. Empty
+	// means the default (EffectiveJobSocket).
+	JobSocket string `yaml:"job_socket"`
 
 	// ManagedSettings is the managed settings file checked when
 	// hooks.delivery is "managed".
@@ -194,6 +198,9 @@ func (c *Config) resolve() error {
 	if c.Socket == "" {
 		c.Socket = api.DefaultSocket()
 	}
+	if c.JobSocket == "" {
+		c.JobSocket = c.EffectiveJobSocket()
+	}
 	if c.SwaposBinary == "" {
 		c.SwaposBinary = defaultSwaposBinary()
 	}
@@ -204,6 +211,25 @@ func (c *Config) resolve() error {
 		c.LogsDir = filepath.Join(c.StateDir, "logs")
 	}
 	return nil
+}
+
+// DefaultJobSocket is the job socket of a root daemon with the default admin socket.
+const DefaultJobSocket = "/run/swapos/job/job.sock"
+
+// EffectiveJobSocket is job_socket, or its default: for root with the default
+// admin socket /run/swapos/job/job.sock; otherwise `job/job.sock` in the
+// directory of `socket`. A test, a second daemon or a non-root daemon so never
+// touches /run/swapos, and the job socket always gets a directory of its own:
+// the admin socket's directory often holds other files, which the job socket
+// refuses (checkJobSocketDir).
+func (c *Config) EffectiveJobSocket() string {
+	switch {
+	case c.JobSocket != "":
+		return c.JobSocket
+	case geteuid() == 0 && (c.Socket == "" || c.Socket == api.DefaultSocket()):
+		return DefaultJobSocket
+	}
+	return filepath.Join(filepath.Dir(c.Socket), "job", "job.sock")
 }
 
 func defaultStateDir() (string, error) {
@@ -241,7 +267,7 @@ func (c *Config) Validate() error {
 		{"state_dir", c.StateDir}, {"socket", c.Socket}, {"session_store", c.SessionStore},
 		{"logs_dir", c.LogsDir}, {"managed_settings", c.ManagedSettings}, {"cgroup_root", c.CgroupRoot}, {"account.config_dir", c.Account.ConfigDir},
 		{"accounts_file", c.AccountsFile}, {"credentials_dir", c.CredentialsDir}, {"accounts_run_dir", c.AccountsRunDir},
-		{"job_home_root", c.JobHomeRoot}, {"job_state_dir", c.JobStateDir},
+		{"job_home_root", c.JobHomeRoot}, {"job_state_dir", c.JobStateDir}, {"job_socket", c.JobSocket},
 	} {
 		if p.val != "" && !filepath.IsAbs(p.val) && !(p.name == "cgroup_root" && p.val == CgroupOff) {
 			bad("%s must be an absolute path, got %q", p.name, p.val)
@@ -297,6 +323,14 @@ func (c *Config) Validate() error {
 	}
 	if err := c.checkJobUser(); err != nil {
 		errs = append(errs, err)
+	}
+	if js := c.EffectiveJobSocket(); c.Socket != "" && js != "" {
+		switch {
+		case filepath.Clean(js) == filepath.Clean(c.Socket):
+			bad("job_socket and socket must be different files")
+		case c.JobUser != "" && filepath.Dir(js) == filepath.Dir(c.Socket):
+			bad("job_socket must not share a directory with socket when job_user is set: the job socket's directory is group-readable by the job user")
+		}
 	}
 	if c.Usage.HeaderProbe && strings.TrimSpace(c.Usage.HeaderProbeModel) == "" {
 		bad("usage.header_probe_model must not be empty when usage.header_probe is on")

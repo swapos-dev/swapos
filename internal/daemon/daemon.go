@@ -136,6 +136,11 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 		Settings:    settings,
 		HandoffFile: func(session string) (string, error) { return ctxguard.HandoffPath(cfg.StateDir, session) },
 	}
+	rcfg.OnWorkdir = workdirRecorder(store)
+	rcfg.ResolvedDir = func(id string) (string, error) {
+		w, err := store.Workdir(context.Background(), id)
+		return w.Path, err
+	}
 	jobUID := -1 // jobs share the daemon's uid
 	if iso != nil {
 		jobUID = int(iso.User.UID)
@@ -174,6 +179,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 		rcfg.Binary, rcfg.JobUser, rcfg.ExecHelper, rcfg.JobDirs = iso.Claude, iso.User, iso.Swapos, iso.Dirs
 		checkDir := workdirChecker(iso.User.UID, log)
 		rcfg.CheckWorkdir = checkDir
+		rcfg.OnWorkdir = workdirRecorder(store, jobOwnedVet(iso.User.UID, log))
 		apiOpts = append(apiOpts, api.WithSubmitValidator(func(_ context.Context, sp job.RunSpec) error {
 			return checkDir(sp.Dir)
 		}))
@@ -226,16 +232,39 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 		log.Error("reconcile", "error", err)
 	}
 
-	ln, err := api.Listen(cfg.Socket)
+	// The admin socket never serves the job user (ADR-0014 §6).
+	var adminJobUID *uint32
+	if iso != nil {
+		adminJobUID = &iso.User.UID
+	}
+	ln, err := api.ListenWith(cfg.Socket, api.ListenOptions{Allow: api.AdminRule(adminJobUID)})
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.Socket, err)
 	}
 	apiCtx, stopAPI := context.WithCancel(context.Background())
-	apiDone := make(chan error, 1)
+	apiDone := make(chan error, 2)
 	go func() {
 		apiDone <- api.Serve(apiCtx, ln, api.NewHandler(api.Combine(sup, store), transcriptTail(rt, store), version.Version, apiOpts...))
 	}()
 	log.Info("serving", "socket", cfg.Socket, "state_dir", cfg.StateDir, "tick", cfg.Tick.String())
+	jsrv, err := startJobSocket(apiCtx, cfg, iso, cfg.ResolveCgroupRoot(),
+		api.NewJobHandler(api.Combine(sup, store), version.Version,
+			api.JobSocketConfig{Cgroups: cfg.ResolveCgroupRoot() != "", DefaultMaxRuntime: cfg.supervisorConfig().MaxRuntime,
+				DefaultStallAfter: cfg.supervisorConfig().StallAfter}, apiOpts...), log)
+	if err != nil {
+		stopAPI()
+		<-apiDone
+		_ = os.Remove(cfg.Socket)
+		return err
+	}
+	jobStopped := make(chan struct{})
+	go func() {
+		defer close(jobStopped)
+		// The job server stopping on its own (not by shutdown) stops the daemon too.
+		if err := <-jsrv.done; err != nil {
+			apiDone <- fmt.Errorf("job socket: %w", err)
+		}
+	}()
 
 	var waiting func() (time.Time, string, bool)
 	if ap != nil {
@@ -254,6 +283,13 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 		log.Warn("api did not shut down in time")
 		_ = ln.Close()
 	}
+	select {
+	case <-jobStopped:
+	case <-time.After(apiShutdownTimeout):
+		log.Warn("job socket did not shut down in time")
+		_ = jsrv.ln.Close()
+	}
+	jsrv.remove(log)
 	if err := os.Remove(cfg.Socket); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Warn("remove socket", "error", err)
 	}
@@ -370,7 +406,8 @@ func (c *Config) supervisorConfig() supervisor.Config {
 func toClaudeSpec(rs job.RunSpec) claude.RunSpec {
 	return claude.RunSpec{
 		Dir: rs.Dir, Prompt: rs.Prompt, Model: rs.Model, Effort: rs.Effort,
-		AllowedTools: rs.AllowedTools, ExtraEnv: rs.ExtraEnv,
+		// SWAPOS_SOCKET is the job socket, whatever the spec says (ADR-0014 §6).
+		AllowedTools: rs.AllowedTools, ExtraEnv: stripJobSocketEnv(rs.ExtraEnv),
 		Limits: cgroup.Limits{CPU: rs.CPU, MemoryMax: rs.MemoryMax, SwapMax: rs.SwapMax, NoSwap: rs.NoSwap, PidsMax: rs.PidsMax},
 	}
 }

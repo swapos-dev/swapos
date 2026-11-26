@@ -58,6 +58,12 @@ CREATE TABLE IF NOT EXISTS specs (
 	job_id TEXT PRIMARY KEY REFERENCES jobs(id),
 	spec   TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS workdirs (
+	job_id TEXT PRIMARY KEY REFERENCES jobs(id),
+	path   TEXT NOT NULL,
+	dev    INTEGER NOT NULL,
+	ino    INTEGER NOT NULL
+);
 `
 
 // Open opens (and creates if needed) the store at path.

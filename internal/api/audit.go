@@ -14,7 +14,11 @@ const (
 )
 
 // auditAppend handles POST /v1/audit: one record in, 204 out.
-func (h *handler) auditAppend(w http.ResponseWriter, r *http.Request) {
+func (h *handler) auditAppend(w http.ResponseWriter, r *http.Request) { h.appendAudit(w, r, nil) }
+
+// appendAudit is auditAppend; stamp, when set, changes the decoded record before
+// it is validated (the job socket sets the job id there).
+func (h *handler) appendAudit(w http.ResponseWriter, r *http.Request, stamp func(*audit.Record)) {
 	if h.audit == nil {
 		writeErr(w, http.StatusNotImplemented, "the audit log is not available")
 		return
@@ -22,6 +26,9 @@ func (h *handler) auditAppend(w http.ResponseWriter, r *http.Request) {
 	var rec audit.Record
 	if !decode(w, r, &rec, false) {
 		return
+	}
+	if stamp != nil {
+		stamp(&rec)
 	}
 	if err := rec.Validate(); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid audit record: %v", err)
