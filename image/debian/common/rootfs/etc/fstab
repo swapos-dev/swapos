@@ -1,0 +1,9 @@
+# Root is added per tool (mkosi: gpt-auto; debos: LABEL=root, ro).
+LABEL=swapos-data /var/lib/swapos ext4 defaults,nofail,x-systemd.device-timeout=15s 0 2
+tmpfs /tmp           tmpfs defaults,nosuid,nodev 0 0
+tmpfs /var/tmp       tmpfs defaults,nosuid,nodev 0 0
+tmpfs /var/log       tmpfs defaults,nosuid,nodev,mode=0755 0 0
+# systemd keeps state here (logind linger, random-seed, timesync clock); the root is
+# read-only, so it is volatile until a persistent location is decided (backlog).
+tmpfs /var/lib/systemd tmpfs defaults,nofail,nosuid,nodev,mode=0755 0 0
+tmpfs /var/lib/cloud tmpfs defaults,nofail,nosuid,nodev,mode=0755 0 0

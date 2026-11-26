@@ -1,0 +1,141 @@
+name: image-debian-spike
+
+# SWAPOS-56: build the same Debian image with mkosi and with debos, boot both in QEMU,
+# and collect build time / size / reproducibility numbers for ADR-0008.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "image/debian/**"
+      - ".github/workflows/image-debian-spike.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-debian-spike-${{ github.ref }}
+  cancel-in-progress: true
+
+# Explicit shell: bash makes GitHub run steps with -eo pipefail, so a failing
+# build piped into tee fails the step.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: build (${{ matrix.tool }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [mkosi, debos]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # GitHub-hosted Linux runners expose /dev/kvm but not to the runner user.
+      # Documented rule from GitHub's announcement of KVM on hosted runners.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils ovmf gnupg curl ca-certificates
+
+      - name: Install mkosi (pinned)
+        if: matrix.tool == 'mkosi'
+        run: |
+          . image/debian/versions.env
+          sudo apt-get install -y --no-install-recommends \
+            pipx python3-pefile debian-archive-keyring systemd-ukify systemd-boot systemd-boot-efi \
+            mtools dosfstools e2fsprogs bubblewrap zstd cryptsetup-bin systemd-repart
+          pipx install "git+https://github.com/systemd/mkosi.git@${MKOSI_VERSION}"
+          # pipx's bin dir differs per runner image (e.g. /opt/pipx_bin); ask pipx.
+          bindir="$(pipx environment --value PIPX_BIN_DIR)"
+          echo "$bindir" >> "$GITHUB_PATH"
+          # Ubuntu 24.04 blocks unprivileged user namespaces, which rootless mkosi needs.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          "$bindir/mkosi" --version
+
+      # debos: the upstream container image, not the (older) Ubuntu package. It bundles
+      # fakemachine + debootstrap and is the documented way to run debos; it uses /dev/kvm
+      # directly. Pin to a digest after the first green run (the step prints it).
+      - name: Set up debos container
+        if: matrix.tool == 'debos'
+        run: |
+          . image/debian/versions.env
+          docker pull "$DEBOS_IMAGE"
+          docker image inspect --format '{{index .RepoDigests 0}}' "$DEBOS_IMAGE" | tee -a "$GITHUB_STEP_SUMMARY"
+          kvm_gid=$(getent group kvm | cut -d: -f3)
+          {
+            echo "DEBOS=docker run --rm --device /dev/kvm --group-add ${kvm_gid} --user $(id -u):$(id -g) --security-opt apparmor=unconfined -e HOME=/tmp -v ${GITHUB_WORKSPACE}:${GITHUB_WORKSPACE} -w ${GITHUB_WORKSPACE} ${DEBOS_IMAGE}"
+          } >> "$GITHUB_ENV"
+
+      - name: make build (static swaposd)
+        run: make build
+
+      - name: Build image (run 1)
+        run: |
+          mkdir -p logs
+          bash image/debian/build.sh "${{ matrix.tool }}" 2>&1 | tee "logs/build-${{ matrix.tool }}-1.log"
+          grep '^RESULT ' "logs/build-${{ matrix.tool }}-1.log" | tee logs/result-1.txt
+
+      - name: Smoke test (boot in QEMU)
+        run: |
+          bash image/debian/smoke-debian.sh "image/debian/out/swapos-debian-${{ matrix.tool }}.qcow2" \
+            "logs/serial-${{ matrix.tool }}.log" 2>&1 | tee "logs/smoke-${{ matrix.tool }}.log"
+
+      # Reproducibility: same inputs, second build, compare raw image hashes. Report only.
+      - name: Build image (run 2) and compare
+        if: always() && hashFiles('image/debian/out/*.raw') != ''
+        run: |
+          OUT_DIR=image/debian/out2 bash image/debian/build.sh "${{ matrix.tool }}" 2>&1 | tee "logs/build-${{ matrix.tool }}-2.log"
+          grep '^RESULT ' "logs/build-${{ matrix.tool }}-2.log" | tee logs/result-2.txt
+          h1=$(sha256sum "image/debian/out/swapos-debian-${{ matrix.tool }}.raw" | cut -d' ' -f1)
+          h2=$(sha256sum "image/debian/out2/swapos-debian-${{ matrix.tool }}.raw" | cut -d' ' -f1)
+          if [ "$h1" = "$h2" ]; then r=identical; else r=DIFFERENT; fi
+          echo "REPRO tool=${{ matrix.tool }} result=$r sha1=$h1 sha2=$h2" | tee logs/repro.txt
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### ${{ matrix.tool }}"
+            echo '```'
+            cat logs/result-1.txt logs/result-2.txt logs/repro.txt 2>/dev/null || echo "no results"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.tool }}
+          path: logs/
+          retention-days: 3
+          if-no-files-found: warn
+
+      - name: Upload image (qcow2)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.tool }}
+          path: image/debian/out/swapos-debian-${{ matrix.tool }}.qcow2
+          retention-days: 3

@@ -88,3 +88,35 @@ is identical; only the base layer differs.
   packages); it is opt-in, so the default stays small.
 - Go binaries remain static (`CGO_ENABLED=0`), so one build of `swaposd` runs on both.
 - ADR-0003 is superseded; its content lives on as the Alpine column above.
+
+## Spike: mkosi vs debos (SWAPOS-56)
+
+Both recipes build the same image (Debian 13 at a pinned snapshot, systemd, containerd,
+cloud-init, NVIDIA driver via DKMS, NVIDIA Container Toolkit, read-only root) and are
+built and boot-tested in CI: `image/debian/`, workflow `image-debian-spike.yml`.
+The first three rows are measured by CI (run 45659720973 on commit 8ee6273, GitHub-hosted
+`ubuntu-24.04` runner with KVM, two builds per tool, both boot-tested); the others come from
+the tools' documentation (mkosi v25.x via its manual; debos 1.1.x from upstream docs and the
+recipe format as written, since Context7 has no debos entry).
+
+| Criterion | mkosi | debos |
+| --- | --- | --- |
+| Build time (CI, image build step only) | 344 s / 368 s | 437 s / 451 s |
+| Image size, qcow2 / raw | 947 MB / 6.98 GB | 815 MB / 8.00 GB (fixed disk size in the recipe) |
+| Reproducibility (two builds, same inputs) | Not reproducible as built: the two raw images differ (qcow2 sizes equal). Supports `SOURCE_DATE_EPOCH` and a fixed `Seed=` for partition and filesystem UUIDs; the spike does not set them, so this is expected and fixable | Not reproducible: the two raw images and qcow2 sizes differ. No seed option; filesystem UUIDs and timestamps differ by design |
+| CI fit / privileges | Rootless via user namespaces; on Ubuntu 24.04 the AppArmor userns sysctl must be relaxed. No KVM needed to build. Installed with pipx from a pinned tag | Needs fakemachine, which boots a VM: KVM (or very slow TCG) and the upstream container with `/dev/kvm`. Overlay input must live under the recipe directory |
+| A/B-root readiness | Native: `systemd-repart` partition definitions, `systemd-sysupdate`, verity roots and UKIs are first-class | No native support. A/B would be hand-written partitions, grub config and an updater of our own |
+| Config readability | Declarative INI (`mkosi.conf`, `mkosi.repart/`); little glue, but behaviour hides in defaults and needs the manual | Linear YAML action list that reads top to bottom; shell glue for anything non-trivial (grub, fstab); Go templates for variables |
+| Snapshot pinning | Built in via `Snapshot=`; this spike passes `--mirror` pointing at a snapshot.debian.org timestamp instead, so both tools share one pinned value | Manual: snapshot mirror URL plus an apt `Check-Valid-Until` override |
+| Boot path | systemd-boot + UKI, kernel command line baked in | grub-efi, installed by a script step |
+| Upstream activity | systemd project, frequent releases | go-debos, smaller maintainer base; last releases v1.1.5 to v1.1.7 between January and February 2026, none since (checked 2026-11-26) |
+
+### Provisional recommendation (provisional, not decided)
+
+Prefer **mkosi**, unless CI shows a blocker. Reasons from the table: it matches the
+roadmap (A/B root, `systemd-sysupdate` and verity are native), snapshot pinning is
+built in, and it can be reproducible. debos stays the fallback if mkosi's rootless
+build or the NVIDIA DKMS step proves fragile in CI. CI showed no blocker: both tools
+build and boot, mkosi builds about 20 % faster, and only mkosi has a path to
+reproducible images (set `SOURCE_DATE_EPOCH` and `Seed=`). The decision itself is a
+separate ADR change once the maintainer accepts the recommendation.

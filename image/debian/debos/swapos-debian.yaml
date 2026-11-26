@@ -1,0 +1,115 @@
+{{- $snapshot := or .snapshot "20261120T000000Z" -}}
+{{- $release := or .release "trixie" -}}
+{{- $overlay := or .overlay ".stage/overlay" -}}
+{{- $image := or .image "swapos-debian-debos.raw" -}}
+# swapos-debian image, debos recipe. Same content as ../mkosi. Variables are passed by
+# ../build.sh with `debos -t name:value`.
+architecture: amd64
+
+actions:
+  - action: debootstrap
+    suite: {{ $release }}
+    components: [main, contrib, non-free, non-free-firmware]
+    mirror: https://snapshot.debian.org/archive/debian/{{ $snapshot }}/
+    variant: minbase
+    check-gpg: true
+
+  # Snapshot Release files carry an old Valid-Until; keep apt usable inside the chroot.
+  - action: run
+    description: apt config for snapshot mirror
+    chroot: true
+    command: |
+      echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/10-snapshot
+
+  # Overlay carries common/rootfs, the static swaposd binary and the NVIDIA toolkit apt source.
+  - action: overlay
+    description: common rootfs, swaposd, NVIDIA toolkit repo
+    source: {{ $overlay }}
+    destination: /
+
+  - action: apt
+    description: base system, GPU stack
+    recommends: false
+    packages:
+      - systemd
+      - systemd-sysv
+      - systemd-resolved
+      - systemd-timesyncd
+      - udev
+      - dbus
+      - kmod
+      - util-linux
+      - e2fsprogs
+      - iproute2
+      - ca-certificates
+      - linux-image-amd64
+      - initramfs-tools
+      - grub-efi-amd64
+      - cloud-init
+      - openssh-server
+      - containerd
+      - dkms
+      - gcc
+      - make
+      - linux-headers-amd64
+      - nvidia-driver
+      - nvidia-kernel-dkms
+      - firmware-misc-nonfree
+      - nvidia-container-toolkit
+
+  - action: run
+    description: shared finalisation (DKMS build, enable units)
+    chroot: true
+    command: /usr/libexec/swapos-build/finalize.sh
+
+  - action: image-partition
+    imagename: {{ $image }}
+    imagesize: 8GB
+    partitiontype: gpt
+    mountpoints:
+      - mountpoint: /
+        partition: root
+        options: [ro]
+      - mountpoint: /boot/efi
+        partition: esp
+        options: [umask=0077]
+    partitions:
+      - name: esp
+        fs: vfat
+        start: 1MB
+        end: 513MB
+        flags: [boot, esp]
+      - name: root
+        fs: ext4
+        start: 513MB
+        end: 100%
+
+  - action: filesystem-deploy
+    description: copy the rootfs onto the image
+    setup-fstab: true
+    setup-kernel-cmdline: false
+
+  # fstab from the overlay has the data/tmpfs lines; debos wrote root + ESP. Add them, then
+  # install the UEFI bootloader (removable path, no NVRAM needed in a VM).
+  - action: run
+    description: fstab extras, grub (read-only root, serial console)
+    chroot: true
+    command: |
+      set -eu
+      # debos writes the root line with "defaults"; the root stays read-only.
+      awk '$2 == "/" { $4 = "ro,noatime" } { print }' /etc/fstab > /etc/fstab.new
+      mv /etc/fstab.new /etc/fstab
+      grep -v '^#' /etc/fstab.swapos >> /etc/fstab
+      rm /etc/fstab.swapos
+      cat > /etc/default/grub.d/90-swapos.cfg <<'EOF'
+      GRUB_CMDLINE_LINUX="ro console=tty0 console=ttyS0,115200 systemd.show_status=1"
+      # Debian's /etc/default/grub sets "quiet", which hides the kernel "Command line:"
+      # message the smoke test used to grep; the mkosi image has no such flag.
+      GRUB_CMDLINE_LINUX_DEFAULT=""
+      GRUB_TERMINAL="console serial"
+      GRUB_SERIAL_COMMAND="serial --speed=115200"
+      GRUB_TIMEOUT=1
+      EOF
+      # The last console= is the primary one: ttyS0, so systemd and the smoke test see it.
+      grub-install --target=x86_64-efi --efi-directory=/boot/efi --removable --no-nvram
+      update-grub

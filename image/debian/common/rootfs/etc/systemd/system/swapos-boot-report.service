@@ -1,0 +1,13 @@
+[Unit]
+Description=Print boot diagnostics to the console (Debian image spike)
+After=multi-user.target
+
+[Service]
+# simple, not oneshot: it sleeps a while so late failures show up and must not delay boot.
+Type=simple
+ExecStart=/usr/libexec/swapos/boot-report.sh
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

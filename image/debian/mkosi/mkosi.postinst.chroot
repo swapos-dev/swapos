@@ -1,0 +1,5 @@
+#!/bin/bash
+# mkosi runs *.chroot scripts inside the image. Shared finalisation lives in the overlay
+# (common/rootfs/usr/libexec/swapos-build/finalize.sh) so mkosi and debos do the same.
+set -euo pipefail
+exec /usr/libexec/swapos-build/finalize.sh

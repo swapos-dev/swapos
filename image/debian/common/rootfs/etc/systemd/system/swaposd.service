@@ -1,0 +1,16 @@
+[Unit]
+Description=SwapOS control-plane daemon
+After=network.target
+RequiresMountsFor=/var/lib/swapos
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/swaposd
+Restart=on-failure
+# Own cgroup subtree for job cgroups (ADR-0006 section 2, ADR-0008 rule 3).
+Delegate=yes
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

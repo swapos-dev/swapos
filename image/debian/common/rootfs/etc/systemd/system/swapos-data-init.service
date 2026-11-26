@@ -1,0 +1,17 @@
+[Unit]
+Description=Format a blank data disk as swapos-data on first boot
+DefaultDependencies=no
+After=systemd-udev-trigger.service systemd-udevd.service
+Wants=systemd-udev-trigger.service
+Before=var-lib-swapos.mount local-fs.target
+ConditionPathExists=!/dev/disk/by-label/swapos-data
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/swapos/data-init.sh
+RemainAfterExit=yes
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=local-fs.target
