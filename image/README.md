@@ -68,6 +68,40 @@ appends its JSON log to `/var/log/swaposd.log` and to `/dev/console`.
 cgroup filesystem type and the `swapos-cgroup` line to the console at boot. It runs
 after `swaposd`.
 
+### Job isolation (ADR-0014)
+
+Agent processes do not run as root. The image sets this up:
+
+- **User:** system group and user `swapos-job`, uid/gid `900`, shell `/sbin/nologin`,
+  no password, no supplementary groups. `/etc/swapos/swaposd.yaml` has
+  `job_user: swapos-job`; `job_home_root` and `job_state_dir` stay at their defaults
+  below `/var/lib/swapos-job`.
+- **Marker:** `/etc/swapos/job-uids` (0644 root, lists `900`) is the job-mode marker the
+  policy hooks and the daemon check. `/etc/swapos` and the system policy layer
+  `/etc/swapos/policies.d` are root-owned 0755. The image ships no policy file yet.
+- **Job dirs on the data volume:** the root is read-only, and `/var/lib/swapos` is 0700
+  (the job user must walk to its HOME), so `/var/lib/swapos-job` is an empty root 0755
+  mount point in the image and the `swaposd` service `start_pre` bind-mounts
+  `/var/lib/swapos/job` onto it (created root 0755). `swaposd` then creates `home/` and
+  `state/` (0711) itself. Without the data volume the bind mount fails, the service
+  logs a warning and `swaposd` refuses to start.
+- **Sysctls** in `/etc/sysctl.d/`, one file each: `fs.protected_hardlinks=1`
+  (required: `swaposd` refuses to start with `job_user` without it),
+  `fs.protected_symlinks=1`, `kernel.yama.ptrace_scope=1`. The `sysctl` OpenRC service is
+  in the boot runlevel and `swaposd` has `need sysctl`. If the kernel has no Yama the
+  ptrace file simply fails to apply and `swapos-bootinfo` prints `ptrace_scope=none`.
+- **Cgroups:** with `job_user` every job starts inside its cgroup (Linux 5.7+, cgroup v2),
+  so the cgroup setup above is a requirement, not an option.
+- **Job socket:** `/run/swapos/job/job.sock` comes with a later daemon change. The
+  image sets nothing for it; bootinfo prints `job-socket=missing` until it exists.
+
+`swapos-bootinfo` prints two more console lines:
+
+```
+swapos-boot: job-user=900 protected_hardlinks=1 ptrace_scope=1     (uid or "missing"; "none" without Yama)
+swapos-boot: job-socket=<mode owner:group>                         (or "missing")
+```
+
 ### cgroup layout
 
 ```
@@ -95,7 +129,10 @@ Boots the qcow2 on a throw-away overlay with a labelled 256 MiB data disk
 - `/sys/fs/cgroup` is cgroup v2;
 - `swapos-cgroup=ok` with at least `memory` and `pids` delegated;
 - `/etc/claude-code/managed-settings.json` is `0644 root:root` and `/etc/claude-code` is `0755 root:root`;
-- `swaposd` does not log a `managed settings …` rejection.
+- `swaposd` does not log a `managed settings …` rejection;
+- `swaposd` logs `"msg":"serving"` (it did not refuse to start with `job_user`);
+- `job-user=900` and `protected_hardlinks=1` in the bootinfo line (`SMOKE_JOB_UID` overrides
+  the uid); `ptrace_scope=none` and a missing job socket are warnings only.
 
 It always kills the VM on exit. It does **not** cover yet: job start/kill and
 reboot reconciliation (TODO stubs; `swaposd` has no job API), networking, SSH,

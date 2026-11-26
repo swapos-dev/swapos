@@ -288,3 +288,15 @@ func TestOpenHandoffForTheProbe(t *testing.T) {
 		t.Fatal("symlinked handoff must be refused")
 	}
 }
+
+func TestJobUserWithoutAgentBinaryIsRefused(t *testing.T) {
+	f, _, _ := jobUserFixture(t)
+	f.rt.cfg.Binary = "" // claude_binary was not found when the daemon started
+	err := f.rt.Start(context.Background(), &job.Job{ID: "job1"})
+	if !errors.Is(err, supervisor.ErrPermanent) || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("err = %v, want a permanent refusal", err)
+	}
+	if len(f.starter.specs) != 0 {
+		t.Fatal("no process may start without a checked agent binary")
+	}
+}

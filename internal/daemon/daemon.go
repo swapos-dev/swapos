@@ -58,6 +58,9 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	} else {
 		log.Info("jobs run as the job user", "user", iso.User.Name, "uid", iso.User.UID, "gid", iso.User.GID,
 			"home_root", cfg.JobHomeRoot, "state_root", cfg.JobStateDir)
+		if iso.ClaudeMissing != "" {
+			log.Warn("agent binary not found: every job is refused until it is installed and swaposd restarted", "error", iso.ClaudeMissing)
+		}
 	}
 	auditDir := filepath.Join(cfg.StateDir, "audit")
 	for _, d := range []string{cfg.StateDir, cfg.SessionStore, cfg.LogsDir, auditDir} {
@@ -154,7 +157,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 		go iw.run(insCtx, cfg.Tick)
 	}
 	if iso != nil {
-		if ap == nil {
+		if ap == nil && cfg.Account.Name != "" {
 			return errors.New("config: job_user needs the account pool (accounts_file): a static `account:` " +
 				"config dir cannot be handed to the job user safely")
 		}
@@ -162,7 +165,12 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 		if err := ensureLockDir(cfg.StateDir, iso.User.UID, iso.User.GID); err != nil {
 			return err
 		}
-		rcfg.ConfigRoot, rcfg.JobUID, rcfg.LockDir = ap.mat.OpenConfigRoot, &jobUID, locks
+		rcfg.JobUID, rcfg.LockDir = &jobUID, locks
+		if ap != nil {
+			rcfg.ConfigRoot = ap.mat.OpenConfigRoot
+		}
+		// With no account at all nothing can launch: queued jobs wait for an
+		// account pool (a static account stays refused above).
 		rcfg.Binary, rcfg.JobUser, rcfg.ExecHelper, rcfg.JobDirs = iso.Claude, iso.User, iso.Swapos, iso.Dirs
 		checkDir := workdirChecker(iso.User.UID, log)
 		rcfg.CheckWorkdir = checkDir

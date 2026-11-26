@@ -145,6 +145,9 @@ type jobIsolation struct {
 	Dirs   *claude.JobDirs
 	Claude string // absolute path of the agent binary
 	Swapos string // absolute path of the swapos binary (the __exec helper)
+	// ClaudeMissing is set when claude_binary was not found at start; jobs are
+	// then refused until it is installed and swaposd restarted.
+	ClaudeMissing string
 }
 
 // prepareJobIsolation resolves the job user and the binaries, refuses a binary
@@ -162,12 +165,21 @@ func (c *Config) prepareJobIsolation() (*jobIsolation, error) {
 	}
 	iso := &jobIsolation{User: u}
 	if iso.Claude, err = absBinary("claude_binary", c.ClaudeBinary); err != nil {
-		return nil, err
+		// Not installed (yet): the daemon still serves, and every job is refused
+		// until the binary is installed and swaposd restarted, so an unchecked
+		// binary never runs as the job user.
+		if !errors.Is(err, exec.ErrNotFound) {
+			return nil, err
+		}
+		iso.Claude, iso.ClaudeMissing = "", err.Error()
 	}
 	if iso.Swapos, err = absBinary("swapos_binary", c.SwaposBinary); err != nil {
 		return nil, err
 	}
 	for _, b := range []struct{ name, path string }{{"claude_binary", iso.Claude}, {"swapos_binary", iso.Swapos}} {
+		if b.path == "" {
+			continue
+		}
 		if err := checkNotJobWritable(b.path, u.UID, u.GID); err != nil {
 			return nil, fmt.Errorf("%s: %w", b.name, err)
 		}

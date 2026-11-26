@@ -15,14 +15,34 @@ install -m 0755 "$SRC/files/swapos-bootinfo.initd" /etc/init.d/swapos-bootinfo
 install -m 0755 "$SRC/files/swapos-hostkeys.initd" /etc/init.d/swapos-hostkeys
 mkdir -p /var/lib/swapos
 
+# --- Job user (ADR-0014) ------------------------------------------------------
+# Agent processes run as this user, not as root. Fixed ids so /etc/swapos/job-uids
+# (the job-mode marker the policy hooks read) can be written at build time. It has
+# no password, no login shell, no supplementary groups and no sudo.
+JOB_UID=900
+JOB_GID=900
+addgroup -S -g "$JOB_GID" swapos-job
+adduser -S -D -H -h /var/lib/swapos-job -s /sbin/nologin -G swapos-job -u "$JOB_UID" swapos-job
+# Mount point for the job HOME/state dirs; the data volume is bind-mounted here at
+# boot (see files/swaposd.initd). swaposd creates home/ and state/ below it itself.
+install -d -m 0755 -o root -g root /var/lib/swapos-job
+
 # --- Agent hooks as managed settings (ADR-0010) -----------------------------
 # A root-owned file that Claude Code reads above every project, user and flag
 # setting, so a job cannot switch the hooks off. The root is read-only at run
 # time, so it stays as built. swaposd renders it from its own hook table and
 # checks it again at every start (hooks.delivery: managed).
-mkdir -p /etc/swapos
+install -d -m 0755 -o root -g root /etc/swapos
+# Job-mode marker: root-owned, not writable by anyone else, lists the job uid.
+printf '# uids of the SwapOS job user (ADR-0014)\n%s\n' "$JOB_UID" > /etc/swapos/job-uids
+chown root:root /etc/swapos/job-uids
+chmod 0644 /etc/swapos/job-uids
+# System policy layer (docs/policies.md). The image ships no policy yet; it is the
+# only trusted layer, so the directory exists, root-owned.
+install -d -m 0755 -o root -g root /etc/swapos/policies.d
 cat > /etc/swapos/swaposd.yaml <<'CONF'
 swapos_binary: /usr/bin/swapos
+job_user: swapos-job
 hooks:
   delivery: managed
 CONF
@@ -34,6 +54,15 @@ chown root:root /etc/claude-code/managed-settings.json
 chmod 0644 /etc/claude-code/managed-settings.json
 # Fails the build when the file does not pass the daemon's own start-up check.
 /usr/sbin/swaposd --config /etc/swapos/swaposd.yaml --check-config > /dev/null
+
+# --- Kernel hardening for job isolation (ADR-0014) ---------------------------
+# protected_hardlinks is required: swaposd refuses to start with job_user without it.
+# One file per knob, so a kernel without Yama cannot stop the others from loading.
+mkdir -p /etc/sysctl.d
+printf 'fs.protected_hardlinks = 1\n' > /etc/sysctl.d/10-swapos-protected-hardlinks.conf
+printf 'fs.protected_symlinks = 1\n' > /etc/sysctl.d/10-swapos-protected-symlinks.conf
+printf 'kernel.yama.ptrace_scope = 1\n' > /etc/sysctl.d/10-swapos-ptrace-scope.conf
+chmod 0644 /etc/sysctl.d/10-swapos-*.conf
 
 # --- init / services (OpenRC) ---------------------------------------------
 # cgroup v2 unified hierarchy (ADR-0008 rule 3).
@@ -62,6 +91,8 @@ echo 'tailscaled_options="--state=/var/lib/swapos/tailscale/tailscaled.state"' \
 
 # alpine-make-vm-image enables the base boot services; add ours.
 rc-update add networking boot
+# Applies /etc/sysctl.d; swaposd needs it (job isolation sysctls). Usually already on.
+rc-update add sysctl boot 2> /dev/null || true
 rc-update add swapos-hostkeys default
 rc-update add sshd default
 rc-update add docker default

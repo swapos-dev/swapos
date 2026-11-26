@@ -8,7 +8,7 @@ respawn_delay=2
 respawn_max=0
 
 depend() {
-	need localmount
+	need localmount sysctl
 	after net docker
 }
 
@@ -20,8 +20,24 @@ depend() {
 # a sibling of swapos, so swapos stays empty. Never block the daemon: log and go on.
 start_pre() {
 	checkpath --file --mode 0640 /var/log/swaposd.log
+	swapos_jobdir_setup || ewarn "job dir setup incomplete; swaposd may refuse to start"
 	swapos_cgroup_setup || ewarn "swapos cgroup setup incomplete; jobs may run without cgroups"
 	return 0
+}
+
+# Job HOME and state dirs (job_home_root, job_state_dir) default to below
+# /var/lib/swapos-job. The root is read-only, so that path goes onto the data volume
+# with a bind mount from /var/lib/swapos/job. It cannot simply live inside
+# /var/lib/swapos (0700): the job user must be able to walk to its HOME. The mount
+# point exists in the image (root 0755); swaposd creates home/ and state/ itself.
+swapos_jobdir_setup() {
+	src=/var/lib/swapos/job
+	dst=/var/lib/swapos-job
+	[ -d "$dst" ] || { ewarn "$dst missing in the image"; return 1; }
+	# Without the data volume /var/lib/swapos is on the read-only root and this fails.
+	checkpath --directory --mode 0755 --owner root:root "$src" || return 1
+	awk -v d="$dst" '$2 == d { f = 1 } END { exit !f }' /proc/mounts && return 0
+	mount --bind "$src" "$dst"
 }
 
 swapos_cgroup_setup() {

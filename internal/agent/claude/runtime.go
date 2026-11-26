@@ -182,7 +182,7 @@ var _ supervisor.Runtime = (*Runtime)(nil)
 
 // NewRuntime returns a runtime. Missing optional fields get defaults.
 func NewRuntime(cfg RuntimeConfig) *Runtime {
-	if cfg.Binary == "" {
+	if cfg.Binary == "" && cfg.JobUser == nil {
 		cfg.Binary = "claude"
 	}
 	if cfg.Clock == nil {
@@ -536,6 +536,9 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 		defer dir.Close()
 	}
 
+	if c.JobUser != nil && c.Binary == "" {
+		return permanent(errors.New("claude: the agent binary was not found when swaposd started; install it and restart swaposd"))
+	}
 	if c.JobUser != nil && (dir == nil || c.ExecHelper == "") {
 		if c.ExecHelper == "" {
 			return permanent(errors.New("claude: job_user is set but the swapos helper binary is unknown"))

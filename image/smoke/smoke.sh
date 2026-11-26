@@ -13,6 +13,8 @@ IMG="${1:?usage: smoke.sh <image.qcow2>}"
 TIMEOUT="${SMOKE_TIMEOUT:-180}"
 LOG="${SMOKE_LOG:-out/smoke-serial.log}"
 MEM="${SMOKE_MEM:-1024}"
+# Fixed uid of the job user, set in image/alpine/configure.sh (JOB_UID).
+JOB_UID="${SMOKE_JOB_UID:-900}"
 
 [ -f "$IMG" ] || { echo "smoke: image not found: $IMG" >&2; exit 2; }
 mkdir -p "$(dirname "$LOG")"
@@ -133,6 +135,39 @@ if grep -q 'managed settings ' "$LOG"; then
   grep 'managed settings ' "$LOG" | tail -n3 >&2; fail=1
 else
   echo "smoke: ok - swaposd accepted the managed settings file"
+fi
+
+# Job isolation (ADR-0014). With job_user set swaposd refuses to start unless the user,
+# /etc/swapos/job-uids and fs.protected_hardlinks=1 are in place, so it must log "serving".
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  grep -q '"msg":"serving"' "$LOG" && break
+  sleep 2
+done
+if grep -q '"msg":"serving"' "$LOG"; then
+  echo "smoke: ok - swaposd is serving (it did not refuse to start with job_user)"
+else
+  echo "smoke: FAIL - swaposd did not log 'serving'; it may have refused to start:" >&2
+  grep -E '"level":"(ERROR|error)"|job_user|job-uids|protected_hardlinks' "$LOG" | tail -n5 >&2 || true
+  fail=1
+fi
+jline="$(grep -o 'swapos-boot: job-user=[^[:cntrl:]]*' "$LOG" | tail -n1 | tr -d '\r' || true)"
+case "$jline" in
+  "swapos-boot: job-user=$JOB_UID "*) echo "smoke: ok - job user is uid $JOB_UID" ;;
+  *) echo "smoke: FAIL - job user line is '${jline:-missing}', want job-user=$JOB_UID" >&2; fail=1 ;;
+esac
+case "$jline" in
+  *" protected_hardlinks=1 "*|*" protected_hardlinks=1") echo "smoke: ok - fs.protected_hardlinks=1" ;;
+  *) echo "smoke: FAIL - protected_hardlinks is not 1 ('${jline:-missing}')" >&2; fail=1 ;;
+esac
+case "$jline" in
+  *"ptrace_scope=none"*) echo "smoke: warn - kernel has no Yama (ptrace_scope=none)" ;;
+esac
+jsock="$(grep -o 'swapos-boot: job-socket=[^[:cntrl:]]*' "$LOG" | tail -n1 | cut -d= -f2- | tr -d '\r' || true)"
+if [ -z "$jsock" ] || [ "$jsock" = missing ]; then
+  # The job socket arrives with a later daemon change; not a failure yet.
+  echo "smoke: warn - job socket /run/swapos/job/job.sock missing"
+else
+  echo "smoke: ok - job socket ($jsock)"
 fi
 
 # OpenRC prints "* Starting sshd ... [ ok ]" (Debian/systemd prints its own form;

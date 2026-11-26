@@ -18,7 +18,12 @@ start() {
 	# Controllers delegated to jobs, read after swaposd (and its start_pre) ran.
 	sc=$(tr ' ' ',' < /sys/fs/cgroup/swapos/cgroup.subtree_control 2>/dev/null)
 	if [ -n "$sc" ]; then swcg="ok controllers=$sc"; else swcg="missing"; fi
+	# Job isolation (ADR-0014): job user, kernel knobs, job socket.
+	juid=$(id -u swapos-job 2>/dev/null || echo missing)
+	ph=$(cat /proc/sys/fs/protected_hardlinks 2>/dev/null || echo 0)
+	ps=$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo none)
 	{
+		echo "swapos-boot: job-user=$juid protected_hardlinks=$ph ptrace_scope=$ps"
 		echo "swapos-boot: managed-settings=$ms"
 		echo "swapos-boot: managed-settings-dir=$msdir"
 		echo "swapos-boot: rootopts=$rootopts"
@@ -26,5 +31,14 @@ start() {
 		echo "swapos-boot: cgroup=$cg"
 		echo "swapos-boot: swapos-cgroup=$swcg"
 	} > /dev/console
+	# The job socket appears a moment after swaposd starts; report it after the
+	# other lines so they are not delayed. Missing is reported, never an error.
+	jsock=missing
+	for _ in 1 2 3 4 5; do
+		jsock=$(stat -c '%a %U:%G' /run/swapos/job/job.sock 2>/dev/null || echo missing)
+		[ "$jsock" != missing ] && break
+		sleep 1
+	done
+	echo "swapos-boot: job-socket=$jsock" > /dev/console
 	return 0
 }
