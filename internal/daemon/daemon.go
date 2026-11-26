@@ -20,6 +20,7 @@ import (
 	"github.com/swapos-dev/swapos/internal/clock"
 	"github.com/swapos-dev/swapos/internal/ctxguard"
 	"github.com/swapos-dev/swapos/internal/job"
+	"github.com/swapos-dev/swapos/internal/ledger"
 	"github.com/swapos-dev/swapos/internal/supervisor"
 	"github.com/swapos-dev/swapos/internal/version"
 )
@@ -191,6 +192,22 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 		defer stopSweep()
 		go jobDirSweeper(sweepCtx, cfg.Tick, iso.Dirs, store, imp, log)
 	}
+	// The task ledger (SWAPOS-23): built from the transcripts the probe reads, kept
+	// in the root-owned state dir, used for resume prompts and `swapos job show`.
+	lstore, err := ledger.NewStore(filepath.Join(cfg.StateDir, "ledger"))
+	if err != nil {
+		return err
+	}
+	lstore.OnError = func(id string, err error) { log.Warn("task ledger", "job", id, "error", err) }
+	lstore.Finished = ledgerFinished(store) // at the file cap their ledgers make room
+	rcfg.Continuation = func(id, reason string) string {
+		if l := lstore.Get(id); !l.Empty() {
+			return ledger.Continuation(l, reason)
+		}
+		return ""
+	}
+	rcfg.LedgerBlock = func(id string) string { return ledger.Block(lstore.Get(id)) }
+	apiOpts = append(apiOpts, api.WithLedger(func(id string) *ledger.Summary { return ledger.Summarize(lstore.Get(id)) }))
 	rt := claude.NewRuntime(rcfg)
 	if rcfg.Acquire != nil {
 		// Give run copies back as soon as their job's tree is gone, independent of
@@ -219,6 +236,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 			StoreRoot:   cfg.SessionStore, // transcripts are opened below it, never by path
 			OpenHandoff: rt.OpenHandoff,   // per-job state dir with job_user, else <state_dir>/handoff
 			Clock:       clock.Real{},
+			Ledger:      lstore,
 		}),
 		rt:  rt,
 		log: log,
@@ -226,6 +244,11 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	if ap != nil {
 		probe.pool = ap.pool
 	}
+	// Finished jobs leave memory (probe.Forget drops their ledger too) and old
+	// ledger files are pruned.
+	houseCtx, stopHouse := context.WithCancel(ctx)
+	defer stopHouse()
+	go ledgerHousekeeper(houseCtx, cfg.Tick, lstore, store, cfg.ledgerRetention(), probe.Probe.Forget, log)
 	sup := supervisor.New(cfg.supervisorConfig(), store, clock.Real{}, probe, rt, logNotifier{log})
 
 	if err := sup.Reconcile(ctx); err != nil {

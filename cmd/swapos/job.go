@@ -281,6 +281,25 @@ func (j *jobCmd) show(ctx context.Context, c *api.Client, pos []string) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
+	if l := v.Ledger; l != nil {
+		// The text is the job's own (stripped of control characters by the daemon).
+		fmt.Fprintf(j.out, "\nledger: %d steps, %d files changed, %d commits\n", l.Steps, l.FilesChanged, len(l.Commits))
+		for _, s := range l.RecentSteps {
+			fmt.Fprintf(j.out, "  step    %s\n", s)
+		}
+		for _, f := range l.RecentFiles {
+			fmt.Fprintf(j.out, "  file    %s\n", f)
+		}
+		for _, c := range l.Commits {
+			fmt.Fprintf(j.out, "  commit  %s\n", c)
+		}
+		if l.NextStep != "" {
+			fmt.Fprintf(j.out, "  next    %s\n", l.NextStep)
+		}
+		if l.LastAssistantText != "" {
+			fmt.Fprintf(j.out, "  last    %s\n", l.LastAssistantText)
+		}
+	}
 	fmt.Fprintf(j.out, "\nlast %d events:\n", len(evs))
 	for _, e := range evs {
 		fmt.Fprintf(j.out, "  %s  %-18s %s\n", e.At.Local().Format("2006-01-02 15:04:05"), e.Kind, e.Detail)

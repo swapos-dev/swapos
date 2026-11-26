@@ -104,6 +104,15 @@ type RuntimeConfig struct {
 	Settings string
 	// Interrupted lists sub-agents of the job that ended early, to re-launch.
 	Interrupted func(jobID string) []string
+	// Continuation returns the resume prompt built from the job's task ledger
+	// (ledger.Continuation), or "" when there is nothing to say; the generic
+	// ResumePrompt is used then. reason says why the job is resumed ("a usage
+	// limit", "a stall", ...).
+	Continuation func(jobID, reason string) string
+	// LedgerBlock returns the fenced ledger block (ledger.Block) appended to a
+	// context-handoff brief when the agent wrote no handoff of its own. Nil or ""
+	// adds nothing.
+	LedgerBlock func(jobID string) string
 	// HandoffFile returns where the agent was asked to write its handoff for a
 	// session (ctxguard.HandoffPath; injected because ctxguard imports this
 	// package). Nil means "no agent-written handoff": the fallback is used.
@@ -220,7 +229,14 @@ func (r *Runtime) Start(ctx context.Context, j *job.Job) error {
 	if j.Session == "" {
 		return r.launch(ctx, j, "")
 	}
-	return r.launch(ctx, j, r.resumePrompt(j.ID))
+	reason := "an interruption"
+	switch j.State {
+	case job.SuspendedLimit, job.WaitingReset:
+		reason = "a usage limit"
+	case job.Stalled:
+		reason = "a stall"
+	}
+	return r.launch(ctx, j, r.resumePrompt(j.ID, reason))
 }
 
 // Nudge resumes the session asking for a status report. It never runs beside a
@@ -358,8 +374,13 @@ func (r *Runtime) StartedAt(j *job.Job) time.Time {
 	return time.Time{}
 }
 
-func (r *Runtime) resumePrompt(jobID string) string {
+func (r *Runtime) resumePrompt(jobID, reason string) string {
 	p := ResumePrompt
+	if r.cfg.Continuation != nil {
+		if c := r.cfg.Continuation(jobID, reason); c != "" {
+			p = c
+		}
+	}
 	if r.cfg.Interrupted != nil {
 		if subs := r.cfg.Interrupted(jobID); len(subs) > 0 {
 			p += "\n\nThese sub-agents ended early; re-launch them if their work is still needed:\n- " +

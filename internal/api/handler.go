@@ -17,6 +17,7 @@ import (
 
 	"github.com/swapos-dev/swapos/internal/audit"
 	"github.com/swapos-dev/swapos/internal/job"
+	"github.com/swapos-dev/swapos/internal/ledger"
 	"github.com/swapos-dev/swapos/internal/supervisor"
 )
 
@@ -82,7 +83,14 @@ func WithSubmitValidator(v func(ctx context.Context, spec job.RunSpec) error) Op
 	return func(h *handler) { h.validateSpec = v }
 }
 
+// WithLedger adds the task ledger summary to GET /v1/jobs/{id}. summary returns
+// nil for a job without a ledger.
+func WithLedger(summary func(jobID string) *ledger.Summary) Option {
+	return func(h *handler) { h.ledger = summary }
+}
+
 type handler struct {
+	ledger       func(jobID string) *ledger.Summary
 	validateSpec func(ctx context.Context, spec job.RunSpec) error
 	b            Backend
 	logs         LogsFunc
@@ -345,7 +353,14 @@ func (h *handler) get(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, viewOf(j))
+	v := viewOf(j)
+	// TODO(job socket): the ledger holds file lists and command heads. When this route
+	// is served on the job socket, enforce ADR-0014 §6 (caller's own job and its
+	// descendants only) before attaching it, and add a test with a second job's identity.
+	if h.ledger != nil {
+		v.Ledger = h.ledger(id)
+	}
+	writeJSON(w, http.StatusOK, v)
 }
 
 func (h *handler) events(w http.ResponseWriter, r *http.Request) {

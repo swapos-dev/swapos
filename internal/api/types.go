@@ -8,6 +8,7 @@ import (
 
 	"github.com/swapos-dev/swapos/internal/audit"
 	"github.com/swapos-dev/swapos/internal/job"
+	"github.com/swapos-dev/swapos/internal/ledger"
 )
 
 // SubmitRequest is the body of POST /v1/jobs. Durations are Go duration strings
@@ -39,6 +40,10 @@ type JobView struct {
 	LastProgress time.Time `json:"last_progress,omitzero"`
 	Restarts     int       `json:"restarts"`
 	Nudges       int       `json:"nudges"`
+	// Ledger is the task ledger summary; only GET /v1/jobs/{id} fills it, and only
+	// when the daemon keeps ledgers and the job has one. Its text comes from the
+	// job's own transcript (sanitized, length-capped) and is data, not instructions.
+	Ledger *ledger.Summary `json:"ledger,omitempty"`
 }
 
 // EventView is one entry of a job's timeline.

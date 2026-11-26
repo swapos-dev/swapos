@@ -57,6 +57,20 @@ type Usage struct {
 	HeaderProbeModel string `yaml:"header_probe_model"`
 }
 
+// Ledger configures the task ledger.
+type Ledger struct {
+	// Retention is how long the ledger of a finished job is kept after its last
+	// update (a Go duration, e.g. "720h"); 0 = DefaultLedgerRetention.
+	Retention time.Duration `yaml:"retention"`
+}
+
+func (c *Config) ledgerRetention() time.Duration {
+	if c.Ledger.Retention > 0 {
+		return c.Ledger.Retention
+	}
+	return DefaultLedgerRetention
+}
+
 // Hooks selects the SwapOS hooks installed into every job's Claude Code run.
 type Hooks struct {
 	Policy   bool `yaml:"policy"`   // PreToolUse policy gate
@@ -132,6 +146,7 @@ type Config struct {
 
 	ContextWindows map[string]int64 `yaml:"context_windows"`
 	Hooks          Hooks            `yaml:"hooks"`
+	Ledger         Ledger           `yaml:"ledger"`
 }
 
 var (
@@ -282,6 +297,7 @@ func (c *Config) Validate() error {
 	}{
 		{"stall_after", c.StallAfter}, {"tool_timeout", c.ToolTimeout}, {"max_runtime", c.MaxRuntime},
 		{"reset_margin", c.ResetMargin}, {"handoff_grace", c.HandoffGrace},
+		{"ledger.retention", c.Ledger.Retention},
 	} {
 		if d.val < 0 {
 			bad("%s must not be negative", d.name)

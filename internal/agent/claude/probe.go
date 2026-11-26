@@ -20,6 +20,7 @@ import (
 
 	"github.com/swapos-dev/swapos/internal/clock"
 	"github.com/swapos-dev/swapos/internal/job"
+	"github.com/swapos-dev/swapos/internal/ledger"
 	"github.com/swapos-dev/swapos/internal/supervisor"
 )
 
@@ -61,6 +62,9 @@ type ProbeConfig struct {
 	// HandoffFile returns where the agent writes its handoff for a session
 	// (ctxguard.HandoffPath); optional. A non-empty file sets HandoffReady.
 	HandoffFile func(session string) (string, error)
+	// Ledger, when set, receives every new transcript line (main and sub-agent) as
+	// the probe reads it, and is flushed at the end of each Observe (SWAPOS-23).
+	Ledger *ledger.Store
 }
 
 // MaxTranscriptReset caps a reset time read from a transcript: a job can write a
@@ -146,6 +150,9 @@ func (p *Probe) Forget(jobID string) {
 	p.mu.Lock()
 	delete(p.jobs, jobID)
 	p.mu.Unlock()
+	if p.cfg.Ledger != nil {
+		p.cfg.Ledger.Forget(jobID)
+	}
 }
 
 // Observe implements supervisor.Probe.
@@ -183,7 +190,7 @@ func (p *Probe) observe(j *job.Job) (supervisor.Observation, error) {
 		js.subDir = filepath.Join(strings.TrimSuffix(path, ".jsonl"), "subagents")
 	}
 	main := js.file(path)
-	if err := p.read(main, path, true, now); err != nil {
+	if err := p.read(j.ID, main, path, true, now); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return obs, nil
 		}
@@ -194,7 +201,10 @@ func (p *Probe) observe(j *job.Job) (supervisor.Observation, error) {
 		if js.files[sp] == nil && len(js.files) > maxSubagentFiles {
 			break // the cap holds the memory a job can make us keep
 		}
-		_ = p.read(js.file(sp), sp, false, now) // a sub-agent file vanishing is not an error
+		_ = p.read(j.ID, js.file(sp), sp, false, now) // a sub-agent file vanishing is not an error
+	}
+	if p.cfg.Ledger != nil {
+		_ = p.cfg.Ledger.Flush(j.ID) // errors reach Ledger.OnError; observing goes on
 	}
 
 	var best, mtime time.Time
@@ -317,7 +327,7 @@ func (p *Probe) busy(js *jobState, j *job.Job, now time.Time) bool {
 }
 
 // read consumes the bytes appended to path since the last call.
-func (p *Probe) read(fs_ *fileState, path string, isMain bool, now time.Time) error {
+func (p *Probe) read(jobID string, fs_ *fileState, path string, isMain bool, now time.Time) error {
 	f, info, err := p.open(path)
 	if err != nil {
 		return err
@@ -365,6 +375,9 @@ func (p *Probe) read(fs_ *fileState, path string, isMain bool, now time.Time) er
 			fs_.skipFirst = false
 		}
 		for _, line := range bytes.Split(complete, []byte{'\n'}) {
+			if p.cfg.Ledger != nil {
+				p.cfg.Ledger.Add(jobID, line, isMain)
+			}
 			if e, ok := parseEntry(bytes.TrimSpace(line)); ok {
 				fs_.apply(&e, isMain, now)
 			}
