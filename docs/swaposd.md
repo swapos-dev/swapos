@@ -26,7 +26,7 @@ All keys are optional. Durations are Go durations (`30s`, `10m`). Unknown keys a
 | `socket` | `/run/swapos/swaposd.sock` as root, else see `docs/api.md` | API socket |
 | `tick` | `30s` | supervisor tick interval |
 | `claude_binary` | `claude` | the Claude Code CLI (looked up on `PATH` if not a path) |
-| `swapos_binary` | `swapos` next to `swaposd`, else `swapos` on `PATH` | used in the hook commands; only `A-Za-z0-9_./+@:,-` allowed, no `=` and no leading `-` (it ends up in a shell command), so no spaces, shell characters or `NAME=value` |
+| `swapos_binary` | `swapos` next to `swaposd`, else `swapos` on `PATH` | used in the hook and MCP server commands, as an absolute path: a bare name is looked up on the daemon's `PATH` at start (the daemon refuses to start if it is not found or the result is relative; with `job_user` a relative value is resolved against the daemon's directory and checked); only `A-Za-z0-9_./+@:,-` allowed, no `=` and no leading `-` (it ends up in a shell command), so no spaces, shell characters or `NAME=value` |
 | `session_store` | `<state_dir>/sessions` | shared session store (ADR-0004) |
 | `logs_dir` | `<state_dir>/logs` | per-job `stdout.jsonl` and `stderr.log` |
 | `cgroup_root` | auto | per-job cgroups below this directory. Empty = `/sys/fs/cgroup/swapos` if it exists and is writable, else cgroups are off. `none` = off. |
@@ -54,6 +54,7 @@ All keys are optional. Durations are Go durations (`30s`, `10m`). Unknown keys a
 | `hooks.notify` | `true` | install the UserPromptSubmit hook that gives a running parent job the events of its child jobs; the same notices also come through the PostToolUse hook when `hooks.outstore` and `hooks.ctxguard` are on (with them off, only on prompt submit). See [Notifier](#notifier) |
 | `notify.wake_debounce` | `2m` | how long after a child's final event (or the parent's own finish, if later) an idle parent is resumed, so that several children give one wake; `0` = at the next tick |
 | `notify.max_wakes` | `10` | how often one job is ever woken by its children, `0` to `100`; `0` = never |
+| `mcp.job_tools` | `true` | register `swapos mcp`, the job tools, as an MCP server in every agent job (`claude --mcp-config`, in both hook delivery modes). `job_status`, `job_wait` and `job_events` are then pre-approved; `job_submit` only when the job's `allowed_tools` lists it. With `/etc/claude-code/managed-mcp.json` present: unset = off with a warning, explicit `true` = the daemon refuses to start. See [mcp.md](mcp.md) |
 
 Paths must be absolute.
 
@@ -456,6 +457,13 @@ list is a query over the stored events; there is no separate table and no read m
 - A child cannot cause more than `notify.max_wakes` wakes of its parent. In a tree each level
   has its own limit, and a woken job that finishes again is news for its own parent.
 
+## Waiting on child jobs
+
+A job that waits for a child is not stalled (ADR-0006). While a job has a direct child that is
+not `done`, `failed` or `cancelled` (a `paused` one counts), it is neither nudged nor restarted
+for being quiet, and for one `stall_after` (its own, else the daemon's) after a child finished.
+`max_runtime` still applies.
+
 ## Hooks installed for jobs
 
 The hooks are the same in both delivery modes (`hooks.delivery`, ADR-0010):
@@ -515,8 +523,11 @@ sudo chmod 0644 /etc/claude-code/managed-settings.json
 The agent's environment gets `SWAPOS_STATE_DIR` and `SWAPOS_SOCKET`, so
 the hooks and any `swapos job …` call made by the agent use this daemon's state and socket.
 
+With `mcp.job_tools` on, every job also runs with `--mcp-config` naming `swapos mcp` on the job
+socket ([mcp.md](mcp.md), ADR-0015). It is separate from the hooks and their delivery mode.
+
 ## Not wired yet
 
 - Account pool and automatic switching: SWAPOS-18 (ADR-0005). One static account only.
-- Push channels for notifications (email, chat, webhooks) and MCP tools for job events.
+- Push channels for notifications (email, chat, webhooks).
 - Sub-agent re-launch hints on resume and the memory pre-fetch for handoffs (SWAPOS-40).

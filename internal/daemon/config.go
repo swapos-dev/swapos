@@ -82,6 +82,17 @@ type Notify struct {
 	MaxWakes int `yaml:"max_wakes"`
 }
 
+// MCP selects the MCP servers SwapOS registers in every job (ADR-0015).
+type MCP struct {
+	// JobTools registers `swapos mcp`, the job tools, in every agent job. Unset
+	// means on, but gives way to a managed MCP configuration; an explicit true
+	// does not (the daemon then refuses to start).
+	JobTools *bool `yaml:"job_tools"`
+}
+
+// jobToolsOn is mcp.job_tools with its default.
+func (c *Config) jobToolsOn() bool { return c.MCP.JobTools == nil || *c.MCP.JobTools }
+
 // Hooks selects the SwapOS hooks installed into every job's Claude Code run.
 type Hooks struct {
 	Policy   bool `yaml:"policy"`   // PreToolUse policy gate
@@ -162,6 +173,7 @@ type Config struct {
 	Hooks          Hooks            `yaml:"hooks"`
 	Ledger         Ledger           `yaml:"ledger"`
 	Notify         Notify           `yaml:"notify"`
+	MCP            MCP              `yaml:"mcp"`
 }
 
 var (
@@ -413,7 +425,10 @@ func (c *Config) ResolveCgroupRoot() string {
 
 // Effective renders the configuration as YAML for --check-config.
 func (c *Config) Effective() ([]byte, error) {
-	b, err := yaml.Marshal(c)
+	shown := *c
+	on := c.jobToolsOn()
+	shown.MCP.JobTools = &on
+	b, err := yaml.Marshal(&shown)
 	if err != nil {
 		return nil, err
 	}

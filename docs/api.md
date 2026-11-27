@@ -2,7 +2,8 @@
 
 `swaposd` exposes a small control API for jobs (ADR-0006). It is HTTP with JSON
 bodies, served over a **unix socket**, using only the Go standard library. The
-`swapos job …` commands are a client of it; scripts can use `curl --unix-socket`.
+`swapos job …` commands are a client of it; scripts can use `curl --unix-socket`. Agents get
+the job routes as MCP tools through `swapos mcp`, another client of it ([mcp.md](mcp.md)).
 
 ## Socket and access
 

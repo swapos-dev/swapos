@@ -60,7 +60,7 @@ Non-goals (v1): a new kernel or init system; multi-node clustering; a hosted Saa
 | CLI | Cobra | Shell completion, man pages. |
 | Web UI | SvelteKit static build, embedded with `go:embed` | No Node at runtime; served by swaposd over the tailnet only. |
 | State | SQLite (WAL) for swaposd state; Qdrant for vectors | No separate DB server for the control plane. |
-| Wire | gRPC between CLI/TUI and swaposd (unix socket); REST+SSE for Web UI; MCP (streamable HTTP) for agents | |
+| Wire | gRPC between CLI/TUI and swaposd (unix socket); REST+SSE for Web UI; MCP for agents: stdio per agent session ([ADR-0015](adr/0015-mcp-job-tools-over-stdio.md)); streamable HTTP later for remote clients | |
 
 Node.js is in the image only because the Claude Code CLI needs it; it runs inside
 the agent sandbox, not in the control plane.

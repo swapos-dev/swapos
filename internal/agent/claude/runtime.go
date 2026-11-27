@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -102,6 +103,12 @@ type RuntimeConfig struct {
 	// Settings is inline JSON (or a file path) passed as `--settings` to every
 	// run: the SwapOS hooks. Empty means no flag.
 	Settings string
+	// MCPConfig is inline JSON (or a file path) passed as `--mcp-config` to every
+	// run: the MCP servers SwapOS adds (ADR-0015). Empty means no flag.
+	MCPConfig string
+	// PreApproved are tools added to every run's --allowedTools beside the job
+	// spec's own; the stored spec is not changed.
+	PreApproved []string
 	// Interrupted lists sub-agents of the job that ended early, to re-launch.
 	Interrupted func(jobID string) []string
 	// Continuation returns the resume prompt built from the job's task ledger
@@ -1018,11 +1025,21 @@ func (r *Runtime) argv(s RunSpec, prompt, session string, newSession bool) []str
 		a = append(a, "--model", s.Model)
 	}
 	a = append(a, "--output-format", "stream-json", "--verbose")
-	if len(s.AllowedTools) > 0 {
-		a = append(a, "--allowedTools", strings.Join(s.AllowedTools, ","))
+	tools := slices.Clone(s.AllowedTools)
+	for _, t := range r.cfg.PreApproved {
+		if !slices.Contains(tools, t) {
+			tools = append(tools, t)
+		}
+	}
+	if len(tools) > 0 {
+		a = append(a, "--allowedTools", strings.Join(tools, ","))
 	}
 	if s.Effort != "" {
 		a = append(a, "--effort", s.Effort)
+	}
+	// --mcp-config takes several values: a flag or "--" must follow it.
+	if r.cfg.MCPConfig != "" {
+		a = append(a, "--mcp-config", r.cfg.MCPConfig)
 	}
 	if r.cfg.Settings != "" {
 		a = append(a, "--settings", r.cfg.Settings)

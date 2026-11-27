@@ -137,9 +137,13 @@ func (c *Client) Events(ctx context.Context, id string) ([]EventView, error) {
 }
 
 // EventsAfter returns a job's events of one kind with an id above after, oldest
-// first and at most MaxEventsFiltered of them; more counts those left out.
+// first and at most MaxEventsFiltered of them; more counts those left out. An
+// empty kind means every kind.
 func (c *Client) EventsAfter(ctx context.Context, id string, after int64, kind string) (evs []EventView, more int, err error) {
-	q := url.Values{"after": {strconv.FormatInt(after, 10)}, "kind": {kind}}
+	q := url.Values{"after": {strconv.FormatInt(after, 10)}}
+	if kind != "" {
+		q.Set("kind", kind)
+	}
 	data, hdr, err := c.roundTrip(ctx, http.MethodGet, jobPath(id, "/events"), q, nil)
 	if err != nil {
 		return nil, 0, err

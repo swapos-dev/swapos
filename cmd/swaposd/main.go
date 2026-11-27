@@ -68,6 +68,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "swaposd:", err)
 			return 1
 		}
+		// The same refusals as at start: swapos_binary and a managed MCP file.
+		if _, err := cfg.MCPConfig(); err != nil {
+			fmt.Fprintln(stderr, "swaposd:", err)
+			return 1
+		}
 		out, err := cfg.Effective()
 		if err != nil {
 			fmt.Fprintln(stderr, "swaposd:", err)

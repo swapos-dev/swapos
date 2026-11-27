@@ -44,6 +44,14 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	mcpConfig, err := cfg.MCPConfig()
+	if err != nil {
+		return err
+	}
+	if mcpConfig == "" && cfg.jobToolsOn() {
+		log.Warn("managed MCP configuration found: Claude Code refuses --mcp-config beside it, so the job tools are off",
+			"path", managedMCPFile)
+	}
 	if err := cfg.VerifyManaged(); err != nil {
 		return err
 	}
@@ -143,7 +151,11 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 		Logs:        cfg.LogsDir,
 		BaseEnv:     baseEnv(cfg),
 		Settings:    settings,
+		MCPConfig:   mcpConfig,
 		HandoffFile: func(session string) (string, error) { return ctxguard.HandoffPath(cfg.StateDir, session) },
+	}
+	if mcpConfig != "" {
+		rcfg.PreApproved = jobReadTools
 	}
 	rcfg.OnWorkdir = workdirRecorder(store)
 	rcfg.ResolvedDir = func(id string) (string, error) {
@@ -251,6 +263,8 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 			OpenHandoff: rt.OpenHandoff,   // per-job state dir with job_user, else <state_dir>/handoff
 			Clock:       clock.Real{},
 			Ledger:      lstore,
+
+			WaitingOnChild: waitingOnChild(store, clock.Real{}, cfg.supervisorConfig().StallAfter, log),
 		}),
 		rt:  rt,
 		log: log,
