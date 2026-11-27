@@ -202,7 +202,9 @@ the log files. Without an audit log both routes answer `501`.
 
 `pause`, `resume`, `kill` and `retry` take an optional body `{"reason": "…"}` and
 answer with the job's new `JobView`. Pausing is allowed from `queued`, `running`,
-`stalled` and `overrun`. A paused job is ignored by the supervisor until resumed
+`stalled`, `overrun`, `suspended_limit` and `waiting_reset`. `pause` and `kill` change
+the state only after nothing of the job runs; if that cannot be confirmed they answer
+with the error and the job keeps its state. A paused job is ignored by the supervisor until resumed
 or killed; the time on hold does not count toward its runtime limits.
 
 States: `queued`, `running`, `suspended_limit`, `waiting_reset`, `stalled`,

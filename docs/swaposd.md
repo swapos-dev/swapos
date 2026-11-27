@@ -192,7 +192,7 @@ kept, the daemon logs an `ALERT` at error level, once per change, naming the acc
 
 **Releasing the run copy.** A reaper (every `tick`) releases the lease of any job whose agent has
 exited and whose cgroup is empty, whatever state the job is in, so a `Stop` that failed (a tool
-outlived the kill) does not pin the copy; a finished job's failed `Stop` is logged by the tick. When
+outlived the kill) does not pin the copy; a failed `Stop` is logged by the tick. When
 a job resumes on another account the old copy is released only after the job's cgroup has been
 killed and is empty; if that fails the start fails and is retried. **At start**, before the pool
 starts, every run copy found in `accounts_run_dir` is a leftover from an earlier daemon (leases are
@@ -490,6 +490,33 @@ A job that waits for a child is not stalled (ADR-0006). While a job has a direct
 not `done`, `failed` or `cancelled` (a `paused` one counts), it is neither nudged nor restarted
 for being quiet, and for one `stall_after` (its own, else the daemon's) after a child finished.
 `max_runtime` still applies.
+
+## Stopping, limits and runtime
+
+Rules of ADR-0006 (last addendum). Jobs are untrusted and write their own transcript.
+
+- **No process outside `running`, `stalled`, `overrun`.** A job leaves these states, for any
+  reason (usage limit, no free account, done, failed, paused, cancelled), only after its process
+  tree has been stopped and is confirmed gone. `kill` and `pause` of a queued or waiting job do
+  the same. If that fails, the job keeps its state, a `stop.failed` event says why (once until
+  the state changes), the daemon tries again on every tick, and `kill` or `pause` return the
+  error.
+- **Pause** works for a job that runs, is queued, or waits for a limit reset or an account.
+  Resume queues it again, which starts the counters below and `max_runtime` over.
+- **Usage limits.** The agent is stopped and the job waits. The wait ends at the reset time (plus
+  `reset_margin`), or earlier when another account is free, or when a usage reading
+  (`usage.endpoint` or `usage.header_probe`) taken after the limit says the account is free. With
+  the static account, or without any usage reading, the same account is not tried before the
+  reset time. A reset time read from a transcript is at most 7 days ahead; without one, or with
+  one in the past, the job is probed every 5 minutes.
+- **Limit caps.** From the second limit in a row without any agent output, the resume waits at
+  least 1 minute, doubling to 30 minutes. At 8 in a row the job fails. At 100 limit suspensions
+  since it was queued it fails too, whatever it did in between. Both counts are in the
+  `limit.count` events.
+- **`max_runtime`** counts only the time spent `running`, `stalled` or `overrun` since the job
+  was last queued. Waiting for a limit or an account, paused and queued time do not count.
+- A kill over the job socket waits at most 1 minute for a job that is busy (being restarted or
+  stopped); after that it returns an error and can be sent again.
 
 ## Hooks installed for jobs
 
