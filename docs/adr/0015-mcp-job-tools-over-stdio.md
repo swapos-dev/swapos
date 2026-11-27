@@ -1,6 +1,6 @@
 # ADR-0015: MCP job tools over stdio
 
-- Status: proposed
+- Status: accepted (2026-11-27)
 - Date: 2026-11-27
 - Amends: docs/ARCHITECTURE.md §3 (the "Wire" row: MCP for agents)
 

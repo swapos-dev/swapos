@@ -56,6 +56,6 @@ done
 install -d /usr/share/swapos
 dpkg-query -W nvidia-container-toolkit nvidia-driver nvidia-kernel-dkms >/usr/share/swapos/build-info || true
 
-# mkosi images carry no apt; debos images do.
+# Drop apt caches if the image has apt.
 if command -v apt-get >/dev/null 2>&1; then apt-get clean; fi
 rm -rf /var/lib/apt/lists/* /usr/libexec/swapos-build

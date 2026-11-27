@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Stage the NVIDIA Container Toolkit apt source + pinned signing key under <dir>
-# (as <dir>/etc/apt/...). Runs on the build host; both mkosi and debos consume the tree.
+# (as <dir>/etc/apt/...). Runs on the build host; mkosi consumes the tree.
 set -euo pipefail
 dir=${1:?usage: nvidia-toolkit-repo.sh <dir>}
 here=$(cd "$(dirname "$0")" && pwd)

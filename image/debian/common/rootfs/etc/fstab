@@ -1,4 +1,4 @@
-# Root is added per tool (mkosi: gpt-auto; debos: LABEL=root, ro).
+# Root is added by mkosi (gpt-auto).
 LABEL=swapos-data /var/lib/swapos ext4 defaults,nofail,x-systemd.device-timeout=15s 0 2
 tmpfs /tmp           tmpfs defaults,nosuid,nodev 0 0
 tmpfs /var/tmp       tmpfs defaults,nosuid,nodev 0 0

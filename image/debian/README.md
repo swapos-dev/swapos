@@ -1,27 +1,26 @@
-# swapos-debian image (spike: mkosi vs debos)
+# swapos-debian image (mkosi)
 
-Two recipes for the **same** minimal Debian 13 (trixie) image, so ADR-0008 can pick the
-build tool on measured numbers (SWAPOS-56). Both are built and boot-tested only in
-GitHub Actions (`.github/workflows/image-debian-spike.yml`); a build needs about 15 GB
-of disk and KVM, so do not run it on a small machine.
+The Debian 13 (trixie) variant of SwapOS (ADR-0008). The image is built with **mkosi**,
+the tool chosen in ADR-0008 (debos was evaluated in a spike and dropped). Builds run only
+in GitHub Actions (`.github/workflows/image-debian-spike.yml`); a build needs about 15 GB
+of disk and rootless user namespaces, so do not run it on a small machine.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
-| `versions.env` | Pins: Debian snapshot timestamp, release, NVIDIA toolkit key fingerprint, tool versions |
-| `common/rootfs/` | Files shared by both images: `swaposd.service`, fstab, data-volume init, ssh/journald drop-ins, `finalize.sh` |
+| `versions.env` | Pins: Debian snapshot timestamp, release, NVIDIA toolkit key fingerprint, mkosi version |
+| `common/rootfs/` | Overlay files for the image: `swaposd.service`, fstab, data-volume init, ssh/journald drop-ins, `finalize.sh` |
 | `common/nvidia-toolkit-repo.sh` | Fetches NVIDIA's apt key, checks the fingerprint, stages the apt source |
 | `mkosi/` | `mkosi.conf`, `mkosi.repart/` (ESP + root), `mkosi.postinst.chroot` (targets mkosi v25.x) |
-| `debos/swapos-debian.yaml` | debos recipe (debootstrap, overlay, apt, image-partition, grub-efi) |
-| `build.sh <mkosi\|debos>` | Builds `out/swapos-debian-<tool>.{qcow2,raw}`, prints a `RESULT ...` line |
+| `build.sh mkosi` | Builds `out/swapos-debian-mkosi.{qcow2,raw}`, prints a `RESULT ...` line |
 | `smoke-debian.sh` | Minimal QEMU boot test. Temporary: replaced by the shared `image/smoke/smoke.sh` (SWAPOS-29) |
 
 ## Image content
 
 - Debian 13 from `snapshot.debian.org` at `DEBIAN_SNAPSHOT` (a bump is the OS update, ADR-0008).
   Security updates are not part of the snapshot pin (mkosi uses deb.debian.org for
-  `-security`; debos has no security source configured).
+  `-security`).
 - systemd, `linux-image-amd64`, cloud-init, openssh-server, containerd.
 - `/usr/sbin/swaposd` (static, from `make build`) with `swaposd.service`: `Delegate=yes`,
   output to journal and console.
@@ -40,21 +39,27 @@ of disk and KVM, so do not run it on a small machine.
   time and rejected unless its fingerprint equals `NVIDIA_CTK_KEY_FPR`. The toolkit
   package version is not pinned (their repo has no snapshots); the installed version is
   recorded in `/usr/share/swapos/build-info`.
-- UEFI boot in both (mkosi: systemd-boot + UKI; debos: grub-efi, removable path).
+- UEFI boot: systemd-boot + UKI.
+
+## Reproducible-build settings
+
+`build.sh` passes `--source-date-epoch` (derived from `DEBIAN_SNAPSHOT`) to mkosi, and
+`mkosi/mkosi.conf` sets a fixed `Seed=` so partition and filesystem UUIDs are deterministic.
+The workflow builds twice and compares the raw image hashes; the result is **informational
+only** and does not fail the job. **The image is not yet verified to be reproducible.**
 
 ## Build (CI only)
 
 ```
 make build
 image/debian/build.sh mkosi     # needs mkosi, systemd-repart, qemu-img
-image/debian/build.sh debos     # needs debos (container or package), KVM
 image/debian/smoke-debian.sh image/debian/out/swapos-debian-mkosi.qcow2 serial.log
 ```
 
 `build.sh` prints, for example:
 `RESULT tool=mkosi seconds=... qcow2_bytes=... raw_bytes=... raw_sha256=...`
 
-## Known gaps (spike)
+## Known gaps
 
 - Secure Boot / module signing (ADR-0008 rule 6) is not done.
 - cloud-init state is on tmpfs, so it re-runs on every boot; a real design keeps it on the data volume.

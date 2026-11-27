@@ -1,7 +1,7 @@
 name: image-debian-spike
 
-# SWAPOS-56: build the same Debian image with mkosi and with debos, boot both in QEMU,
-# and collect build time / size / reproducibility numbers for ADR-0008.
+# SWAPOS-56 / SWAPOS-77: build the swapos-debian image with mkosi (ADR-0008), boot it in QEMU,
+# and record build time and size. The second build and hash comparison is informational only.
 
 on:
   workflow_dispatch:
@@ -25,13 +25,9 @@ defaults:
 
 jobs:
   build:
-    name: build (${{ matrix.tool }})
+    name: build (mkosi)
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        tool: [mkosi, debos]
     steps:
       - uses: actions/checkout@v4
 
@@ -60,7 +56,6 @@ jobs:
             qemu-system-x86 qemu-utils ovmf gnupg curl ca-certificates
 
       - name: Install mkosi (pinned)
-        if: matrix.tool == 'mkosi'
         run: |
           . image/debian/versions.env
           sudo apt-get install -y --no-install-recommends \
@@ -74,68 +69,57 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           "$bindir/mkosi" --version
 
-      # debos: the upstream container image, not the (older) Ubuntu package. It bundles
-      # fakemachine + debootstrap and is the documented way to run debos; it uses /dev/kvm
-      # directly. Pin to a digest after the first green run (the step prints it).
-      - name: Set up debos container
-        if: matrix.tool == 'debos'
-        run: |
-          . image/debian/versions.env
-          docker pull "$DEBOS_IMAGE"
-          docker image inspect --format '{{index .RepoDigests 0}}' "$DEBOS_IMAGE" | tee -a "$GITHUB_STEP_SUMMARY"
-          kvm_gid=$(getent group kvm | cut -d: -f3)
-          {
-            echo "DEBOS=docker run --rm --device /dev/kvm --group-add ${kvm_gid} --user $(id -u):$(id -g) --security-opt apparmor=unconfined -e HOME=/tmp -v ${GITHUB_WORKSPACE}:${GITHUB_WORKSPACE} -w ${GITHUB_WORKSPACE} ${DEBOS_IMAGE}"
-          } >> "$GITHUB_ENV"
-
       - name: make build (static swaposd)
         run: make build
 
       - name: Build image (run 1)
         run: |
           mkdir -p logs
-          bash image/debian/build.sh "${{ matrix.tool }}" 2>&1 | tee "logs/build-${{ matrix.tool }}-1.log"
-          grep '^RESULT ' "logs/build-${{ matrix.tool }}-1.log" | tee logs/result-1.txt
+          bash image/debian/build.sh mkosi 2>&1 | tee "logs/build-mkosi-1.log"
+          grep '^RESULT ' "logs/build-mkosi-1.log" | tee logs/result-1.txt
 
       - name: Smoke test (boot in QEMU)
         run: |
-          bash image/debian/smoke-debian.sh "image/debian/out/swapos-debian-${{ matrix.tool }}.qcow2" \
-            "logs/serial-${{ matrix.tool }}.log" 2>&1 | tee "logs/smoke-${{ matrix.tool }}.log"
+          bash image/debian/smoke-debian.sh "image/debian/out/swapos-debian-mkosi.qcow2" \
+            "logs/serial-mkosi.log" 2>&1 | tee "logs/smoke-mkosi.log"
 
-      # Reproducibility: same inputs, second build, compare raw image hashes. Report only.
-      - name: Build image (run 2) and compare
+      # Informational only: same inputs, second build, compare raw image hashes. Reproducibility
+      # is not yet verified (ADR-0008); a DIFFERENT result does not fail the job.
+      - name: Build image (run 2) and compare (informational)
         if: always() && hashFiles('image/debian/out/*.raw') != ''
         run: |
-          OUT_DIR=image/debian/out2 bash image/debian/build.sh "${{ matrix.tool }}" 2>&1 | tee "logs/build-${{ matrix.tool }}-2.log"
-          grep '^RESULT ' "logs/build-${{ matrix.tool }}-2.log" | tee logs/result-2.txt
-          h1=$(sha256sum "image/debian/out/swapos-debian-${{ matrix.tool }}.raw" | cut -d' ' -f1)
-          h2=$(sha256sum "image/debian/out2/swapos-debian-${{ matrix.tool }}.raw" | cut -d' ' -f1)
+          OUT_DIR=image/debian/out2 bash image/debian/build.sh mkosi 2>&1 | tee "logs/build-mkosi-2.log"
+          grep '^RESULT ' "logs/build-mkosi-2.log" | tee logs/result-2.txt
+          h1=$(sha256sum "image/debian/out/swapos-debian-mkosi.raw" | cut -d' ' -f1)
+          h2=$(sha256sum "image/debian/out2/swapos-debian-mkosi.raw" | cut -d' ' -f1)
           if [ "$h1" = "$h2" ]; then r=identical; else r=DIFFERENT; fi
-          echo "REPRO tool=${{ matrix.tool }} result=$r sha1=$h1 sha2=$h2" | tee logs/repro.txt
+          echo "REPRO tool=mkosi result=$r sha1=$h1 sha2=$h2" | tee logs/repro.txt
 
       - name: Job summary
         if: always()
         run: |
           {
-            echo "### ${{ matrix.tool }}"
+            echo "### mkosi"
             echo '```'
             cat logs/result-1.txt logs/result-2.txt logs/repro.txt 2>/dev/null || echo "no results"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # A full artifact quota must not fail a build that passed.
       - name: Upload logs
-        if: always()
+        if: failure()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: logs-${{ matrix.tool }}
+          name: logs-mkosi
           path: logs/
           retention-days: 3
           if-no-files-found: warn
 
       - name: Upload image (qcow2)
-        if: success()
+        if: success() && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
-          name: image-${{ matrix.tool }}
-          path: image/debian/out/swapos-debian-${{ matrix.tool }}.qcow2
+          name: image-mkosi
+          path: image/debian/out/swapos-debian-mkosi.qcow2
           retention-days: 3

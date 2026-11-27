@@ -69,7 +69,7 @@ the agent sandbox, not in the control plane.
 
 - Two variants of the same system (ADR-0008): `swapos-alpine` (default, CPU-only,
   built with `alpine-make-vm-image` / mkimage) and `swapos-debian` (Debian 13,
-  systemd, NVIDIA GPU support, built with `mkosi` or `debos` after a spike).
+  systemd, NVIDIA GPU support, built with `mkosi`).
   Both output qcow2, raw, VMDK/OVA, plus cloud images (cloud-init).
 - Agent sandboxes are glibc (Debian slim) on both variants.
 - Read-only root, writable `/var/lib/swapos` for state, separate data volume.
