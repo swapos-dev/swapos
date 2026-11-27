@@ -58,6 +58,7 @@ func fullWorld(t *testing.T) (*diskWorld, *applyWorld) {
 	accountRun := a.s.run
 	a.s.sysBlock, a.s.sysDevBlock, a.s.devDir = d.s.sysBlock, d.s.sysDevBlock, d.s.devDir
 	a.s.mountinfo, a.s.swaps, a.s.openDisk = d.s.mountinfo, d.s.swaps, d.s.openDisk
+	a.s.deviceNumber = d.s.deviceNumber
 	d.s.dataDir = a.s.dataDir
 	a.s.run = func(ctx context.Context, stdin []byte, argv ...string) ([]byte, int, error) {
 		switch argv[0] {
@@ -77,7 +78,8 @@ func TestWizardFromBlankDisk(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("status %d:\n%s", code, out)
 	}
-	for _, want := range []string{"blank disk:  " + a.s.devDir + "/vdb, 2.0 GiB",
+	for _, want := range []string{"blank disk:  " + a.s.devDir + "/vdb, 2.0 GiB, model unknown, serial unknown",
+		"completely and verified to be blank before it is formatted", "bytes read: the disk is blank",
 		"not offered: " + a.s.devDir + "/vda", "Reboot now", `The admin "admin" is set up`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
@@ -259,7 +261,11 @@ func TestBootApply(t *testing.T) {
 		t.Errorf("unconfigured: %d %q", code, out)
 	}
 	a.configure(t, "admin")
-	if code, out := run(a); code != 0 || out != "swapos-admin: ok user=admin\n" {
+	c, err := a.s.loadAdminConfig()
+	must(t, err)
+	keys, err := c.keys()
+	must(t, err)
+	if code, out := run(a); code != 0 || out != "swapos-admin: ok user=admin keys="+keys[0].Fingerprint()+"\n" {
 		t.Errorf("configured: %d %q", code, out)
 	}
 	write(t, a.s.adminPath(), "{\"\x1b[2J\":1}", 0o600)
@@ -269,5 +275,73 @@ func TestBootApply(t *testing.T) {
 	write(t, a.s.mountinfo, rootMount, 0o644)
 	if code, out := run(a); code != 0 || !strings.Contains(out, "no data volume") {
 		t.Errorf("no data volume: %d %q", code, out)
+	}
+}
+
+func TestWizardRefusesAPrivateKeyAtEveryPrompt(t *testing.T) {
+	marker := "PRIVATE" + " KEY"
+	const secret = "c2VjcmV0c2VjcmV0"
+	pastes := map[string]string{
+		"openssh": "-----BEGIN OPENSSH " + marker + "-----\n" + secret + "\n\n" + secret +
+			"\n-----END OPENSSH " + marker + "-----\n",
+		"putty":     "PuTTY-User-Key-File-3: ssh-ed25519\n" + secret + "\nPrivate-MAC: 00\n",
+		"ssh2":      "---- BEGIN SSH2 ENCRYPTED " + marker + " ----\n" + secret + "\n---- END SSH2 ENCRYPTED " + marker + " ----\n",
+		"last line": "-----END RSA " + marker + "-----\n",
+		"one long line": "-----BEGIN " + marker + "-----" + strings.Repeat(secret, 2000) +
+			"\n" + secret + "\n-----END " + marker + "-----\n",
+		"marker late in a long line": strings.Repeat("x", 3*4096) + "-----END " + marker + "-----\n",
+	}
+	prompts := map[string]struct {
+		world func(t *testing.T) (*system, *applyWorld)
+		// before are the answers that lead to the prompt.
+		before string
+	}{
+		"disk": {func(t *testing.T) (*system, *applyWorld) {
+			_, a := fullWorld(t)
+			return a.s, a
+		}, ""},
+		"replace": {func(t *testing.T) (*system, *applyWorld) {
+			a := newApplyWorld(t)
+			a.configure(t, "admin")
+			return a.s, a
+		}, ""},
+		"user name": {func(t *testing.T) (*system, *applyWorld) {
+			a := newApplyWorld(t)
+			return a.s, a
+		}, ""},
+		"second user name": {func(t *testing.T) (*system, *applyWorld) {
+			a := newApplyWorld(t)
+			return a.s, a
+		}, "root\n"},
+		"keys": {func(t *testing.T) (*system, *applyWorld) {
+			a := newApplyWorld(t)
+			return a.s, a
+		}, "admin\n"},
+	}
+	for prompt, p := range prompts {
+		for format, paste := range pastes {
+			t.Run(prompt+" "+format, func(t *testing.T) {
+				s, a := p.world(t)
+				before, _ := os.ReadFile(s.adminPath())
+				// The wizard stops reading at the end of the key; "next" stays.
+				in := strings.NewReader(p.before + paste + "next\n")
+				var out bytes.Buffer
+				if code := s.main(0, nil, &oneByte{in}, &out, &out); code != 1 {
+					t.Errorf("status %d:\n%s", code, out.String())
+				}
+				if !strings.Contains(out.String(), "REFUSED") {
+					t.Errorf("no refusal:\n%s", out.String())
+				}
+				if strings.Contains(out.String(), secret) {
+					t.Error("repeated the private key")
+				}
+				if rest, _ := io.ReadAll(in); string(rest) != "next\n" {
+					t.Errorf("left %d bytes in the input: %.80q", len(rest), rest)
+				}
+				if after, _ := os.ReadFile(s.adminPath()); !bytes.Equal(before, after) || len(a.calls) != 0 {
+					t.Errorf("changed something: %q", a.calls)
+				}
+			})
+		}
 	}
 }

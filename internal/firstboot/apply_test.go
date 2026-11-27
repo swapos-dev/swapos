@@ -3,6 +3,7 @@
 package firstboot
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io/fs"
@@ -26,12 +27,24 @@ type applyWorld struct {
 	// homeOwner is the owner reported for everything below /home.
 	homeOwner int
 	chowned   map[string]string
+	// What "blkid -t LABEL=swapos-data" answers, and the device numbers.
+	labels  string
+	labelRC int
+	devnos  map[string]string
 }
 
 func newApplyWorld(t *testing.T) *applyWorld {
 	t.Helper()
 	w := &applyWorld{s: testSystem(t), homeOwner: 1001, chowned: map[string]string{}}
 	s := w.s
+	w.labels = s.devDir + "/vdb\n"
+	w.devnos = map[string]string{s.devDir + "/vdb": "254:16"}
+	s.deviceNumber = func(path string) (string, error) {
+		if n, ok := w.devnos[path]; ok {
+			return n, nil
+		}
+		return "", fs.ErrNotExist
+	}
 	write(t, s.mountinfo, rootMount+"30 21 254:16 / "+s.dataDir+" rw - ext4 "+s.devDir+"/vdb rw\n", 0o644)
 	write(t, s.passwd, "root:x:0:0:root:/root:/bin/sh\n"+
 		"daemon:x:2:2:daemon:/sbin:/sbin/nologin\n"+
@@ -54,8 +67,12 @@ func newApplyWorld(t *testing.T) *applyWorld {
 		return nil
 	}
 	s.run = func(_ context.Context, stdin []byte, argv ...string) ([]byte, int, error) {
-		if argv[0] == toolBlkid && slices.Contains(argv, "LABEL") { // only reads
-			return []byte(dataLabel + "\n"), 0, nil
+		if argv[0] == toolBlkid { // only reads
+			want := []string{toolBlkid, "-c", "/dev/null", "-t", "LABEL=swapos-data", "-o", "device"}
+			if !slices.Equal(argv, want) {
+				t.Errorf("blkid %q", argv)
+			}
+			return []byte(w.labels), w.labelRC, nil
 		}
 		w.calls = append(w.calls, strings.Join(argv, " ")+"|"+string(stdin))
 		if argv[0] == w.fail {
@@ -144,9 +161,9 @@ func mode(t *testing.T, path string) os.FileMode {
 func TestApplyCreatesTheAdmin(t *testing.T) {
 	w := newApplyWorld(t)
 	key := w.configure(t, "admin")
-	name, err := w.s.apply(context.Background())
-	if err != nil || name != "admin" {
-		t.Fatalf("apply = %q, %v", name, err)
+	res, err := w.s.apply(context.Background())
+	if err != nil || res.name != "admin" || len(res.keys) != 1 || len(res.restricted) != 0 {
+		t.Fatalf("apply = %+v, %v", res, err)
 	}
 	home := filepath.Join(w.s.homeBase, "admin")
 	want := []string{
@@ -215,6 +232,13 @@ func TestApplyKeepsTheKeysOfAnExistingUser(t *testing.T) {
 				chpasswd = chpasswd || strings.HasPrefix(c, toolChpass)
 				adduser = adduser || strings.HasPrefix(c, toolAdduser)
 			}
+			wantField := hash
+			if wantChpasswd {
+				wantField = "*"
+			}
+			if got, err := w.s.passwordField("alpine"); err != nil || got != wantField {
+				t.Errorf("password field %q (%v), want %q", got, err, wantField)
+			}
 			if adduser || chpasswd != wantChpasswd {
 				t.Errorf("commands %q, want chpasswd %v", w.calls, wantChpasswd)
 			}
@@ -225,17 +249,211 @@ func TestApplyKeepsTheKeysOfAnExistingUser(t *testing.T) {
 func TestMergeKeys(t *testing.T) {
 	a, err := ParsePublicKey(newKey(t) + " new-comment")
 	must(t, err)
+	other := newKey(t)
+	merge := func(old string) (string, int) {
+		got, restricted := mergeKeys([]byte(old), []PublicKey{a, a})
+		return string(got), len(restricted)
+	}
 	old := a.Type + " " + a.Blob + " old-comment\n"
-	if got := string(mergeKeys([]byte(old), []PublicKey{a, a})); got != old {
-		t.Errorf("duplicated a key: %q", got)
+	if got, n := merge(old); got != old || n != 0 {
+		t.Errorf("duplicated a key: %q, %d", got, n)
 	}
-	if got := string(mergeKeys(nil, []PublicKey{a, a})); got != a.Line()+"\n" {
-		t.Errorf("from nothing: %q", got)
+	if got, n := merge(""); got != a.Line()+"\n" || n != 0 {
+		t.Errorf("from nothing: %q, %d", got, n)
 	}
-	// A line with options is not the plain key.
-	restricted := "restrict " + a.Line() + "\n"
-	if got := string(mergeKeys([]byte(restricted), []PublicKey{a})); got != restricted+a.Line()+"\n" {
-		t.Errorf("with options: %q", got)
+	// With options: no unrestricted copy.
+	key := a.Type + " " + a.Blob
+	for _, old := range []string{
+		"restrict " + a.Line() + "\n",
+		"  no-pty,restrict\t" + key + "\n",
+		`command="echo two words",no-pty ` + key + " c\n",
+		`command="say \"hi there\"",from="*.example" ` + key + "\n",
+		"cert-authority " + key + "\n",
+	} {
+		if got, n := merge(old); got != old || n == 0 {
+			t.Errorf("%q: got %q, %d restricted", old, got, n)
+		}
+	}
+	// A line without options wins over one with options.
+	both := "restrict " + key + "\n" + key + "\n"
+	if got, n := merge(both); got != both || n != 0 {
+		t.Errorf("both: %q, %d", got, n)
+	}
+	// These do not hold the key.
+	for _, old := range []string{
+		"# " + key + "\n",
+		"  #restrict " + key + "\n",
+		other + " " + a.Blob + "\n",                   // only in a comment
+		`command="x ` + key + `" ` + other + "\n",     // only inside an option
+		"restrict " + other + " was " + a.Blob + "\n", // only in a comment
+	} {
+		if got, n := merge(old); got != old+a.Line()+"\n" || n != 0 {
+			t.Errorf("%q: got %q, %d restricted", old, got, n)
+		}
+	}
+}
+
+func TestApplyAddsNoUnrestrictedCopy(t *testing.T) {
+	w := newApplyWorld(t)
+	line := w.configure(t, "alpine")
+	home := filepath.Join(w.s.homeBase, "alpine")
+	w.addUser(t, "alpine", 1001, 1001, home, "*")
+	keys := filepath.Join(home, ".ssh", "authorized_keys")
+	old := `command="/bin/date" ` + line + "\n"
+	write(t, keys, old, 0o600)
+	var out bytes.Buffer
+	if code := w.s.main(0, []string{"apply"}, strings.NewReader(""), &out, &out); code != 0 {
+		t.Fatalf("status %d: %s", code, out.String())
+	}
+	k, err := ParsePublicKey(line)
+	must(t, err)
+	if !strings.Contains(out.String(), "swapos-admin: warning: key "+k.Fingerprint()+" is already") {
+		t.Errorf("console: %q", out.String())
+	}
+	if got := read(t, keys); got != old {
+		t.Errorf("authorized_keys = %q", got)
+	}
+	code, text := session(t, w.s, "\n")
+	if code != 0 || !strings.Contains(text, "Note: key "+k.Fingerprint()) {
+		t.Errorf("wizard: %d %s", code, text)
+	}
+}
+
+// foreignVolumes are the ways in which the mounted data volume is not provably
+// the only one that fstab could have mounted.
+func foreignVolumes() map[string]func(w *applyWorld) {
+	dev := func(w *applyWorld, name string) string { return w.s.devDir + "/" + name }
+	return map[string]func(w *applyWorld){
+		"two labelled disks": func(w *applyWorld) {
+			w.devnos[dev(w, "vdc")] = "254:32"
+			w.labels = dev(w, "vdb") + "\n" + dev(w, "vdc") + "\n"
+		},
+		"no labelled disk": func(w *applyWorld) { w.labels, w.labelRC = "", 2 },
+		"another disk has the label": func(w *applyWorld) {
+			w.devnos[dev(w, "vdc")] = "254:32"
+			w.labels = dev(w, "vdc") + "\n"
+		},
+		"search fails":      func(w *applyWorld) { w.labelRC = 4 },
+		"search is unclear": func(w *applyWorld) { w.labels = "" },
+		"no device number":  func(w *applyWorld) { w.devnos = nil },
+		"search does not run": func(w *applyWorld) {
+			run := w.s.run
+			w.s.run = func(ctx context.Context, stdin []byte, argv ...string) ([]byte, int, error) {
+				if argv[0] == toolBlkid {
+					return nil, -1, errors.New("signal: killed")
+				}
+				return run(ctx, stdin, argv...)
+			}
+		},
+	}
+}
+
+func TestApplyRefusesAForeignVolume(t *testing.T) {
+	for name, change := range foreignVolumes() {
+		t.Run(name, func(t *testing.T) {
+			w := newApplyWorld(t)
+			w.configure(t, "admin")
+			write(t, w.doasPath(), "permit nopass \"admin\"\n", 0o640)
+			change(w)
+			var out bytes.Buffer
+			code := w.s.main(0, []string{"apply"}, strings.NewReader(""), &out, &out)
+			if code != 1 || !strings.Contains(out.String(), "swapos-admin: FAILED") ||
+				!strings.Contains(out.String(), "no admin is set up") {
+				t.Errorf("status %d: %q", code, out.String())
+			}
+			if len(w.calls) != 0 {
+				t.Errorf("ran %q", w.calls)
+			}
+			w.noDoasRule(t)
+		})
+	}
+}
+
+func TestWizardRefusesAForeignVolume(t *testing.T) {
+	for name, change := range foreignVolumes() {
+		t.Run(name, func(t *testing.T) {
+			w := newApplyWorld(t)
+			change(w)
+			code, out := session(t, w.s, "admin\n"+newKey(t)+"\n\n")
+			if code != 1 || len(w.calls) != 0 || strings.Contains(out, "[2/3]") {
+				t.Fatalf("status %d, %q:\n%s", code, w.calls, out)
+			}
+			if _, err := os.Stat(w.s.adminPath()); err == nil {
+				t.Error("saved")
+			}
+		})
+	}
+}
+
+func TestNoOldDoasRuleSurvivesAFailedApply(t *testing.T) {
+	cases := map[string]func(t *testing.T, w *applyWorld){
+		"broken config":  func(t *testing.T, w *applyWorld) { write(t, w.s.adminPath(), "{", 0o600) },
+		"no config":      func(t *testing.T, w *applyWorld) { must(t, os.Remove(w.s.adminPath())) },
+		"no data volume": func(t *testing.T, w *applyWorld) { write(t, w.s.mountinfo, rootMount, 0o644) },
+		"tmpfs": func(t *testing.T, w *applyWorld) {
+			write(t, w.s.mountinfo, rootMount+"30 21 0:30 / "+w.s.dataDir+" rw - tmpfs tmpfs rw\n", 0o644)
+		},
+		"system account": func(t *testing.T, w *applyWorld) { w.addUser(t, "admin", 999, 999, "/", "*") },
+		"adduser fails":  func(_ *testing.T, w *applyWorld) { w.fail = toolAdduser },
+		"chpasswd fails": func(_ *testing.T, w *applyWorld) { w.fail = toolChpass },
+		"doas -C fails":  func(_ *testing.T, w *applyWorld) { w.fail = toolDoas },
+		"keys fail":      func(_ *testing.T, w *applyWorld) { w.homeOwner = 4242 },
+	}
+	for name, change := range cases {
+		t.Run(name, func(t *testing.T) {
+			w := newApplyWorld(t)
+			w.configure(t, "admin")
+			write(t, w.doasPath(), "permit nopass \"earlier\"\n", 0o640)
+			change(t, w)
+			if _, err := w.s.apply(context.Background()); err == nil {
+				t.Fatal("applied")
+			}
+			w.noDoasRule(t)
+		})
+	}
+}
+
+func TestApplyOfAChangedAdminReplacesTheDoasRule(t *testing.T) {
+	w := newApplyWorld(t)
+	w.configure(t, "first")
+	_, err := w.s.apply(context.Background())
+	must(t, err)
+	w.configure(t, "second")
+	// The old rule is gone before anything is done for the new admin.
+	run := w.s.run
+	w.s.run = func(ctx context.Context, stdin []byte, argv ...string) ([]byte, int, error) {
+		if argv[0] == toolAdduser {
+			w.noDoasRule(t)
+		}
+		return run(ctx, stdin, argv...)
+	}
+	w.homeOwner = 1001
+	_, err = w.s.apply(context.Background())
+	must(t, err)
+	got := read(t, w.doasPath())
+	if strings.Contains(got, "first") || !strings.Contains(got, `permit nopass "second"`) {
+		t.Errorf("doas rule %q", got)
+	}
+}
+
+func TestApplyAndWizardRefuseAWritableVolumeRoot(t *testing.T) {
+	for mode, ok := range map[os.FileMode]bool{0o700: true, 0o755: true, 0o775: false, 0o757: false, 0o777 | os.ModeSticky: false} {
+		t.Run(mode.String(), func(t *testing.T) {
+			w := newApplyWorld(t)
+			w.configure(t, "admin")
+			must(t, os.Chmod(w.s.dataDir, mode))
+			_, err := w.s.apply(context.Background())
+			if (err == nil) != ok {
+				t.Errorf("apply = %v", err)
+			}
+			code, out := session(t, w.s, "\n")
+			if (code == 0) != ok || (!ok && (strings.Contains(out, "[2/3]") || !strings.Contains(out, "writable by group or others"))) {
+				t.Errorf("wizard status %d:\n%s", code, out)
+			}
+			if !ok {
+				w.noDoasRule(t)
+			}
+		})
 	}
 }
 
@@ -259,6 +477,12 @@ func TestApplyRefusesAccounts(t *testing.T) {
 		},
 		"leftover": func(t *testing.T, w *applyWorld) { mkdir(t, filepath.Join(w.s.homeBase, "leftover"), 0o755) },
 		"badfile":  func(t *testing.T, w *applyWorld) { appendTo(t, w.s.passwd, "garbage\n") },
+		"nologin": func(t *testing.T, w *applyWorld) {
+			appendTo(t, w.s.passwd, "nologin:x:1001:1001::"+w.s.homeBase+"/nologin:/sbin/nologin\n")
+		},
+		"falseshell": func(t *testing.T, w *applyWorld) {
+			appendTo(t, w.s.passwd, "falseshell:x:1001:1001::"+w.s.homeBase+"/falseshell:/bin/false\n")
+		},
 	}
 	for name, setup := range cases {
 		t.Run(name, func(t *testing.T) {

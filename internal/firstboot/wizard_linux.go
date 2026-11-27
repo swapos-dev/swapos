@@ -64,13 +64,28 @@ func (w *wizard) say(format string, args ...any) {
 
 var errLineTooLong = errors.New("the line is too long")
 
-// readLine returns the next line without surrounding white space. ok is false at
+var errPrivateKeyPasted = errors.New("a private key was pasted; the wizard stops here")
+
+// keyMarks says what a line, however long, shows of a private key.
+type keyMarks struct {
+	private bool // it looks like part of one
+	end     bool // it holds the last line of one
+}
+
+// readRaw returns the next line without surrounding white space. ok is false at
 // the end of the input.
-func (w *wizard) readLine() (line string, ok bool, err error) {
+func (w *wizard) readRaw() (line string, marks keyMarks, ok bool, err error) {
 	var b []byte
 	long := false
-	for {
+	for first := true; ; first = false {
 		chunk, err := w.in.ReadSlice('\n')
+		text := strings.TrimSpace(string(chunk))
+		if (first && looksPrivate(text)) || strings.Contains(text, "PRIVATE KEY") {
+			marks.private = true
+		}
+		if (first && endsPrivateKey(text)) || strings.Contains(text, "-----END") {
+			marks.end = true
+		}
 		if len(b)+len(chunk) > maxKeyLine+2 {
 			long = true
 		} else {
@@ -80,14 +95,29 @@ func (w *wizard) readLine() (line string, ok bool, err error) {
 		case errors.Is(err, bufio.ErrBufferFull):
 			continue
 		case errors.Is(err, io.EOF):
-			return "", false, nil
+			return "", marks, false, nil
 		case err != nil:
-			return "", false, err
+			return "", marks, false, err
 		case long:
-			return "", true, errLineTooLong
+			return "", marks, true, errLineTooLong
 		}
-		return strings.TrimSpace(string(b)), true, nil
+		return strings.TrimSpace(string(b)), marks, true, nil
 	}
+}
+
+// readLine is the only way an answer is read, at every prompt. A private key is
+// refused wherever it is pasted, never repeated, and the rest of the paste is
+// read away.
+func (w *wizard) readLine() (line string, ok bool, err error) {
+	line, marks, ok, err := w.readRaw()
+	if marks.private {
+		w.say("REFUSED: %v", ErrPrivateKey)
+		if !marks.end {
+			w.discardPrivateKey()
+		}
+		return "", false, errPrivateKeyPasted
+	}
+	return line, ok, err
 }
 
 func (w *wizard) ask(prompt string) (string, bool, error) {
@@ -104,11 +134,17 @@ func (w *wizard) dataVolumeStep(ctx context.Context) error {
 	}
 	if mounted {
 		w.say("Already mounted: %s at %s.", m.source, w.s.dataDir)
-		out, exit, err := w.s.run(ctx, nil, toolBlkid, "-p", "-c", "/dev/null", "-s", "LABEL", "-o", "value", m.source)
-		if err != nil || exit != 0 || strings.TrimSpace(string(out)) != dataLabel {
-			w.say("WARNING: its label is not %q, so the image will not mount it at the next boot.", dataLabel)
+		// The same checks as at every boot: settings are saved only where apply
+		// accepts them.
+		if err := w.s.checkDataDevice(ctx, m); err != nil {
+			return err
 		}
-		return nil
+		root, err := w.s.openRootOnlyDir(w.s.dataDir)
+		if err != nil {
+			return fmt.Errorf("the data volume cannot be used: %w; check what is on it, "+
+				"then make its top directory belong to root and not writable by group or others", err)
+		}
+		return root.Close()
 	}
 	if err := w.makeDataVolume(ctx); err != nil {
 		return err
@@ -137,19 +173,23 @@ func (w *wizard) makeDataVolume(ctx context.Context) error {
 		return fmt.Errorf("cannot list the disks: %w", err)
 	}
 	var offered []string
+	listed := map[string]diskInfo{}
 	for _, d := range disks {
 		if d.reason != "" {
 			w.say("  not offered: %s (%s)", d.path, d.reason)
 			continue
 		}
 		offered = append(offered, d.path)
-		w.say("  blank disk:  %s, %s", d.path, gib(d.size))
+		listed[d.path] = d
+		w.say("  blank disk:  %s, %s", d.path, d.id.describe())
 	}
 	if len(offered) == 0 {
 		w.say("No completely blank disk of 1 GiB or more. Attach an empty disk and run swapos init again.")
 		return nil
 	}
-	w.say("The data volume is made on one blank disk. Check that it is the right one.")
+	w.say("The data volume is made on one blank disk. Check that it is the right one.\n" +
+		"So far only the start and the end of each disk were checked. The chosen disk is read\n" +
+		"completely and verified to be blank before it is formatted; on large disks this takes long.")
 	answer, ok, err := w.ask("Type the full path of the disk to format (empty to skip): ")
 	if err != nil {
 		return err
@@ -161,8 +201,7 @@ func (w *wizard) makeDataVolume(ctx context.Context) error {
 	if !slices.Contains(offered, answer) {
 		return errors.New("that is not one of the offered disks; nothing was formatted")
 	}
-	w.say("Formatting %s ...", answer)
-	if err := w.s.formatDisk(ctx, answer); err != nil {
+	if err := w.s.formatDisk(ctx, listed[answer], w.out); err != nil {
 		return err
 	}
 	w.formatted = true
@@ -270,11 +309,6 @@ func (w *wizard) askKeys() ([]PublicKey, error) {
 			break
 		}
 		k, err := ParsePublicKey(line)
-		if errors.Is(err, ErrPrivateKey) {
-			w.say("REFUSED: %v", err)
-			w.discardPrivateKey()
-			return nil, errors.New("a private key was pasted; nothing was saved")
-		}
 		if err != nil {
 			rejected++
 			w.say("Rejected a line: %v", err)
@@ -299,17 +333,19 @@ func (w *wizard) askKeys() ([]PublicKey, error) {
 	return keys, nil
 }
 
+// endsPrivateKey recognises the last line of the usual private key formats.
+func endsPrivateKey(line string) bool {
+	return strings.HasPrefix(line, "-----END") || strings.HasPrefix(line, "---- END") ||
+		strings.HasPrefix(line, "Private-MAC:")
+}
+
 // discardPrivateKey reads the rest of a pasted private key, so that it does not
 // end up at the shell prompt (and in its history) when the wizard exits.
 func (w *wizard) discardPrivateKey() {
 	w.say("Discarding the rest of it (press Ctrl-D if nothing more follows) ...")
 	for {
-		line, ok, err := w.readLine()
-		if errors.Is(err, errLineTooLong) {
-			continue
-		}
-		if err != nil || !ok || strings.HasPrefix(line, "-----END") ||
-			strings.HasPrefix(line, "---- END") || strings.HasPrefix(line, "Private-MAC:") {
+		_, marks, ok, err := w.readRaw()
+		if (err != nil && !errors.Is(err, errLineTooLong)) || !ok || marks.end {
 			return
 		}
 	}
@@ -318,15 +354,18 @@ func (w *wizard) discardPrivateKey() {
 // --- Step C -----------------------------------------------------------------
 
 func (w *wizard) applyStep(ctx context.Context) error {
-	name, err := w.s.apply(ctx)
+	res, err := w.s.apply(ctx)
 	if errors.Is(err, errNotConfigured) {
 		w.say("No admin is configured: nothing to apply.")
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("cannot set up the admin: %w", err)
+		return fmt.Errorf("cannot set up the admin (the doas rule of swapos init is not in place): %w", err)
+	}
+	for _, k := range res.restricted {
+		w.say("Note: %s.", restrictedNote(k))
 	}
 	w.say("The admin %q is set up: log in with one of the keys; doas gives root without a password.\n"+
-		"The same happens at every boot.", name)
+		"The same happens at every boot.", res.name)
 	return nil
 }

@@ -22,6 +22,7 @@ type account struct {
 	name     string
 	uid, gid int
 	home     string
+	shell    string
 }
 
 // records reads a colon separated account file.
@@ -59,7 +60,7 @@ func (s *system) lookupUser(name string) (*account, error) {
 		if err1 != nil || err2 != nil {
 			return nil, fmt.Errorf("%s: bad ids for %s", s.passwd, name)
 		}
-		return &account{name: name, uid: uid, gid: gid, home: f[5]}, nil
+		return &account{name: name, uid: uid, gid: gid, home: f[5], shell: f[6]}, nil
 	}
 	return nil, nil
 }
@@ -125,6 +126,12 @@ func (s *system) checkAdminAccount(name string) (*account, error) {
 	}
 	if filepath.Dir(a.home) != s.homeBase || filepath.Clean(a.home) != a.home {
 		return nil, fmt.Errorf("the home directory of %q is not directly in %s", name, s.homeBase)
+	}
+	// sshd accepts such a login (the shell exists and is executable) but runs
+	// every command through the shell: the admin could do nothing, not even doas.
+	if base := filepath.Base(a.shell); base == "nologin" || base == "false" {
+		return nil, fmt.Errorf("%q has the shell %q, which refuses logins: choose another name, or give the account a login shell",
+			name, a.shell)
 	}
 	return a, nil
 }

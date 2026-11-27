@@ -3,6 +3,7 @@
 package firstboot
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -11,7 +12,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // fakeDisk is a disk of the given size whose bytes are zero except at data.
@@ -19,16 +22,46 @@ type fakeDisk struct {
 	size    int64
 	data    []int64 // offsets of non-zero bytes
 	readErr error
+	// errAt and shortAt, if not 0, make the read that covers that offset fail or
+	// stop there.
+	errAt, shortAt int64
+	// onRead runs before each read, onClose after each close of a handle.
+	onRead  func(off int64)
+	onClose func()
+	read    int64 // bytes read
+	held    bool  // a handle is open
+}
+
+// handle is an exclusively opened fakeDisk.
+type handle struct{ *fakeDisk }
+
+func (h handle) Close() error {
+	h.held = false
+	if h.onClose != nil {
+		h.onClose()
+	}
+	return nil
 }
 
 func (d *fakeDisk) ReadAt(p []byte, off int64) (int, error) {
+	if d.onRead != nil {
+		d.onRead(off)
+	}
 	if d.readErr != nil {
 		return 0, d.readErr
 	}
+	covers := func(at int64) bool { return at != 0 && off <= at && at < off+int64(len(p)) }
+	if covers(d.errAt) {
+		return 0, errors.New("I/O error")
+	}
 	n := len(p)
 	if off+int64(n) > d.size {
-		n = int(d.size - off)
+		n = int(max(d.size-off, 0))
 	}
+	if covers(d.shortAt) {
+		n = int(d.shortAt - off)
+	}
+	d.read += int64(n)
 	clear(p)
 	for _, o := range d.data {
 		if o >= off && o < off+int64(n) {
@@ -40,8 +73,6 @@ func (d *fakeDisk) ReadAt(p []byte, off int64) (int, error) {
 	}
 	return n, nil
 }
-
-func (d *fakeDisk) Close() error { return nil }
 
 const (
 	rootMount = "21 1 254:1 / / ro,relatime - ext4 /dev/vda1 ro\n"
@@ -59,9 +90,20 @@ type diskWorld struct {
 	labelRC int
 	mkfsRC  int
 	openErr error
-	// onProbe runs at every blkid -p, to change the world between two probes.
-	onProbe func()
+	// listed is vdb as the list recorded it, before a test changes the world.
+	listed diskInfo
+	out    bytes.Buffer // what formatDisk printed
 }
+
+// format formats /dev/<name> as if the list had shown it with vdb's identity.
+func (w *diskWorld) format(t *testing.T, name string) error {
+	t.Helper()
+	d := w.listed
+	d.path = w.s.devDir + "/" + name
+	return w.s.formatDisk(context.Background(), d, &w.out)
+}
+
+func (w *diskWorld) vdb() *fakeDisk { return w.disks[filepath.Join(w.s.devDir, "vdb")] }
 
 func (w *diskWorld) addDisk(t *testing.T, name, devno string, size int64) {
 	t.Helper()
@@ -97,7 +139,14 @@ func newDiskWorld(t *testing.T) *diskWorld {
 		if !ok {
 			return nil, os.ErrNotExist
 		}
-		return d, nil
+		if d.held {
+			return nil, syscall.EBUSY
+		}
+		d.held = true
+		return handle{d}, nil
+	}
+	w.s.deviceNumber = func(path string) (string, error) {
+		return sysValue(filepath.Join(w.s.sysBlock, filepath.Base(path), "dev"))
 	}
 	w.s.run = func(_ context.Context, stdin []byte, argv ...string) ([]byte, int, error) {
 		if stdin != nil {
@@ -106,13 +155,16 @@ func newDiskWorld(t *testing.T) *diskWorld {
 		w.calls = append(w.calls, argv)
 		switch {
 		case argv[0] == toolBlkid && argv[1] == "-p":
-			if w.onProbe != nil {
-				w.onProbe()
-			}
 			return nil, w.blkidP, nil
 		case argv[0] == toolBlkid:
 			return []byte(w.labels), w.labelRC, nil
 		case argv[0] == toolMkfs:
+			// mke2fs refuses a device that somebody else holds.
+			for path, d := range w.disks {
+				if d.held {
+					t.Errorf("mkfs ran while %s was held", path)
+				}
+			}
 			return []byte("mke2fs says no"), w.mkfsRC, nil
 		case argv[0] == toolMount:
 			dev, point := argv[len(argv)-2], argv[len(argv)-1]
@@ -121,11 +173,17 @@ func newDiskWorld(t *testing.T) *diskWorld {
 			defer f.Close()
 			_, err = f.WriteString("30 21 254:16 / " + point + " rw,noatime - ext4 " + dev + " rw\n")
 			must(t, err)
+			w.labels, w.labelRC = dev+"\n", 0
 			return nil, 0, nil
 		}
 		t.Errorf("unexpected command %v", argv)
 		return nil, 1, nil
 	}
+	w.listed = w.s.inspectDisk(context.Background(), "vdb")
+	if w.listed.reason != "" {
+		t.Fatalf("vdb is not blank: %s", w.listed.reason)
+	}
+	w.calls, w.vdb().read = nil, 0
 	return w
 }
 
@@ -223,7 +281,7 @@ func TestDiskRefusals(t *testing.T) {
 			if got := w.offered(t); slices.Contains(got, "vdb") {
 				t.Fatalf("offered %v", got)
 			}
-			if err := w.s.formatDisk(context.Background(), w.s.devDir+"/vdb"); err == nil {
+			if err := w.format(t, "vdb"); err == nil {
 				t.Error("formatDisk succeeded")
 			}
 			if w.ran(toolMkfs) != 0 {
@@ -246,7 +304,7 @@ func TestVirtualNamesAreSkipped(t *testing.T) {
 func TestFormatDisk(t *testing.T) {
 	w := newDiskWorld(t)
 	dev := w.s.devDir + "/vdb"
-	must(t, w.s.formatDisk(context.Background(), dev))
+	must(t, w.format(t, "vdb"))
 	var mkfs []string
 	probed := false
 	for _, c := range w.calls {
@@ -260,7 +318,7 @@ func TestFormatDisk(t *testing.T) {
 			}
 		}
 	}
-	if want := []string{toolMkfs, "-q", "-L", "swapos-data", dev}; !slices.Equal(mkfs, want) {
+	if want := []string{toolMkfs, "-q", "-E", "nodiscard", "-L", "swapos-data", dev}; !slices.Equal(mkfs, want) {
 		t.Errorf("mkfs argv %q, want %q (no force flag)", mkfs, want)
 	}
 	fi, err := os.Stat(w.s.dataDir)
@@ -280,7 +338,7 @@ func TestFormatDiskRechecksJustBeforeMkfs(t *testing.T) {
 	}
 	// Something writes to the disk between the listing and the confirmation.
 	w.disks[w.s.devDir+"/vdb"].data = []int64{1024}
-	if err := w.s.formatDisk(context.Background(), w.s.devDir+"/vdb"); !errors.Is(err, errNotBlank) {
+	if err := w.format(t, "vdb"); !errors.Is(err, errNotBlank) {
 		t.Fatalf("formatDisk = %v", err)
 	}
 	if w.ran(toolMkfs) != 0 {
@@ -305,7 +363,7 @@ func TestFormatDiskRefusals(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w := newDiskWorld(t)
 			c.setup(w)
-			if err := w.s.formatDisk(context.Background(), w.s.devDir+"/"+c.path); err == nil {
+			if err := w.format(t, c.path); err == nil {
 				t.Fatal("formatDisk succeeded")
 			}
 			if w.ran(toolMkfs) != 0 {
@@ -318,7 +376,7 @@ func TestFormatDiskRefusals(t *testing.T) {
 func TestFormatDiskStopsWhenMkfsFails(t *testing.T) {
 	w := newDiskWorld(t)
 	w.mkfsRC = 1
-	err := w.s.formatDisk(context.Background(), w.s.devDir+"/vdb")
+	err := w.format(t, "vdb")
 	if err == nil || !strings.Contains(err.Error(), "mke2fs says no") {
 		t.Fatalf("formatDisk = %v", err)
 	}
@@ -356,5 +414,195 @@ func TestDataVolume(t *testing.T) {
 		if ok != c.ok || (err != nil) != c.wantErr {
 			t.Errorf("%s: dataVolume = %v, %v", c.name, ok, err)
 		}
+	}
+}
+
+func TestFormatDiskReadsTheWholeDisk(t *testing.T) {
+	w := newDiskWorld(t)
+	must(t, w.format(t, "vdb"))
+	if size := w.vdb().size; w.vdb().read < size {
+		t.Errorf("read %d of %d bytes", w.vdb().read, size)
+	}
+	for _, want := range []string{"Press Ctrl-C to stop", "(50%)", "(100%)",
+		"all " + strconv.FormatInt(2<<30, 10) + " bytes read: the disk is blank"} {
+		if !strings.Contains(w.out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, w.out.String())
+		}
+	}
+	if w.ran(toolMkfs) != 1 {
+		t.Errorf("mkfs ran %d times", w.ran(toolMkfs))
+	}
+}
+
+func TestFullReadRefusals(t *testing.T) {
+	const size = int64(2 << 30)
+	cases := map[string]func(d *fakeDisk){
+		"data in the middle":  func(d *fakeDisk) { d.data = []int64{size / 2} },
+		"after the first end": func(d *fakeDisk) { d.data = []int64{zeroSpan} },
+		"before the last end": func(d *fakeDisk) { d.data = []int64{size - zeroSpan - 1} },
+		"chunk boundary":      func(d *fakeDisk) { d.data = []int64{100*verifyChunk - 1} },
+		"read error":          func(d *fakeDisk) { d.errAt = size / 2 },
+		"short read":          func(d *fakeDisk) { d.shortAt = size / 2 },
+		"larger than listed":  func(d *fakeDisk) { d.size += 512 },
+		"smaller than listed": func(d *fakeDisk) { d.size -= 512 },
+	}
+	for name, change := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel() // reading a whole disk takes a while with -race
+			w := newDiskWorld(t)
+			change(w.vdb())
+			// The cheap checks behind the list do not see any of these.
+			if got := w.offered(t); !slices.Equal(got, []string{"vdb"}) && name != "smaller than listed" {
+				t.Fatalf("offered %v", got)
+			}
+			if err := w.format(t, "vdb"); !errors.Is(err, errNotBlank) {
+				t.Fatalf("formatDisk = %v", err)
+			}
+			if w.ran(toolMkfs) != 0 {
+				t.Fatal("mkfs ran")
+			}
+			if w.vdb().held {
+				t.Error("the disk is still held")
+			}
+		})
+	}
+}
+
+func TestFullReadCanBeInterrupted(t *testing.T) {
+	cases := map[string]func(t *testing.T, cancel context.CancelFunc){
+		"cancelled": func(_ *testing.T, cancel context.CancelFunc) { cancel() },
+		// A real SIGINT: formatDisk catches it while it reads.
+		"Ctrl-C": func(t *testing.T, _ context.CancelFunc) {
+			must(t, syscall.Kill(os.Getpid(), syscall.SIGINT))
+			time.Sleep(500 * time.Millisecond) // delivery is asynchronous
+		},
+	}
+	for name, interrupt := range cases {
+		t.Run(name, func(t *testing.T) {
+			w := newDiskWorld(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := false
+			var after int64
+			w.vdb().onRead = func(off int64) {
+				if off == 1<<30 && !done {
+					done = true
+					interrupt(t, cancel)
+				} else if done {
+					after++
+				}
+			}
+			if err := w.s.formatDisk(ctx, w.listed, &w.out); !errors.Is(err, errInterrupted) {
+				t.Fatalf("formatDisk = %v", err)
+			}
+			if w.ran(toolMkfs) != 0 || after != 0 || w.vdb().held {
+				t.Errorf("mkfs ran %d times, %d reads after the interrupt, held %v",
+					w.ran(toolMkfs), after, w.vdb().held)
+			}
+		})
+	}
+}
+
+func TestFormatDiskNeedsTheListedDisk(t *testing.T) {
+	attr := func(file, value string) func(t *testing.T, w *diskWorld) {
+		return func(t *testing.T, w *diskWorld) {
+			write(t, filepath.Join(w.s.sysBlock, "vdb", file), value+"\n", 0o644)
+		}
+	}
+	changes := map[string]func(t *testing.T, w *diskWorld){
+		"device number": attr("dev", "254:32"),
+		"size":          attr("size", "8388608"),
+		"serial":        attr("serial", "other"),
+		"device serial": attr("device/serial", "other"),
+		"wwid":          attr("wwid", "other"),
+		"device wwid":   attr("device/wwid", "other"),
+		"model":         attr("device/model", "other"),
+		"sequence":      attr("diskseq", "99"),
+		"sequence gone": func(t *testing.T, w *diskWorld) {
+			must(t, os.Remove(filepath.Join(w.s.sysBlock, "vdb", "diskseq")))
+		},
+	}
+	// When the change happens: after the listing, during the full read, or after
+	// the exclusive handle is closed, just before mkfs.
+	when := map[string]func(t *testing.T, w *diskWorld, change func()){
+		"after the listing": func(_ *testing.T, _ *diskWorld, change func()) { change() },
+		"during the read": func(_ *testing.T, w *diskWorld, change func()) {
+			w.vdb().onRead = func(off int64) {
+				if off == 1<<30 {
+					change()
+				}
+			}
+		},
+		"after the read": func(_ *testing.T, w *diskWorld, change func()) { w.vdb().onClose = change },
+	}
+	for name, change := range changes {
+		for moment, at := range when {
+			t.Run(name+" "+moment, func(t *testing.T) {
+				t.Parallel() // reading a whole disk takes a while with -race
+				w := newDiskWorld(t)
+				attr("diskseq", "7")(t, w)
+				w.listed = w.s.inspectDisk(context.Background(), "vdb")
+				if w.listed.reason != "" || w.listed.id.diskseq != "7" {
+					t.Fatalf("listed %+v", w.listed)
+				}
+				at(t, w, func() { change(t, w) })
+				if err := w.format(t, "vdb"); !errors.Is(err, errNotBlank) {
+					t.Fatalf("formatDisk = %v", err)
+				}
+				if w.ran(toolMkfs) != 0 {
+					t.Fatal("mkfs ran")
+				}
+			})
+		}
+	}
+}
+
+func TestFormatDiskRechecksAfterTheRead(t *testing.T) {
+	changes := map[string]func(t *testing.T, w *diskWorld){
+		"data written at the start": func(_ *testing.T, w *diskWorld) { w.vdb().data = []int64{1024} },
+		"signature":                 func(_ *testing.T, w *diskWorld) { w.blkidP = 0 },
+		"mounted": func(t *testing.T, w *diskWorld) {
+			write(t, w.s.mountinfo, rootMount+"30 21 254:16 / /mnt rw - ext4 /dev/x rw\n", 0o644)
+		},
+		"claimed": func(t *testing.T, w *diskWorld) {
+			mkdir(t, filepath.Join(w.s.sysBlock, "vdb/holders/dm-0"), 0o755)
+		},
+		"label appeared": func(_ *testing.T, w *diskWorld) { w.labels, w.labelRC = "/dev/vdc\n", 0 },
+	}
+	for name, change := range changes {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel() // reading a whole disk takes a while with -race
+			w := newDiskWorld(t)
+			done := false
+			w.vdb().onRead = func(off int64) {
+				if off == 1<<30 && !done {
+					done = true
+					change(t, w)
+				}
+			}
+			if err := w.format(t, "vdb"); !errors.Is(err, errNotBlank) {
+				t.Fatalf("formatDisk = %v", err)
+			}
+			if !done || w.ran(toolMkfs) != 0 {
+				t.Fatalf("changed %v, mkfs ran %d times", done, w.ran(toolMkfs))
+			}
+		})
+	}
+}
+
+func TestDiskIdentityInTheList(t *testing.T) {
+	w := newDiskWorld(t)
+	sys := filepath.Join(w.s.sysBlock, "vdb")
+	write(t, filepath.Join(sys, "serial"), "AB12\n", 0o644)
+	write(t, filepath.Join(sys, "device/model"), "evil\x1b[2J\u202e\n", 0o644)
+	d := w.s.inspectDisk(context.Background(), "vdb")
+	if got, want := d.id.describe(), `2.0 GiB, model "evil\x1b[2J\u202e", serial "AB12"`; got != want {
+		t.Errorf("describe = %s, want %s", got, want)
+	}
+	// An attribute that is there but cannot be read: not offered.
+	must(t, os.Remove(filepath.Join(sys, "serial")))
+	mkdir(t, filepath.Join(sys, "serial"), 0o755)
+	if got := w.offered(t); slices.Contains(got, "vdb") {
+		t.Errorf("offered %v", got)
 	}
 }

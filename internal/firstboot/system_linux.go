@@ -32,7 +32,7 @@ const (
 
 // runFunc runs a program with an argument vector (never through a shell). With a
 // nil stdin the program reads /dev/null: it must never eat the answers piped to
-// the wizard, and a tool that asks a question gets end of file. exit is the exit
+// the wizard. exit is the exit
 // status; err is set only when the program did not run to completion.
 type runFunc func(ctx context.Context, stdin []byte, argv ...string) (out []byte, exit int, err error)
 
@@ -64,6 +64,8 @@ type system struct {
 	// openDisk opens the block device exclusively and checks that the node is
 	// the device major:minor.
 	openDisk func(path, devno string) (blockDevice, error)
+	// deviceNumber returns major:minor of the block device at path.
+	deviceNumber func(path string) (string, error)
 	// chown changes the owner of an open file.
 	chown func(f *os.File, uid, gid int) error
 	// fileOwner returns the owner of a file.
@@ -72,21 +74,22 @@ type system struct {
 
 func defaultSystem() *system {
 	return &system{
-		dataDir:     "/var/lib/swapos",
-		passwd:      "/etc/passwd",
-		group:       "/etc/group",
-		shadow:      "/etc/shadow",
-		mountinfo:   "/proc/self/mountinfo",
-		swaps:       "/proc/swaps",
-		sysBlock:    "/sys/block",
-		sysDevBlock: "/sys/dev/block",
-		devDir:      "/dev",
-		homeBase:    "/home",
-		doasDir:     "/etc/doas.d",
-		run:         runCommand,
-		openDisk:    openBlockDevice,
-		chown:       func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) },
-		fileOwner:   statOwner,
+		dataDir:      "/var/lib/swapos",
+		passwd:       "/etc/passwd",
+		group:        "/etc/group",
+		shadow:       "/etc/shadow",
+		mountinfo:    "/proc/self/mountinfo",
+		swaps:        "/proc/swaps",
+		sysBlock:     "/sys/block",
+		sysDevBlock:  "/sys/dev/block",
+		devDir:       "/dev",
+		homeBase:     "/home",
+		doasDir:      "/etc/doas.d",
+		run:          runCommand,
+		openDisk:     openBlockDevice,
+		deviceNumber: blockDeviceNumber,
+		chown:        func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) },
+		fileOwner:    statOwner,
 	}
 }
 

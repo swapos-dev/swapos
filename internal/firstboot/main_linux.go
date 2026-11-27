@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 )
 
 const usage = `usage: swapos init          first-boot wizard (data volume, admin user and SSH keys)
@@ -40,9 +41,24 @@ func (s *system) main(euid int, args []string, stdin io.Reader, stdout, stderr i
 	return 0
 }
 
+// fingerprints are printed on the console, so that whoever reads it can tell
+// which keys were just given root access.
+func fingerprints(keys []PublicKey) string {
+	out := make([]string, len(keys))
+	for i, k := range keys {
+		out[i] = k.Fingerprint()
+	}
+	return strings.Join(out, ",")
+}
+
+func restrictedNote(k PublicKey) string {
+	return fmt.Sprintf("key %s is already in authorized_keys with options; no unrestricted copy was added, "+
+		"so those options apply to it", k.Fingerprint())
+}
+
 // bootApply is "swapos init apply". Its lines go to the console.
 func (s *system) bootApply(ctx context.Context, out io.Writer) int {
-	name, err := s.apply(ctx)
+	res, err := s.apply(ctx)
 	switch {
 	case errors.Is(err, errNoDataVolume):
 		fmt.Fprintln(out, "swapos-admin: no data volume; nothing to apply")
@@ -53,7 +69,10 @@ func (s *system) bootApply(ctx context.Context, out io.Writer) int {
 		fmt.Fprintf(out, "swapos-admin: FAILED: %q\n", err.Error())
 		return 1
 	default:
-		fmt.Fprintf(out, "swapos-admin: ok user=%s\n", name)
+		for _, k := range res.restricted {
+			fmt.Fprintf(out, "swapos-admin: warning: %s\n", restrictedNote(k))
+		}
+		fmt.Fprintf(out, "swapos-admin: ok user=%s keys=%s\n", res.name, fingerprints(res.keys))
 	}
 	return 0
 }
