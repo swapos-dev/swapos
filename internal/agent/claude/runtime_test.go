@@ -95,7 +95,9 @@ func (p *fakeProc) Signal(s os.Signal) error {
 	p.mu.Lock()
 	p.signals = append(p.signals, s)
 	p.mu.Unlock()
-	if p.exitOnTE {
+	// SIGKILL cannot be ignored: a fake that survived it would leave a Wait on
+	// it blocked for ever.
+	if p.exitOnTE || s == sigkill {
 		p.finish()
 	}
 	return nil
@@ -110,6 +112,10 @@ func (p *fakeProc) finish() {
 	}
 }
 
+// fakePID is the pid of the first fake process: above the kernel's largest pid
+// (2^22), so /proc never describes some real process in its place.
+const fakePID = 1 << 30
+
 type fakeStarter struct {
 	rec     *recorder
 	mu      sync.Mutex
@@ -122,7 +128,7 @@ func (s *fakeStarter) Start(sp ProcSpec) (Process, error) {
 	s.rec.add("start")
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := &fakeProc{pid: 100 + len(s.procs), done: make(chan struct{}), exitOnTE: s.termEnd}
+	p := &fakeProc{pid: fakePID + len(s.procs), done: make(chan struct{}), exitOnTE: s.termEnd}
 	s.specs = append(s.specs, sp)
 	s.procs = append(s.procs, p)
 	return p, nil

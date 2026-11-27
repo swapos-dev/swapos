@@ -178,6 +178,11 @@ func (p *Probe) observe(j *job.Job) (supervisor.Observation, error) {
 	defer js.mu.Unlock()
 	now := p.cfg.Clock.Now()
 	obs.Busy, obs.ActivityPending = p.busy(js, j, now)
+	if p.cfg.Ledger != nil && p.cfg.Ledger.TakeLost(j.ID) {
+		// The ledger was evicted unsaved: start over from the transcript's tail,
+		// or the lines already read would never reach it again.
+		js.files = map[string]*fileState{}
+	}
 
 	path, err := p.cfg.Locate(j)
 	if err != nil {

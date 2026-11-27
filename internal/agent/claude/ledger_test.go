@@ -2,8 +2,10 @@ package claude
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -131,4 +133,49 @@ func TestResumeWithoutLedgerKeepsGenericPrompt(t *testing.T) {
 	}
 	p.finish()
 	waitExit(t, f.rt, j)
+}
+
+// A live job's ledger that is evicted before it could be saved is rebuilt: the
+// probe reads the transcript's tail again.
+func TestEvictedUnsavedLedgerIsReadAgain(t *testing.T) {
+	store, err := ledger.NewStore(filepath.Join(t.TempDir(), "ledger"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.MaxFiles = 1
+	line := ledgerLine(t, "assistant", `{"type":"tool_use","id":"u1","name":"Edit","input":{"file_path":"/srv/a.go"}}`) +
+		ledgerLine(t, "user", `{"type":"tool_result","tool_use_id":"u1","content":"ok"}`)
+	// Another job takes the only file.
+	store.Add("other", []byte(strings.Split(line, "\n")[0]), true)
+	store.Add("other", []byte(strings.Split(line, "\n")[1]), true)
+	if err := store.Flush("other"); err != nil {
+		t.Fatal(err)
+	}
+
+	tr := filepath.Join(t.TempDir(), "t.jsonl")
+	if err := os.WriteFile(tr, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := NewProbe(ProbeConfig{Locate: func(*job.Job) (string, error) { return tr, nil }, Ledger: store})
+	j := &job.Job{ID: "job-l", Session: ledgerSession}
+	observe := func() {
+		t.Helper()
+		if _, err := p.Observe(context.Background(), j); err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe()
+	held := func() bool { return slices.Contains(store.Held(), j.ID) }
+	for i := 0; held(); i++ { // eviction pressure
+		if i == 10000 {
+			t.Fatal("the unsaved ledger was never evicted")
+		}
+		id := fmt.Sprintf("j%d", i)
+		store.Add(id, []byte(strings.Split(line, "\n")[0]), true)
+		_ = store.Flush(id)
+	}
+	observe() // the transcript has not grown
+	if got := store.Get(j.ID); len(got.FilesChanged) != 1 {
+		t.Fatalf("not rebuilt from the transcript: %+v", got)
+	}
 }

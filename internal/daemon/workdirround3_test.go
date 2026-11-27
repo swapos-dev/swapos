@@ -215,3 +215,26 @@ func TestDaemonReadsTheTranscriptOfASymlinkedWorkdir(t *testing.T) {
 		t.Errorf("logs = %q, %v", got, err)
 	}
 }
+
+// The daemon's wiring: with a job user, the hook itself refuses a directory the
+// job uid does not own and records nothing; without one it does not ask.
+func TestWorkdirHookVetsOnlyWithAJobUser(t *testing.T) {
+	uid, own, foreign := jobOwned(t)
+	s := newStore(t)
+	addJob(t, s, "isolated", "", job.RunSpec{Dir: foreign})
+	addJob(t, s, "shared", "", job.RunSpec{Dir: foreign})
+
+	hook := workdirHook(s, &jobIsolation{User: &claude.JobUser{UID: uid, GID: uid}}, quiet)
+	if err := callHook(hook, "isolated", foreign); !refusedErr(err) {
+		t.Errorf("job user, foreign directory: %v, want a refusal", err)
+	}
+	if w, err := s.Workdir(context.Background(), "isolated"); !errors.Is(err, job.ErrNotFound) {
+		t.Errorf("the foreign directory was recorded: %+v %v", w, err)
+	}
+	if err := callHook(hook, "isolated", own); err != nil {
+		t.Errorf("job user, own directory: %v", err)
+	}
+	if err := callHook(workdirHook(s, nil, quiet), "shared", foreign); err != nil {
+		t.Errorf("no job user: %v", err)
+	}
+}

@@ -22,6 +22,7 @@ type reconcileFixture struct {
 	*adoptFixture
 	jobs *job.Store
 	sup  *supervisor.Supervisor
+	clk  *clock.Fake
 }
 
 func newReconcileFixture(t *testing.T) *reconcileFixture {
@@ -49,7 +50,7 @@ func newReconcileFixture(t *testing.T) *reconcileFixture {
 		}
 		return dir, func() error { a.rec.add("release"); return release() }, nil
 	}
-	return &reconcileFixture{adoptFixture: a, jobs: st,
+	return &reconcileFixture{adoptFixture: a, jobs: st, clk: clk,
 		sup: supervisor.New(supervisor.DefaultConfig(), st, clk, probe, a.rt, nil)}
 }
 
@@ -200,6 +201,7 @@ func TestReconcileKillFailureStartsNothing(t *testing.T) {
 		t.Fatal("want an error")
 	}
 	f.rt.Reap()
+	f.clk.Advance(supervisor.DefaultConfig().LaunchBackoff) // the failed restart backs off
 	if err := f.sup.Tick(context.Background()); err == nil {
 		t.Fatal("the restart must fail while the tree survives")
 	}
@@ -208,6 +210,7 @@ func TestReconcileKillFailureStartsNothing(t *testing.T) {
 	}
 	assertLeaseHeld(t, f.lr)
 	g.failWait.Store(false)
+	f.clk.Advance(2 * supervisor.DefaultConfig().LaunchBackoff)
 	if err := f.sup.Tick(context.Background()); err != nil {
 		t.Fatal(err)
 	}

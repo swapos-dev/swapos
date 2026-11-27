@@ -120,6 +120,13 @@ type Config struct {
 	MaxReconcileRestarts int
 	MaxRunning           int // global cap on active jobs; 0 = unlimited
 
+	// MaxLaunchFailures is how many launches in a row may fail before the job
+	// fails; the wait between them doubles from LaunchBackoff up to
+	// LaunchBackoffMax. Zero values get the defaults in New.
+	MaxLaunchFailures int
+	LaunchBackoff     time.Duration
+	LaunchBackoffMax  time.Duration
+
 	// Context guard (ARCHITECTURE §6.4). Fractions of the model window; zero
 	// values get the defaults in New.
 	ContextSoft  float64
@@ -138,6 +145,10 @@ func DefaultConfig() Config {
 		MaxRestarts: 3,
 
 		MaxReconcileRestarts: 5,
+
+		MaxLaunchFailures: 8,
+		LaunchBackoff:     30 * time.Second,
+		LaunchBackoffMax:  15 * time.Minute,
 
 		ContextSoft:  0.70,
 		ContextHard:  0.90,
@@ -161,6 +172,15 @@ func New(cfg Config, s *job.Store, c clock.Clock, p Probe, rt Runtime, n Notifie
 	d := DefaultConfig()
 	if cfg.MaxReconcileRestarts <= 0 {
 		cfg.MaxReconcileRestarts = d.MaxReconcileRestarts
+	}
+	if cfg.MaxLaunchFailures <= 0 {
+		cfg.MaxLaunchFailures = d.MaxLaunchFailures
+	}
+	if cfg.LaunchBackoff <= 0 {
+		cfg.LaunchBackoff = d.LaunchBackoff
+	}
+	if cfg.LaunchBackoffMax <= 0 {
+		cfg.LaunchBackoffMax = d.LaunchBackoffMax
 	}
 	if cfg.ContextSoft <= 0 {
 		cfg.ContextSoft = d.ContextSoft
@@ -478,10 +498,14 @@ func (s *Supervisor) tickJob(ctx context.Context, id string, active *int) error 
 		if s.cfg.MaxRunning > 0 && *active >= s.cfg.MaxRunning {
 			return nil
 		}
-		if err := s.start(ctx, j, "started"); err != nil {
+		if wait, err := s.backingOff(ctx, j.ID); err != nil || wait {
 			return err
 		}
-		*active++
+		started, err := s.start(ctx, j, "started")
+		if started {
+			*active++
+		}
+		return err
 	case job.SuspendedLimit, job.WaitingReset:
 		return s.tickWaiting(ctx, j)
 	case job.Running, job.Stalled, job.Overrun:
@@ -499,13 +523,18 @@ func (s *Supervisor) tickWaiting(ctx context.Context, j *job.Job) error {
 		}
 		return s.move(ctx, j, job.WaitingReset, reason)
 	}
+	if wait, err := s.backingOff(ctx, j.ID); err != nil || wait {
+		return err
+	}
 	if !j.ResetAt.IsZero() && !now.Before(j.ResetAt.Add(s.cfg.ResetMargin)) {
-		return s.start(ctx, j, "limit reset")
+		_, err := s.start(ctx, j, "limit reset")
+		return err
 	}
 	if now.Sub(j.ProbedAt) >= s.cfg.ProbeEvery {
 		j.ProbedAt = now
 		if s.rt.CanResume(ctx, j) {
-			return s.start(ctx, j, "account available before reset")
+			_, err := s.start(ctx, j, "account available before reset")
+			return err
 		}
 		return s.store.Save(ctx, j)
 	}
@@ -540,7 +569,7 @@ func (s *Supervisor) tickActive(ctx context.Context, j *job.Job) error {
 			}
 			return s.move(ctx, j, job.Failed, reason)
 		}
-		return s.restart(ctx, j, "process exited unexpectedly", job.EvRestart)
+		return s.tickRestart(ctx, j, "process exited unexpectedly")
 	}
 	if obs.LastProgress.After(j.LastProgress) {
 		j.LastProgress = obs.LastProgress
@@ -618,11 +647,14 @@ func (s *Supervisor) tickActive(ctx context.Context, j *job.Job) error {
 		}
 		return s.move(ctx, j, job.Failed, fmt.Sprintf("still stalled after %d restarts", j.Restarts))
 	}
-	return s.restart(ctx, j, "no progress after nudge", job.EvRestart)
+	return s.tickRestart(ctx, j, "no progress after nudge")
 }
 
 // nudge uses the one nudge of the job's restart cycle.
 func (s *Supervisor) nudge(ctx context.Context, j *job.Job, idle time.Duration) error {
+	if wait, err := s.backingOff(ctx, j.ID); err != nil || wait {
+		return errors.Join(err, s.store.Save(ctx, j))
+	}
 	// Recorded before acting: a daemon that dies during the nudge must not leave
 	// the next one free to nudge again.
 	j.Nudges++
@@ -650,17 +682,28 @@ func (s *Supervisor) nudge(ctx context.Context, j *job.Job, idle time.Duration) 
 		e := job.Event{JobID: j.ID, At: now, Kind: job.EvNudge, Detail: "nudge: stopped the agent, no account free to resume it"}
 		return errors.Join(nerr, s.awaitAccount(ctx, j, e))
 	}
-	if nerr != nil {
+	var cleared []job.Event
+	var cerr error
+	if nerr == nil {
+		cleared, cerr = s.launchOK(ctx, j.ID)
+	} else {
 		// The nudge stays used: the next tick restarts a dead agent, and one that
 		// is still alive is restarted after another stall_after.
 		detail = "nudge failed: " + nerr.Error()
 	}
 	e := job.Event{JobID: j.ID, At: now, Kind: job.EvNudge, Detail: detail}
+	events := append(cleared, e)
+	var serr error
 	if j.State == job.Stalled {
-		return errors.Join(nerr, s.store.Save(ctx, j, e))
+		serr = s.store.Save(ctx, j, events...)
+	} else {
+		reason := fmt.Sprintf("no progress for %s", idle.Round(time.Minute))
+		serr = s.move(ctx, j, job.Stalled, reason, events...)
 	}
-	reason := fmt.Sprintf("no progress for %s", idle.Round(time.Minute))
-	return errors.Join(nerr, s.move(ctx, j, job.Stalled, reason, e))
+	if nerr == nil || serr != nil {
+		return errors.Join(nerr, cerr, serr)
+	}
+	return s.launchFailed(ctx, j, nerr)
 }
 
 // checkContext applies the context guard (ARCHITECTURE §6.4). Soft and hard
@@ -718,23 +761,27 @@ func (s *Supervisor) checkContext(ctx context.Context, j *job.Job, obs Observati
 		return false, nil
 	}
 
+	if wait, err := s.backingOff(ctx, j.ID); err != nil || wait {
+		return false, err
+	}
 	if err := s.rt.Handoff(ctx, j); err != nil {
 		if errors.Is(err, ErrNoAccount) {
 			// The old agent is stopped; the handoff is tried again after the wait.
 			e := job.Event{JobID: j.ID, At: now, Kind: job.EvRestart, Detail: "context handoff: stopped the agent, no account free"}
 			return true, errors.Join(err, s.awaitAccount(ctx, j, e))
 		}
-		return false, err
+		return false, s.launchFailed(ctx, j, err)
 	}
 	j.LastProgress = now
 	e := job.Event{JobID: j.ID, At: now, Kind: job.EvContextHandoff, Detail: fmt.Sprintf("old=%s new=%s", old, j.Session)}
+	cleared, cerr := s.launchOK(ctx, j.ID)
 	if j.State == job.Stalled {
-		return true, s.move(ctx, j, job.Running, "context handoff", e)
+		return true, errors.Join(cerr, s.move(ctx, j, job.Running, "context handoff", append(cleared, e)...))
 	}
-	if err := s.store.Save(ctx, j, e); err != nil {
-		return true, err
+	if err := s.store.Save(ctx, j, append(cleared, e)...); err != nil {
+		return true, errors.Join(cerr, err)
 	}
-	return true, s.toParent(ctx, j, e)
+	return true, errors.Join(cerr, s.toParent(ctx, j, e))
 }
 
 // findEvent returns the time of the first event of kind whose Detail has
@@ -754,18 +801,35 @@ func findEvent(events []job.Event, kind, key, value string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-func (s *Supervisor) start(ctx context.Context, j *job.Job, reason string) error {
+// start launches j and moves it to running. It reports whether an agent was
+// started. The caller has waited out the backoff of failed launches.
+func (s *Supervisor) start(ctx context.Context, j *job.Job, reason string) (bool, error) {
 	if err := s.rt.Start(ctx, j); err != nil {
 		if errors.Is(err, ErrPermanent) {
-			// Retrying every tick cannot help: fail the job with the reason.
-			return errors.Join(err, s.move(ctx, j, job.Failed, "refused: "+err.Error()))
+			// Retrying cannot help: fail the job with the reason.
+			return false, errors.Join(err, s.move(ctx, j, job.Failed, "refused: "+err.Error()))
 		}
-		return err
+		return false, s.launchFailed(ctx, j, err)
 	}
 	now := s.clock.Now()
 	j.LastProgress = now
 	j.ResetAt, j.ProbedAt = time.Time{}, time.Time{}
-	return s.move(ctx, j, job.Running, reason)
+	cleared, cerr := s.launchOK(ctx, j.ID)
+	return true, errors.Join(cerr, s.move(ctx, j, job.Running, reason, cleared...))
+}
+
+// tickRestart is a restart decided by a timer: it waits out the backoff of
+// failed launches. Reconcile does not, since its restart is also what kills the
+// untracked processes of a job.
+func (s *Supervisor) tickRestart(ctx context.Context, j *job.Job, reason string) error {
+	wait, err := s.backingOff(ctx, j.ID)
+	if err != nil {
+		return err
+	}
+	if wait {
+		return s.store.Save(ctx, j)
+	}
+	return s.restart(ctx, j, reason, job.EvRestart)
 }
 
 func (s *Supervisor) restart(ctx context.Context, j *job.Job, reason, kind string) error {
@@ -777,7 +841,7 @@ func (s *Supervisor) restart(ctx context.Context, j *job.Job, reason, kind strin
 	// its launch happens when the wait ends.
 	noAccount := errors.Is(rerr, ErrNoAccount)
 	if rerr != nil && !noAccount {
-		return rerr
+		return s.launchFailed(ctx, j, rerr)
 	}
 	now := s.clock.Now()
 	var detail string
@@ -794,13 +858,15 @@ func (s *Supervisor) restart(ctx context.Context, j *job.Job, reason, kind strin
 		return errors.Join(rerr, s.awaitAccount(ctx, j, e))
 	}
 	j.LastProgress = now
+	cleared, cerr := s.launchOK(ctx, j.ID)
+	events := append(cleared, e)
 	if j.State == job.Running {
-		if err := s.store.Save(ctx, j, e); err != nil {
-			return err
+		if err := s.store.Save(ctx, j, events...); err != nil {
+			return errors.Join(cerr, err)
 		}
-		return s.toParent(ctx, j, e)
+		return errors.Join(cerr, s.toParent(ctx, j, e))
 	}
-	return s.move(ctx, j, job.Running, reason, e)
+	return errors.Join(cerr, s.move(ctx, j, job.Running, reason, events...))
 }
 
 // awaitAccount parks a job whose agent is stopped until an account is free: the

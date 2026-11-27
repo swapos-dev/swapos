@@ -157,7 +157,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	if mcpConfig != "" {
 		rcfg.PreApproved = jobReadTools
 	}
-	rcfg.OnWorkdir = workdirRecorder(store)
+	rcfg.OnWorkdir = workdirHook(store, iso, log)
 	rcfg.ResolvedDir = func(id string) (string, error) {
 		w, err := store.Workdir(context.Background(), id)
 		return w.Path, err
@@ -200,7 +200,6 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 		rcfg.Binary, rcfg.JobUser, rcfg.ExecHelper, rcfg.JobDirs = iso.Claude, iso.User, iso.Swapos, iso.Dirs
 		checkDir := workdirChecker(iso.User.UID, log)
 		rcfg.CheckWorkdir = checkDir
-		rcfg.OnWorkdir = workdirRecorder(store, jobOwnedVet(iso.User.UID, log))
 		apiOpts = append(apiOpts, api.WithSubmitValidator(func(_ context.Context, sp job.RunSpec) error {
 			return checkDir(sp.Dir)
 		}))

@@ -113,6 +113,11 @@ const (
 	// EvLeftover: at daemon start, processes were left in the cgroup of a job that
 	// is not running; the daemon killed them (or the detail says why it could not).
 	EvLeftover = "leftover"
+	// EvLaunchFailed: a launch (start, resume, restart, the relaunch of a nudge, a
+	// context handoff) failed for a reason that may pass. The detail starts with
+	// "n=<failures in a row> max=<cap>". EvLaunchOK ends such a run of failures.
+	EvLaunchFailed = "launch.failed"
+	EvLaunchOK     = "launch.ok"
 
 	// EvChildSelf is a child's event that its parent caused itself (it killed the
 	// child). It is on the parent's timeline like EvChild, but is never delivered

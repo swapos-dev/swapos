@@ -29,7 +29,7 @@ import (
 // error (the start is retried), never a pass.
 //
 // Every vet runs on the opened directory before anything is recorded or
-// returned; with a job user it is jobOwnedVet.
+// returned; with a job user it is jobOwnedVet (see workdirHook).
 func workdirRecorder(store workdirStore, vets ...func(*claude.VerifiedDir) error) func(jobID, dir string) (*claude.VerifiedDir, error) {
 	return func(id, dir string) (*claude.VerifiedDir, error) {
 		ctx := context.Background()
@@ -95,6 +95,15 @@ func workdirRecorder(store workdirStore, vets ...func(*claude.VerifiedDir) error
 		ok = true
 		return vd, nil
 	}
+}
+
+// workdirHook is the OnWorkdir hook the daemon runs with: with a job user (iso
+// is not nil) the opened directory must also pass jobOwnedVet.
+func workdirHook(store workdirStore, iso *jobIsolation, log *slog.Logger) func(jobID, dir string) (*claude.VerifiedDir, error) {
+	if iso == nil {
+		return workdirRecorder(store)
+	}
+	return workdirRecorder(store, jobOwnedVet(iso.User.UID, log))
 }
 
 // workdirStore is what workdirRecorder needs of *job.Store.

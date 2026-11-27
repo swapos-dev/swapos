@@ -24,11 +24,15 @@ const (
 	// DefaultMaxFiles caps the ledger files in the directory (a full one is about
 	// 300 KB, so this bounds the directory to about 1.5 GB).
 	DefaultMaxFiles = 5000
-	// maxHeld bounds the ledgers kept in memory; those beyond it are dropped (they
-	// reload from disk, or are rebuilt from the transcript).
+	// maxHeld bounds the ledgers kept in memory; those beyond it are dropped and
+	// load from disk again. What a dropped one had not saved (see TakeLost) is
+	// rebuilt only as far as the transcript's tail still holds it.
 	maxHeld = 256
 	// maxReported bounds the memory of which jobs' persistence errors were reported.
 	maxReported = 4096
+	// reclaimEvery is how long a search for a finished job's file that found
+	// none is not repeated: it lists the directory and asks about every file.
+	reclaimEvery = time.Minute
 	// staleTmp is the age after which Prune removes a leftover temp file.
 	staleTmp = time.Minute
 )
@@ -58,19 +62,26 @@ type Store struct {
 	// It is called without any store lock held.
 	Finished func(jobID string) bool
 
-	beforeLock  func(jobID string) // test hook: Flush, before it takes the job's write lock
-	beforeWrite func(jobID string) // test hook: runs under the job's write lock only
+	beforeLock  func(jobID string)       // test hook: Flush, before it takes the job's write lock
+	beforeWrite func(jobID string)       // test hook: runs under the job's write lock only
+	writeFault  func(jobID string) error // test hook: makes a write fail
+	beforeDrop  func(jobID string)       // test hook: Forget, between its Flush and the drop
+	now         func() time.Time         // test hook: the clock of reclaimEvery
 
 	mu       sync.Mutex
 	jobs     map[string]*held
 	disk     map[string]bool // ids that have (or are being given) a file in dir
 	reported map[string]bool // ids whose persistence error OnError has heard
+	lost     map[string]bool // ids evicted with something unsaved (see TakeLost)
+	// noRoomUntil is set when reclaim found nothing; a removed file clears it.
+	noRoomUntil time.Time
 }
 
 type held struct {
 	l      *Ledger
 	dirty  bool
 	gen    uint64 // bumped on every change
+	uses   uint64 // bumped on every Add, change or not
 	flight int    // Flushes writing this entry; it is not dropped while > 0
 	forget bool   // Forget arrived during a write: drop when the last one ends
 	stuck  bool   // the last attempt to persist failed: eviction may drop it
@@ -109,7 +120,8 @@ func NewStore(dir string) (*Store, error) {
 			return nil, fmt.Errorf("ledger: tighten %s: %w", dir, err)
 		}
 	}
-	s := &Store{dir: dir, jobs: map[string]*held{}, disk: map[string]bool{}, reported: map[string]bool{}}
+	s := &Store{dir: dir, jobs: map[string]*held{}, disk: map[string]bool{}, reported: map[string]bool{},
+		lost: map[string]bool{}, now: time.Now}
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("ledger: list %s: %w", dir, err)
@@ -150,6 +162,14 @@ func (s *Store) path(jobID string) string { return filepath.Join(s.dir, jobID+".
 
 // unlinkUntracked removes the file of a job the store does not hold. Check and
 // unlink happen under s.mu: a Flush needs a held entry, so none can slip between.
+//
+// What the caller decided before (Prune's keep, reclaim's Finished) is not
+// covered: it comes from the job store, which s.mu does not lock. A job retried
+// between that answer and the unlink loses its ledger file. This is left so: the
+// window is the moment between two statements, it takes a retry of a job that is
+// past retention (or the oldest finished one at the file cap), and the cost is a
+// resume with the generic prompt. Closing it would tie this package to the
+// supervisor's job locks.
 func (s *Store) unlinkUntracked(jobID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -161,6 +181,7 @@ func (s *Store) unlinkUntracked(jobID string) bool {
 	}
 	delete(s.disk, jobID)
 	delete(s.reported, jobID)
+	s.noRoomUntil = time.Time{}
 	return true
 }
 
@@ -247,6 +268,8 @@ func (s *Store) Remove(jobID string) error {
 	}
 	delete(s.disk, jobID)
 	delete(s.reported, jobID)
+	delete(s.lost, jobID)
+	s.noRoomUntil = time.Time{}
 	return nil
 }
 
@@ -299,6 +322,13 @@ func (s *Store) evict() {
 				return
 			}
 			if h.flight == 0 && droppable(h) {
+				// Open calls are never saved, so a clean entry can lose them too.
+				if h.dirty || len(h.l.pending) > 0 {
+					if len(s.lost) >= maxReported {
+						clear(s.lost)
+					}
+					s.lost[id] = true
+				}
 				delete(s.jobs, id)
 			}
 		}
@@ -306,6 +336,17 @@ func (s *Store) evict() {
 			return
 		}
 	}
+}
+
+// TakeLost reports, once, that the job's ledger was evicted with something that
+// is not in its file. Whoever feeds Add has moved past those lines: it has to
+// read the transcript's tail again.
+func (s *Store) TakeLost(jobID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lost := s.lost[jobID]
+	delete(s.lost, jobID)
+	return lost
 }
 
 func (s *Store) load(jobID string) (*Ledger, error) {
@@ -359,6 +400,7 @@ func (s *Store) Add(jobID string, line []byte, main bool) {
 	h, err := s.track(jobID)
 	if h != nil {
 		h.forget = false
+		h.uses++
 		if h.l.Add(line, main) {
 			h.dirty = true
 			h.gen++
@@ -387,12 +429,13 @@ func (s *Store) Flush(jobID string) error {
 			return nil
 		}
 		if !s.disk[jobID] && len(s.disk) >= s.maxFiles() {
-			if attempt == 0 {
+			if attempt == 0 && !s.now().Before(s.noRoomUntil) {
 				s.mu.Unlock()
 				if s.reclaim() {
 					continue
 				}
 				s.mu.Lock()
+				s.noRoomUntil = s.now().Add(reclaimEvery)
 			}
 			h.stuck = true
 			n := len(s.disk)
@@ -425,7 +468,13 @@ func (s *Store) Flush(jobID string) error {
 	wrote := false
 	// A newer Flush of this job may have won the race for wmu; Remove forbids writing.
 	if !h.removed.Load() && gen > h.written {
-		if err = s.write(jobID, b); err == nil {
+		if s.writeFault != nil {
+			err = s.writeFault(jobID)
+		}
+		if err == nil {
+			err = s.write(jobID, b)
+		}
+		if err == nil {
 			h.written, wrote = gen, true
 		}
 	}
@@ -440,7 +489,15 @@ func (s *Store) Flush(jobID string) error {
 		h.stuck = false
 		delete(s.reported, jobID)
 	}
-	if !wrote { // give the reserved slot back unless a file is there
+	switch cur := s.jobs[jobID]; {
+	case h.removed.Load(): // Remove takes the file and its count away itself
+	case wrote:
+		// Again: an overlapping Flush that failed may have given the slot back
+		// before this file was there.
+		s.disk[jobID] = true
+	case cur == nil || cur.flight == 0:
+		// Give the reserved slot back unless a file is there. While another Flush
+		// of the job is under way, the slot is its to settle.
 		if _, serr := os.Lstat(s.path(jobID)); errors.Is(serr, os.ErrNotExist) {
 			delete(s.disk, jobID)
 		}
@@ -476,15 +533,31 @@ func (s *Store) Get(jobID string) *Ledger {
 }
 
 // Forget saves the job's ledger and drops it from memory (the file stays). While
-// another Flush is writing it, it is dropped when that write ends. A ledger that
-// cannot be written is dropped too: the transcript rebuilds it.
+// another Flush is writing it, it is dropped when that write ends. An Add that
+// arrives meanwhile (the job was retried and is followed again) keeps it: its
+// lines would be in no file. A ledger that cannot be written is dropped too; a
+// caller that dropped its read position with it reads the transcript's tail
+// again, which rebuilds the recent part.
 func (s *Store) Forget(jobID string) {
+	s.mu.Lock()
+	before := s.jobs[jobID]
+	var uses uint64
+	if before != nil {
+		uses = before.uses
+	}
+	s.mu.Unlock()
+	if before == nil {
+		return
+	}
 	_ = s.Flush(jobID)
+	if s.beforeDrop != nil {
+		s.beforeDrop(jobID)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	h := s.jobs[jobID]
 	switch {
-	case h == nil:
+	case h != before || h.uses != uses:
 	case h.flight > 0:
 		h.forget = true
 	default:

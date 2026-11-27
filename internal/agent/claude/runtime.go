@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -210,8 +211,20 @@ type Runtime struct {
 	jobs     map[string]*jobEntry
 	sessions map[string]string // session id → job id, while a process runs
 	leases   map[string]*lease // job id → the account run copy it holds (Acquire)
-	holds    int               // HoldReleases calls not yet resumed
-	held     []heldRelease     // releases queued while held
+	// fresh holds the id of a job's new session while its launches fail, so that
+	// retries do not each leave a session's directories behind. It is lost with
+	// the daemon, which leaves at most one such set per job and restart.
+	fresh map[string]freshSession
+	holds int           // HoldReleases calls not yet resumed
+	held  []heldRelease // releases queued while held
+}
+
+// freshSession is a new session that no launch has succeeded with yet.
+type freshSession struct {
+	id string
+	// transcript is where the agent would file the session; empty while no
+	// attempt got far enough to start a process.
+	transcript string
 }
 
 type heldRelease struct {
@@ -249,7 +262,8 @@ func NewRuntime(cfg RuntimeConfig) *Runtime {
 	if cfg.KillTimeout == 0 {
 		cfg.KillTimeout = 30 * time.Second
 	}
-	return &Runtime{cfg: cfg, jobs: map[string]*jobEntry{}, sessions: map[string]string{}, leases: map[string]*lease{}}
+	return &Runtime{cfg: cfg, jobs: map[string]*jobEntry{}, sessions: map[string]string{},
+		leases: map[string]*lease{}, fresh: map[string]freshSession{}}
 }
 
 // Start launches a new session (j.Session empty) or resumes j.Session.
@@ -364,6 +378,7 @@ func (r *Runtime) Stop(ctx context.Context, j *job.Job) error {
 	}
 	r.mu.Lock()
 	delete(r.jobs, j.ID)
+	delete(r.fresh, j.ID)
 	r.mu.Unlock()
 	return nil
 }
@@ -531,7 +546,7 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 	session := j.Session
 	newSession := session == ""
 	if newSession {
-		if session, err = newUUID(); err != nil {
+		if session, err = r.newSessionID(j.ID); err != nil {
 			return err
 		}
 	}
@@ -629,6 +644,12 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 	if err != nil {
 		return err
 	}
+	if newSession {
+		// From here on a process may run, and may file the session.
+		r.mu.Lock()
+		r.fresh[j.ID] = freshSession{id: session, transcript: filepath.Join(c.Store, Slug(spec.Dir), session+".jsonl")}
+		r.mu.Unlock()
+	}
 	stdout, stderr, err := r.openLogs(j.ID)
 	if err != nil {
 		return err
@@ -717,6 +738,9 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 	e := &jobEntry{cg: cg, proc: p, session: session, flock: fl, started: c.Clock.Now(), done: make(chan struct{})}
 	r.mu.Lock()
 	r.jobs[j.ID] = e
+	if newSession {
+		delete(r.fresh, j.ID)
+	}
 	r.mu.Unlock()
 	started = true
 	j.Session, j.Account = session, account
@@ -728,6 +752,33 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 		r.maybeRelease(j.ID, e) // the agent is gone; its tools may not be
 	}()
 	return nil
+}
+
+// newSessionID returns the id for a new session of the job: the one of its last
+// failed launch, unless a process of that attempt got as far as writing the
+// transcript. Claude Code does not start a new session under a used id.
+func (r *Runtime) newSessionID(jobID string) (string, error) {
+	r.mu.Lock()
+	f, ok := r.fresh[jobID]
+	r.mu.Unlock()
+	if ok {
+		if f.transcript == "" {
+			return f.id, nil
+		}
+		// Only a plain "does not exist" makes the id free; the store is job-writable,
+		// and the worst a job does by planting the file is get another id.
+		if _, err := os.Lstat(f.transcript); errors.Is(err, fs.ErrNotExist) {
+			return f.id, nil
+		}
+	}
+	id, err := newUUID()
+	if err != nil {
+		return "", err
+	}
+	r.mu.Lock()
+	r.fresh[jobID] = freshSession{id: id}
+	r.mu.Unlock()
+	return id, nil
 }
 
 // lockSetup returns the session-lock directory and the owner of the store's

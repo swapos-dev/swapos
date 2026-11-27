@@ -365,6 +365,15 @@ sub-agents' transcripts), not from hook calls, so there is no job-socket route f
 - **No free account:** when the agent was stopped and cannot be resumed, the job waits
   (`suspended_limit`, then `waiting_reset` without a reset time) and is retried. A kill, pause
   or retry that arrives during a nudge or restart waits for it to finish, then applies.
+- **Failed launches:** a start, resume, restart, nudge relaunch or context handoff that fails for
+  a reason that may pass is tried again after 30 s, and the wait doubles up to 15 minutes. After 8
+  failures in a row (about 45 minutes) the job fails; the errors are in its `launch.failed` events,
+  not in the reason that its parent is told. `retry` starts the count
+  over, and so does a launch that succeeds. While something of an active job may still run (the
+  stop fails), it is not declared failed. The count is kept in the timeline (`launch.failed`,
+  `launch.ok`), so it survives a daemon restart; the reconcile restart at daemon start does not wait.
+  Waiting for a free account is not a failure. Retries of a new session reuse its id while no
+  transcript exists for it (until the daemon restarts).
 - **Context handoff:** unchanged; when the agent wrote no handoff of its own the generated
   one gets the ledger block put in front of the generated notes, after which a delimiter line
   marks the notes as untrusted.
@@ -372,7 +381,8 @@ sub-agents' transcripts), not from hook calls, so there is no job-socket route f
   looser mode is tightened through the opened handle) and holds at most 5000 files. At the cap
   the oldest ledger of a finished job (done, failed, cancelled, or no longer in the store)
   makes room; only if there is none is a new job not persisted, which the daemon logs once for
-  that job.
+  that job (the search for room is then not repeated for a minute). An unsaved ledger may be
+  dropped from memory; a followed job's is then read again from its transcript's tail.
 - **Retention:** every `tick` the daemon drops finished jobs' ledgers from memory (the file
   stays, so `job show` and a retry still find it). At start and then hourly it removes temp
   files left by a crash, ledgers of jobs that no longer exist, and ledgers of finished jobs

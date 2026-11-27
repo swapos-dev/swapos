@@ -52,6 +52,7 @@ func TestTransientStartErrorKeepsRetrying(t *testing.T) {
 	}
 	for range 3 {
 		_ = e.sup.Tick(e.ctx)
+		e.clk.Advance(DefaultConfig().LaunchBackoffMax)
 	}
 	if st := e.state("a"); st != job.Queued || rt.starts != 3 {
 		t.Fatalf("state %s after %d starts, want queued and retried", st, rt.starts)

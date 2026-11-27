@@ -281,6 +281,33 @@ func (s *Store) query(ctx context.Context, q string, a ...any) ([]*Job, error) {
 	return out, rows.Err()
 }
 
+// LastLaunchEvent returns the newest event of a job that says how its launches
+// stand: EvLaunchFailed, EvLaunchOK, or a transition to queued (a new run). It
+// reads from the end of the timeline and returns at the first such event; child
+// events and other kinds are not loaded. Without one (a job that never failed a
+// launch nor was queued again) the index is walked over the whole timeline.
+func (s *Store) LastLaunchEvent(ctx context.Context, jobID string) (Event, bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, job_id, at, kind, detail FROM events
+		WHERE job_id = ? AND kind IN (?, ?, ?) ORDER BY id DESC`, jobID, EvLaunchFailed, EvLaunchOK, EvState)
+	if err != nil {
+		return Event{}, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var e Event
+		var at int64
+		if err := rows.Scan(&e.ID, &e.JobID, &at, &e.Kind, &e.Detail); err != nil {
+			return Event{}, false, err
+		}
+		// A state event is judged by its parsed target: a reason may quote anything.
+		if to, ok := TransitionTarget(e.Detail); e.Kind != EvState || (ok && to == Queued) {
+			e.At = tm(at)
+			return e, true, nil
+		}
+	}
+	return Event{}, false, rows.Err()
+}
+
 // Events returns a job's timeline, oldest first.
 func (s *Store) Events(ctx context.Context, jobID string) ([]Event, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id, job_id, at, kind, detail FROM events WHERE job_id = ? ORDER BY id`, jobID)
