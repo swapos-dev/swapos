@@ -962,3 +962,42 @@ func TestConcurrentUse(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// Only a usage reading taken after a limit event contradicts it: a pool that
+// merely forgot the hold has no view.
+func TestLimitContradictedNeedsAReading(t *testing.T) {
+	r := newRig(t, twoAccounts)
+	r.usage("a", 20, 30)
+	r.poll()
+	r.clk.Advance(time.Minute)
+	if err := r.pool.Limited("a", claude.LimitEvent{At: r.clk.Now(), ResetsAt: r.clk.Now().Add(48 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if r.pool.LimitContradicted("a") {
+		t.Fatal("contradicted while the account is held")
+	}
+	r.src.errs["a"] = usage.ErrUnauthorized
+	r.clk.Advance(time.Hour)
+	r.poll()
+	if r.pool.LimitContradicted("a") {
+		t.Fatal("contradicted by a reading from before the event")
+	}
+	delete(r.src.errs, "a")
+	r.clk.Advance(2 * time.Hour)
+	r.poll()
+	if !r.pool.LimitContradicted("a") {
+		t.Fatal("a low reading after the event contradicts it")
+	}
+}
+
+func TestLimitContradictedWithoutASource(t *testing.T) {
+	cfg, _ := account.ParseConfig([]byte(twoAccounts))
+	p, err := New(Options{Config: cfg, Materializer: &fakeMat{}, StateDir: t.TempDir(), Clock: clock.NewFake(t0),
+		Jobs: func(context.Context) ([]*job.Job, error) { return nil, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.LimitContradicted("a") {
+		t.Fatal("a pool without a usage source has no view")
+	}
+}
