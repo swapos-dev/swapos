@@ -81,12 +81,15 @@ without a seed (ADR-0017). If the layers cannot be mounted, the console says
 Logs in `/var/log` are volatile in this version. `swaposd` also writes to the
 console, so the serial log of a VM keeps them. Persistent logs are a later task.
 A blank data disk is never formatted automatically: `swapos init` does it after you
-type the device path ([docs/first-boot.md](../docs/first-boot.md)).
+type the device path, and only after reading the whole disk to prove that it is
+blank, which takes long on a large disk
+([docs/first-boot.md](../docs/first-boot.md)).
 
 `swapos-admin` (default runlevel) runs `swapos init apply` after tiny-cloud's main
-stage and before `sshd` and `swaposd`. It reports one `swapos-admin: …` line on the
-console and never blocks the boot or `sshd`, also when the saved configuration is
-broken. The wizard runs `blkid` (the util-linux package, not busybox's),
+stage and before `sshd` and `swaposd`. It reports in `swapos-admin: …` lines on the
+console (on success with the key fingerprints) and never blocks the boot or `sshd`,
+also when the saved configuration is broken. It sets up no admin unless exactly one
+disk carries the label `swapos-data` and that disk is the mounted one. The wizard runs `blkid` (the util-linux package, not busybox's),
 `mkfs.ext4`, `mount`, `adduser`, `chpasswd` and `doas`; the build fails if one is
 missing.
 
@@ -198,8 +201,8 @@ With `SMOKE_PERSIST=1` (set by the Alpine workflow) a second scenario follows, w
 two more boots of a fresh overlay:
 
 1. with the seed and one blank 1 GiB disk, no data volume: over SSH, as the
-   user-data user, `doas swapos init` gets its answers on standard input, formats
-   the disk and saves an admin with a second throw-away key. Only that disk may be
+   user-data user, `doas swapos init` gets its answers on standard input, reads the
+   whole disk, formats it and saves an admin with a second throw-away key. Only that disk may be
    offered (not the root disk or the seed), the files must be private to root, a
    second run must keep everything, and the volume must be unmounted cleanly at
    power-off;
