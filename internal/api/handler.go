@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -27,6 +28,17 @@ const (
 	maxLogLines    = 5000
 	maxTreeDepth   = 64
 )
+
+// Limits of the event and notification routes.
+const (
+	MaxEventsFiltered    = 100 // events in one filtered answer
+	DefaultNotifications = 100
+	MaxNotifications     = 1000
+	// MoreEventsHeader counts the matching events a filtered answer left out.
+	MoreEventsHeader = "Swapos-More-Events"
+)
+
+var kindRe = regexp.MustCompile(`^[a-z][a-z0-9._]{0,63}$`)
 
 // idRe: job ids start with a letter or digit, so "." and ".." (and hidden
 // names) never reach a path that joins the id (logs, cgroups).
@@ -89,13 +101,25 @@ func WithLedger(summary func(jobID string) *ledger.Summary) Option {
 	return func(h *handler) { h.ledger = summary }
 }
 
+// NotificationsFunc returns the user's notifications, oldest first: the last
+// limit of them when newest is set, else the first limit with an id above after.
+// (*job.Store).Notifications is one.
+type NotificationsFunc func(ctx context.Context, after int64, newest bool, limit int) ([]job.Event, error)
+
+// WithNotifications enables GET /v1/notifications on the admin socket. Without it
+// the route answers 501. The job socket never has the route.
+func WithNotifications(f NotificationsFunc) Option {
+	return func(h *handler) { h.notifications = f }
+}
+
 type handler struct {
-	ledger       func(jobID string) *ledger.Summary
-	validateSpec func(ctx context.Context, spec job.RunSpec) error
-	b            Backend
-	logs         LogsFunc
-	version      string
-	audit        AuditLog
+	notifications NotificationsFunc
+	ledger        func(jobID string) *ledger.Summary
+	validateSpec  func(ctx context.Context, spec job.RunSpec) error
+	b             Backend
+	logs          LogsFunc
+	version       string
+	audit         AuditLog
 
 	accounts  Accounts
 	acctAudit AccountAuditor
@@ -134,6 +158,7 @@ func NewHandler(b Backend, logs LogsFunc, version string, opts ...Option) http.H
 	mux.HandleFunc("POST /v1/accounts/{name}/refresh", h.audited(h.accountAction(func(ctx context.Context, n string) error { return h.accounts.Refresh(ctx, n) })))
 	mux.HandleFunc("POST /v1/accounts/{name}/expires", h.audited(h.setExpires))
 	mux.HandleFunc("GET /v1/policy/test", h.policyTest)
+	mux.HandleFunc("GET /v1/notifications", h.listNotifications)
 	mux.HandleFunc("POST /v1/audit", h.auditAppend)
 	mux.HandleFunc("GET /v1/audit", h.auditList)
 	return jsonErrors(mux)
@@ -363,16 +388,87 @@ func (h *handler) get(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, v)
 }
 
+// events is GET /v1/jobs/{id}/events. "after" (an event id) and "kind" filter
+// the timeline; a filtered answer holds the first MaxEventsFiltered matches, and
+// the MoreEventsHeader header counts those left out.
 func (h *handler) events(w http.ResponseWriter, r *http.Request) {
 	id, ok := jobID(w, r)
 	if !ok {
 		return
 	}
+	q := r.URL.Query()
+	after, ok := queryID(w, q, "after")
+	if !ok {
+		return
+	}
+	kind := q.Get("kind")
+	if q.Has("kind") && !kindRe.MatchString(kind) {
+		writeErr(w, http.StatusBadRequest, "kind must match %s", kindRe)
+		return
+	}
+	filtered := q.Has("after") || q.Has("kind")
 	if _, err := h.b.Get(r.Context(), id); err != nil {
 		fail(w, err)
 		return
 	}
 	evs, err := h.b.Events(r.Context(), id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	out := make([]EventView, 0, len(evs))
+	more := 0
+	for _, e := range evs {
+		switch {
+		case filtered && (e.ID <= after || (kind != "" && e.Kind != kind)):
+		case filtered && len(out) >= MaxEventsFiltered:
+			more++
+		default:
+			out = append(out, eventView(e))
+		}
+	}
+	if more > 0 {
+		w.Header().Set(MoreEventsHeader, strconv.Itoa(more))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// queryID reads an optional event id from the query; absent is 0. It writes the
+// error response itself.
+func queryID(w http.ResponseWriter, q url.Values, name string) (int64, bool) {
+	if !q.Has(name) {
+		return 0, true
+	}
+	n, err := strconv.ParseInt(q.Get(name), 10, 64)
+	if err != nil || n < 0 {
+		writeErr(w, http.StatusBadRequest, "%s must be a non-negative event id", name)
+		return 0, false
+	}
+	return n, true
+}
+
+// listNotifications is GET /v1/notifications (admin socket only). Without
+// "after" it answers the newest "limit" notifications.
+func (h *handler) listNotifications(w http.ResponseWriter, r *http.Request) {
+	if h.notifications == nil {
+		writeErr(w, http.StatusNotImplemented, "notifications are not available")
+		return
+	}
+	q := r.URL.Query()
+	after, ok := queryID(w, q, "after")
+	if !ok {
+		return
+	}
+	limit := DefaultNotifications
+	if q.Has("limit") {
+		n, err := strconv.Atoi(q.Get("limit"))
+		if err != nil || n < 1 {
+			writeErr(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
+		}
+		limit = min(n, MaxNotifications)
+	}
+	evs, err := h.notifications(r.Context(), after, !q.Has("after"), limit)
 	if err != nil {
 		fail(w, err)
 		return

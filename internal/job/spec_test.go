@@ -136,8 +136,12 @@ func TestPausedTransitions(t *testing.T) {
 	if Paused.Terminal() || Paused.Active() {
 		t.Error("paused is neither terminal nor active")
 	}
-	if !CanTransition(Failed, Queued) || !CanTransition(Cancelled, Queued) || CanTransition(Done, Queued) {
-		t.Error("only failed and cancelled may be re-queued")
+	// Done → queued is the notifier's wake; Retry still refuses done jobs.
+	if !CanTransition(Failed, Queued) || !CanTransition(Cancelled, Queued) || !CanTransition(Done, Queued) {
+		t.Error("every final state may be re-queued")
+	}
+	if CanTransition(Done, Running) || CanTransition(Done, Cancelled) || CanTransition(Done, Paused) {
+		t.Error("done may only go back to queued")
 	}
 	j := &Job{ID: "a", State: Failed, FinishedAt: time.Unix(5, 0)}
 	if _, err := j.Transition(Queued, "retry", time.Unix(9, 0)); err != nil {

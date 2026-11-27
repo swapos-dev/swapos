@@ -15,7 +15,7 @@ type hookCmd struct {
 }
 
 type hookEntry struct {
-	Matcher string    `json:"matcher"`
+	Matcher string    `json:"matcher,omitempty"`
 	Hooks   []hookCmd `json:"hooks"`
 }
 
@@ -86,6 +86,11 @@ func (c *Config) hookTable() (map[string][]hookEntry, error) {
 	}
 	if c.Hooks.Outstore || c.Hooks.Ctxguard {
 		hooks["PostToolUse"] = entry("posttooluse")
+	}
+	if c.Hooks.Notify {
+		e := entry("userpromptsubmit")
+		e[0].Matcher = "" // UserPromptSubmit takes no matcher
+		hooks["UserPromptSubmit"] = e
 	}
 	if len(hooks) == 0 {
 		return nil, nil

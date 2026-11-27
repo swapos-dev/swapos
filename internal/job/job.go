@@ -4,6 +4,7 @@ package job
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -35,7 +36,9 @@ var transitions = map[State][]State{
 	Overrun:        {Running, SuspendedLimit, Stalled, Done, Failed, Cancelled, Paused},
 	Paused:         {Queued, Cancelled},
 	// Failed → Queued and Cancelled → Queued exist only for an explicit retry
-	// (Supervisor.Retry); no timer ever takes them.
+	// (Supervisor.Retry); no timer ever takes them. Done → Queued exists only for
+	// the notifier waking an idle parent (Supervisor.Wake, ADR-0006 §5).
+	Done:      {Queued},
 	Failed:    {Queued},
 	Cancelled: {Queued},
 }
@@ -111,6 +114,21 @@ const (
 	// is not running; the daemon killed them (or the detail says why it could not).
 	EvLeftover = "leftover"
 
+	// EvChildSelf is a child's event that its parent caused itself (it killed the
+	// child). It is on the parent's timeline like EvChild, but is never delivered
+	// back to the parent and never wakes it.
+	EvChildSelf = "child.self"
+
+	// Notifier (ADR-0006 §5). Details are space-separated key=value pairs that
+	// start with "upto=<event id>": the parent's child events up to that id are
+	// handled. A wake also has "from=<event id>" (exclusive lower bound of the
+	// events in its prompt), "wake=<n>/<max>" and "shown=<id,…>" (the events the
+	// prompt shows in full). A suppressed wake (an ancestor was cancelled or
+	// failed) has "ancestor=<job id> state=<state>".
+	EvWake           = "notify.wake"
+	EvWakeCapped     = "notify.wake_capped"
+	EvWakeSuppressed = "notify.wake_suppressed"
+
 	// Context guard (ADR-0007 §1 context.* signals). Details are space-separated
 	// key=value pairs: "session=<id> tokens=T window=W" for soft/hard, and
 	// "old=<session> new=<session>" for a handoff (the session lineage).
@@ -136,4 +154,23 @@ func (j *Job) Transition(to State, reason string, now time.Time) (Event, error) 
 		j.FinishedAt = time.Time{} // retried
 	}
 	return Event{JobID: j.ID, At: now, Kind: EvState, Detail: fmt.Sprintf("%s → %s: %s", from, to, reason)}, nil
+}
+
+// TransitionTarget returns the state a state event's detail ("from → to:
+// reason", as Transition writes it) moved to. The detail must start with the
+// transition, so nothing inside a reason can pose as one.
+func TransitionTarget(detail string) (State, bool) {
+	from, rest, ok := strings.Cut(detail, " → ")
+	if !ok || !isStateName(from) {
+		return "", false
+	}
+	to, _, ok := strings.Cut(rest, ": ")
+	if !ok || !isStateName(to) {
+		return "", false
+	}
+	return State(to), true
+}
+
+func isStateName(s string) bool {
+	return s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyz_") == ""
 }

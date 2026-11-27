@@ -72,7 +72,48 @@ func (s *Supervisor) Retry(ctx context.Context, id string) error {
 	j.NudgedAt, j.ResetAt, j.ProbedAt = time.Time{}, time.Time{}, time.Time{}
 	j.StartedAt, j.LastProgress = time.Time{}, time.Time{}
 	j.ExpectedNotified = false
+	if err := s.store.ClearStopActor(ctx, id); err != nil { // a new run
+		return err
+	}
 	return s.move(ctx, j, job.Queued, "retried by user")
+}
+
+type actorKey struct{}
+
+// WithActor marks an operation as done by the job jobID (a call over the job
+// socket), so that its events are not reported back to that job.
+func WithActor(ctx context.Context, jobID string) context.Context {
+	return context.WithValue(ctx, actorKey{}, jobID)
+}
+
+// actor returns the job set by WithActor, or "".
+func actor(ctx context.Context) string {
+	v, _ := ctx.Value(actorKey{}).(string)
+	return v
+}
+
+// Wake queues a done job again so that the next Tick resumes its session, and
+// records e (the notifier's wake event) in the same transaction. Like Retry it
+// resets the counters and the runtime clock. Only a done job with a session can
+// be woken: failed, cancelled and paused jobs are the user's decision.
+//
+// Call it from the goroutine that calls Tick.
+func (s *Supervisor) Wake(ctx context.Context, id string, e job.Event) error {
+	j, err := s.store.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if j.State != job.Done || j.Session == "" {
+		return fmt.Errorf("%w: job %s (%s) cannot be woken", ErrInvalidState, id, j.State)
+	}
+	j.Restarts, j.Nudges, j.ReconcileRestarts = 0, 0, 0
+	j.NudgedAt, j.ResetAt, j.ProbedAt = time.Time{}, time.Time{}, time.Time{}
+	j.StartedAt, j.LastProgress = time.Time{}, time.Time{}
+	j.ExpectedNotified = false
+	if err := s.store.ClearStopActor(ctx, id); err != nil { // a new run
+		return err
+	}
+	return s.move(ctx, j, job.Queued, "woken: child job events", e)
 }
 
 func orDefault(v, def string) string {

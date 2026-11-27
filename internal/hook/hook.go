@@ -20,6 +20,9 @@ import (
 const (
 	EventPreToolUse  = "pretooluse"
 	EventPostToolUse = "posttooluse"
+	// EventUserPromptSubmit runs when a prompt is submitted; a handler can only
+	// add context.
+	EventUserPromptSubmit = "userpromptsubmit"
 )
 
 // Permission decisions for PreToolUse, as Claude Code spells them.
@@ -53,7 +56,7 @@ type Output struct {
 	Decision     string
 	Reason       string
 	UpdatedInput json.RawMessage
-	// PostToolUse
+	// PostToolUse (AdditionalContext also for UserPromptSubmit)
 	AdditionalContext string
 	UpdatedToolOutput json.RawMessage
 }
@@ -138,6 +141,10 @@ func dispatch(ctx context.Context, event string, in *Input, hs []entry) *Output 
 				out.UpdatedInput = o.UpdatedInput
 				in.ToolInput = o.UpdatedInput // later handlers see the rewrite
 			}
+		case EventUserPromptSubmit:
+			if o.AdditionalContext != "" {
+				notes = append(notes, o.AdditionalContext)
+			}
 		case EventPostToolUse:
 			if o.AdditionalContext != "" {
 				notes = append(notes, o.AdditionalContext)
@@ -219,6 +226,12 @@ func Encode(event string, out *Output) ([]byte, error) {
 		if len(out.UpdatedToolOutput) > 0 {
 			hso["updatedToolOutput"] = out.UpdatedToolOutput
 		}
+	case EventUserPromptSubmit:
+		if out.AdditionalContext == "" {
+			return []byte("{}"), nil
+		}
+		hso["hookEventName"] = "UserPromptSubmit"
+		hso["additionalContext"] = out.AdditionalContext
 	default:
 		return []byte("{}"), nil
 	}

@@ -20,6 +20,7 @@ import (
 	"github.com/swapos-dev/swapos/internal/audit"
 	"github.com/swapos-dev/swapos/internal/clock"
 	"github.com/swapos-dev/swapos/internal/job"
+	"github.com/swapos-dev/swapos/internal/supervisor"
 )
 
 // The job socket (ADR-0014 §6): the same handlers as the admin socket, behind a
@@ -124,7 +125,8 @@ func NewJobHandler(b Backend, version string, jc JobSocketConfig, opts ...Option
 	mux.HandleFunc("POST /v1/jobs", h.needJob(h.needExact(h.submitChild)))
 	mux.HandleFunc("POST /v1/jobs/{id}/kill", h.needJob(h.needExact(h.ownTree(true, h.action(func(ctx context.Context, id, reason string) error {
 		reason = audit.Truncate(reason, maxKillReason-len("…")) // at most maxKillReason bytes with the "…"
-		return b.Cancel(ctx, id, orReason(reason, "killed by job "+CallerFrom(ctx).Job))
+		caller := CallerFrom(ctx).Job
+		return b.Cancel(supervisor.WithActor(ctx, caller), id, orReason(reason, "killed by job "+caller))
 	})))))
 	// Everything else, whatever the method: accounts, list, retry, switch,
 	// pause/resume, logs, audit read, policy test, unknown paths.
@@ -281,6 +283,17 @@ func (h *handler) childRules(ctx context.Context, parentID string, chain []strin
 	}
 	if parent.State.Terminal() {
 		return "the calling job is finished and cannot start jobs", http.StatusForbidden
+	}
+	// Cancel does not cascade: a job that still runs below a stopped one must not
+	// grow the tree.
+	for _, id := range chain[1:] {
+		a, err := h.b.Get(ctx, id)
+		if err != nil {
+			return "cannot check the ancestors of the calling job", http.StatusInternalServerError
+		}
+		if a.State == job.Cancelled || a.State == job.Failed {
+			return "an ancestor of the calling job is cancelled or failed", http.StatusConflict
+		}
 	}
 	pspec, err := js.specs.Spec(ctx, parentID)
 	if err != nil {

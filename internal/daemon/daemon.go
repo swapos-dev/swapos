@@ -21,6 +21,7 @@ import (
 	"github.com/swapos-dev/swapos/internal/ctxguard"
 	"github.com/swapos-dev/swapos/internal/job"
 	"github.com/swapos-dev/swapos/internal/ledger"
+	"github.com/swapos-dev/swapos/internal/notify"
 	"github.com/swapos-dev/swapos/internal/supervisor"
 	"github.com/swapos-dev/swapos/internal/version"
 )
@@ -207,14 +208,20 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	}
 	lstore.OnError = func(id string, err error) { log.Warn("task ledger", "job", id, "error", err) }
 	lstore.Finished = ledgerFinished(store) // at the file cap their ledgers make room
+	// The notifier (SWAPOS-24): logs job events and wakes done parents.
+	notifier := notify.NewWaker(wakerConfig(cfg, iso, store, log))
 	rcfg.Continuation = func(id, reason string) string {
+		if p := notifier.Prompt(id); p != "" {
+			return p // the first run after a wake: tell the parent what happened
+		}
 		if l := lstore.Get(id); !l.Empty() {
 			return ledger.Continuation(l, reason)
 		}
 		return ""
 	}
 	rcfg.LedgerBlock = func(id string) string { return ledger.Block(lstore.Get(id)) }
-	apiOpts = append(apiOpts, api.WithLedger(func(id string) *ledger.Summary { return ledger.Summarize(lstore.Get(id)) }))
+	apiOpts = append(apiOpts, api.WithLedger(func(id string) *ledger.Summary { return ledger.Summarize(lstore.Get(id)) }),
+		api.WithNotifications(store.Notifications))
 	rt := claude.NewRuntime(rcfg)
 	if rcfg.Acquire != nil {
 		// Give run copies back as soon as their job's tree is gone, independent of
@@ -256,7 +263,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	houseCtx, stopHouse := context.WithCancel(ctx)
 	defer stopHouse()
 	go ledgerHousekeeper(houseCtx, cfg.Tick, lstore, store, cfg.ledgerRetention(), probe.Probe.Forget, log)
-	sup := supervisor.New(cfg.supervisorConfig(), store, clock.Real{}, probe, rt, logNotifier{log})
+	sup := supervisor.New(cfg.supervisorConfig(), store, clock.Real{}, probe, rt, notifier)
 
 	err = sup.Reconcile(ctx)
 	if ctx.Err() != nil {
@@ -305,7 +312,8 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	if ap != nil {
 		waiting = ap.pool.Waiting
 	}
-	runErr := tickLoop(ctx, sup, cfg.Tick, log, apiDone, waiting)
+	wake := func(ctx context.Context) error { return notifier.Tick(ctx, sup) }
+	runErr := tickLoop(ctx, sup, cfg.Tick, log, apiDone, waiting, wake)
 
 	log.Info("shutting down: running jobs are left running")
 	stopAPI()
@@ -332,7 +340,9 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 }
 
 // tickLoop ticks until ctx is done or the API server stops on its own.
-func tickLoop(ctx context.Context, sup *supervisor.Supervisor, every time.Duration, log *slog.Logger, apiDone chan error, waiting func() (time.Time, string, bool)) error {
+// The after functions run behind every tick, on the same goroutine.
+func tickLoop(ctx context.Context, sup *supervisor.Supervisor, every time.Duration, log *slog.Logger, apiDone chan error,
+	waiting func() (time.Time, string, bool), after ...func(context.Context) error) error {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	w := &tickLogger{log: log, now: time.Now, waiting: waiting}
@@ -348,6 +358,9 @@ func tickLoop(ctx context.Context, sup *supervisor.Supervisor, every time.Durati
 			return fmt.Errorf("api: %w", err)
 		case <-t.C:
 			w.report(safeTick(ctx, sup, log))
+			for _, f := range after {
+				w.report(f(ctx))
+			}
 		}
 	}
 }
@@ -497,13 +510,16 @@ func (p *exitProbe) feedPool(ctx context.Context, j *job.Job, obs supervisor.Obs
 	}
 }
 
-// logNotifier logs job events. The supervisor has already stored them on the
-// parent's timeline. TODO(SWAPOS-24): deliver them to the parent session.
-type logNotifier struct{ log *slog.Logger }
-
-func (n logNotifier) Notify(_ context.Context, parentID string, e job.Event) error {
-	n.log.Info("job event", "job", e.JobID, "parent", parentID, "kind", e.Kind, "detail", e.Detail)
-	return nil
+// wakerConfig is the notifier's configuration. With per-job directories (iso) a
+// job is woken only after the sweep removed those of its last run: a wake never
+// overlaps the removal, and the audit fallback was imported before it.
+func wakerConfig(cfg *Config, iso *jobIsolation, store notify.Store, log *slog.Logger) notify.WakerConfig {
+	wc := notify.WakerConfig{Store: store, Clock: clock.Real{},
+		Debounce: cfg.Notify.WakeDebounce, MaxWakes: cfg.Notify.MaxWakes, Log: log}
+	if iso != nil {
+		wc.Ready = iso.Dirs.Gone
+	}
+	return wc
 }
 
 // transcriptTail returns the logs route source: the last lines of the job's

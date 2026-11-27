@@ -94,7 +94,8 @@ type ReleaseHolder interface {
 	HoldReleases() (resume func())
 }
 
-// Notifier delivers job events to the parent job's session or to the user.
+// Notifier is told about job events: parentID is the parent of e.JobID, or ""
+// for a job without one (the event is then for the user).
 type Notifier interface {
 	Notify(ctx context.Context, parentID string, e job.Event) error
 }
@@ -220,8 +221,21 @@ func (s *Supervisor) Cancel(ctx context.Context, id, reason string) error {
 	if !job.CanTransition(j.State, job.Cancelled) || j.State.Terminal() {
 		return fmt.Errorf("%w: job %s is %s, cannot cancel", ErrInvalidState, id, j.State)
 	}
+	by := actor(ctx)
+	if by != "" {
+		// Recorded before the stop: a Tick that sees the process gone while Stop
+		// is still running must know who caused it.
+		if err := s.store.SetStopActor(ctx, id, by); err != nil {
+			return err
+		}
+		// A caller that hangs up must not leave the kill half done.
+		ctx = context.WithoutCancel(ctx)
+	}
 	if j.State.Active() {
 		if err := s.rt.Stop(ctx, j); err != nil {
+			if by != "" { // the job was not cancelled: its end is news again
+				err = errors.Join(err, s.store.ClearStopActor(ctx, id))
+			}
 			return err
 		}
 	}
@@ -236,6 +250,9 @@ func (s *Supervisor) Cancel(ctx context.Context, id, reason string) error {
 // stopping anything further, and without running the releases it holds: running
 // jobs survive a shutdown, and so must the account run copies they use.
 func (s *Supervisor) Reconcile(ctx context.Context) error {
+	// A failed clear only leaves stale kill actors (cosmetic); it must not stop
+	// adoption and the leftover kill below.
+	clearErr := s.store.ClearUnfinishedStopActors(ctx)
 	idle, err := s.store.List(ctx, job.Queued, job.SuspendedLimit, job.WaitingReset, job.Paused,
 		job.Done, job.Failed, job.Cancelled)
 	if err != nil {
@@ -250,6 +267,9 @@ func (s *Supervisor) Reconcile(ctx context.Context) error {
 		resume = h.HoldReleases()
 	}
 	var errs []error
+	if clearErr != nil {
+		errs = append(errs, fmt.Errorf("clear stop actors: %w", clearErr))
+	}
 	interrupted := func() error {
 		return errors.Join(append(errs, fmt.Errorf("reconcile interrupted: %w", ctx.Err()))...)
 	}
@@ -666,15 +686,43 @@ func (s *Supervisor) move(ctx context.Context, j *job.Job, to job.State, reason 
 }
 
 // toParent records the child's event on the parent's timeline and notifies it.
+// A job without a parent has only the notifier to tell.
 func (s *Supervisor) toParent(ctx context.Context, j *job.Job, e job.Event) error {
-	if j.ParentID == "" || s.notify == nil {
+	if s.notify == nil {
 		return nil
 	}
-	pe := job.Event{JobID: j.ParentID, At: e.At, Kind: job.EvChild, Detail: j.ID + ": " + e.Detail}
-	if err := s.store.AddEvents(ctx, pe); err != nil {
-		return err
+	if j.ParentID != "" {
+		self, err := s.causedBy(ctx, j.ParentID, e)
+		if err != nil {
+			return err
+		}
+		kind := job.EvChild
+		if self {
+			kind = job.EvChildSelf // the parent did this: nothing to tell it
+		}
+		pe := job.Event{JobID: j.ParentID, At: e.At, Kind: kind, Detail: j.ID + ": " + e.Detail}
+		if err := s.store.AddEvents(ctx, pe); err != nil {
+			return err
+		}
 	}
 	return s.notify.Notify(ctx, j.ParentID, e)
+}
+
+// causedBy reports whether the job parentID caused the event e of its child:
+// the operation runs in its name, or the child ended (or overran) while the
+// parent was stopping it.
+func (s *Supervisor) causedBy(ctx context.Context, parentID string, e job.Event) (bool, error) {
+	if actor(ctx) == parentID {
+		return true, nil
+	}
+	if e.Kind != job.EvState {
+		return false, nil
+	}
+	if to, ok := job.TransitionTarget(e.Detail); !ok || !(to.Terminal() || to == job.Overrun) {
+		return false, nil
+	}
+	by, err := s.store.StopActor(ctx, e.JobID)
+	return by == parentID, err
 }
 
 func pick(v, def time.Duration) time.Duration {

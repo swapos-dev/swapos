@@ -54,6 +54,18 @@ CREATE TABLE IF NOT EXISTS events (
 	detail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS events_job ON events(job_id, id);
+-- A job stopping another one, recorded before the stop (see SetStopActor).
+CREATE TABLE IF NOT EXISTS stop_actors (
+	job_id TEXT PRIMARY KEY,
+	actor  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (
+	key   TEXT PRIMARY KEY,
+	value INTEGER NOT NULL
+);
+-- Written once, when a database first meets the notifier: events recorded before
+-- that never wake a job (an upgrade must not wake every old parent).
+INSERT OR IGNORE INTO meta (key, value) SELECT 'notify_floor', COALESCE(MAX(id), 0) FROM events;
 CREATE TABLE IF NOT EXISTS specs (
 	job_id TEXT PRIMARY KEY REFERENCES jobs(id),
 	spec   TEXT NOT NULL

@@ -51,6 +51,9 @@ All keys are optional. Durations are Go durations (`30s`, `10m`). Unknown keys a
 | `managed_settings` | `/etc/claude-code/managed-settings.json` | the file checked when `hooks.delivery` is `managed` |
 | `hooks.policy` | `true` | install the PreToolUse policy gate (`docs/policies.md`) |
 | `hooks.outstore`, `hooks.ctxguard` | `true`, `true` | install the PostToolUse handlers (`docs/output-sandbox.md`, `docs/context-guard.md`). Both run inside one `swapos hook posttooluse` command and cannot be switched separately: set both or neither, a mix is refused. |
+| `hooks.notify` | `true` | install the UserPromptSubmit hook that gives a running parent job the events of its child jobs; the same notices also come through the PostToolUse hook when `hooks.outstore` and `hooks.ctxguard` are on (with them off, only on prompt submit). See [Notifier](#notifier) |
+| `notify.wake_debounce` | `2m` | how long after a child's final event (or the parent's own finish, if later) an idle parent is resumed, so that several children give one wake; `0` = at the next tick |
+| `notify.max_wakes` | `10` | how often one job is ever woken by its children, `0` to `100`; `0` = never |
 
 Paths must be absolute.
 
@@ -377,6 +380,82 @@ sub-agents' transcripts), not from hook calls, so there is no job-socket route f
   attached, because a ledger holds file lists and the heads of Bash commands. Until then the
   route has no caller scoping.
 
+## Notifier
+
+Job events reach whoever started the job (ADR-0006 §5), in three ways. There is no push channel
+(email, chat, webhook). Every notification is also logged (`job event`).
+
+### A running parent: hook context
+
+On `UserPromptSubmit` and `PostToolUse`, `swapos hook` (inside the parent job) reads the job's
+new `child` events from the job socket (`GET /v1/jobs/{id}/events?after=…&kind=child`) and
+returns them as `additionalContext`. It needs `SWAPOS_SOCKET`, `SWAPOS_JOB_ID` and
+`SWAPOS_STATE_DIR`, which the daemon sets; without any of them it does nothing. Hooks of
+sub-agents are skipped, so the notices reach the main agent. The last delivered event id is kept
+in `<SWAPOS_STATE_DIR>/notify/<job-id>.cursor`. All daemon calls share a 750 ms limit. On any
+error the hook adds nothing, exits 0 and tries again at the next hook. Without cgroups the job
+socket cannot identify callers, so this path is off; waking idle parents still works.
+
+### An idle parent: resume
+
+A parent in state `done` is woken when a child becomes `done`, `failed` or `cancelled`, or goes
+`overrun`. This is the parent watchdog of ADR-0006 §4; it runs after every tick and keeps its
+state in the job store, so a daemon restart loses nothing.
+
+- The parent is queued again, keeps its session, and its first run gets a prompt listing the
+  child events since the last wake. Its restart and nudge counters and its runtime clock start
+  again, as with `retry`. Its timeline gets a `notify.wake` event.
+- The wake waits `notify.wake_debounce`, counted from the oldest unhandled final event or from
+  the parent's finish, whichever is later.
+- One job is woken at most `notify.max_wakes` times in its life (`retry` does not reset the
+  count). After that only a `notify.wake_capped` event is recorded, once per batch of new
+  events.
+- A `failed`, `cancelled` or `paused` parent is never woken: that is the user's decision. A job
+  is not told about, or woken by, a kill it made itself on its direct child (recorded as
+  `child.self`). That includes the child's end (or `overrun`) seen while the kill is still
+  stopping it: the daemon records who is stopping a job before it stops it. A kill by a job is
+  carried out even if its caller disconnects. A job without a session is not woken.
+- Cancel does not cascade, so the daemon looks at the whole parent chain (at most 32 jobs)
+  before a wake. Below a `cancelled` or `failed` ancestor the job is not woken: a
+  `notify.wake_suppressed` event covers the pending events for good, also if the ancestor is
+  retried later. Below a `paused` ancestor nothing is recorded, and the job is woken after the
+  ancestor is resumed. If an ancestor cannot be read, or the chain is cyclic or too deep, there
+  is no wake; the error is logged at every tick. The check is made at the wake: a job already
+  woken keeps running if an ancestor is cancelled afterwards (it cannot submit children then).
+- With per-job directories (`job_user`) a job is woken only after both directories of its last
+  run are removed, so after the audit fallback of that run was imported. A directory that cannot
+  be removed holds the wake back.
+- The daemon does not know what the hook already delivered (the cursor belongs to the job), so a
+  parent that saw a child finish while it was running, and then finished itself, is still woken
+  once with that event. The prompt says some events may have been seen.
+- When the database is first opened by a daemon with the notifier, events already in it never
+  wake a job.
+
+### No parent: the user
+
+For jobs without a parent, moves to `done`, `failed` (a `max_runtime` stop is one),
+`cancelled`, `overrun` and `suspended_limit`, and `notify.wake_capped`, are listed by
+`swapos notify ls [--since ID] [--follow]` (`GET /v1/notifications`, admin socket only). The
+list is a query over the stored events; there is no separate table and no read mark.
+
+### Caps and trust
+
+- An event detail can carry text a child job caused (a kill reason, an error). It is untrusted.
+  In hook context and wake prompts each detail is cleaned as in the task ledger (no newlines,
+  control or format characters, or backticks), cut to 512 bytes and quoted, inside a fenced
+  block marked as untrusted data. `swapos notify ls` cleans and cuts it the same way.
+- One hook context or wake prompt is at most 8 KiB. The hook delivers the oldest events first
+  and says how many are pending; they follow at later hooks. A wake prompt prefers final and
+  newer events, says how many it left out, and lists by id and final state the children whose
+  latest final event is not shown (at most 2 KiB, failures first; beyond that, only their
+  number). The `notify.wake` event records the ids of the events shown in full; the hooks of the
+  woken run skip those and deliver the ones left out.
+- A job reads only its own tree (ADR-0014 §6). The cursor file is job-owned: changing it only
+  repeats or hides that job's own notices. It is opened with `O_NOFOLLOW`, read up to 32 bytes,
+  and anything unreadable counts as 0.
+- A child cannot cause more than `notify.max_wakes` wakes of its parent. In a tree each level
+  has its own limit, and a woken job that finishes again is news for its own parent.
+
 ## Hooks installed for jobs
 
 The hooks are the same in both delivery modes (`hooks.delivery`, ADR-0010):
@@ -384,12 +463,15 @@ The hooks are the same in both delivery modes (`hooks.delivery`, ADR-0010):
 ```json
 {"hooks":{
   "PreToolUse":  [{"matcher":"*","hooks":[{"type":"command","command":"<swapos_binary> hook pretooluse"}]}],
-  "PostToolUse": [{"matcher":"*","hooks":[{"type":"command","command":"<swapos_binary> hook posttooluse"}]}]
+  "PostToolUse": [{"matcher":"*","hooks":[{"type":"command","command":"<swapos_binary> hook posttooluse"}]}],
+  "UserPromptSubmit": [{"hooks":[{"type":"command","command":"<swapos_binary> hook userpromptsubmit"}]}]
 }}
 ```
 
 `PreToolUse` is present when `hooks.policy` is on, `PostToolUse` when the post hooks are on (the
-output sandbox looks at Bash results itself).
+output sandbox looks at Bash results itself), `UserPromptSubmit` when `hooks.notify` is on. A
+managed settings file rendered by an older release lacks the last entry and is refused until it
+is rendered again.
 
 ### `managed` — the image (recommended)
 
@@ -436,6 +518,5 @@ the hooks and any `swapos job …` call made by the agent use this daemon's stat
 ## Not wired yet
 
 - Account pool and automatic switching: SWAPOS-18 (ADR-0005). One static account only.
-- Delivery of job events to the parent session: SWAPOS-24. Events are stored, shown in the
-  parent's timeline and logged (`job event`), not pushed to the parent.
+- Push channels for notifications (email, chat, webhooks) and MCP tools for job events.
 - Sub-agent re-launch hints on resume and the memory pre-fetch for handoffs (SWAPOS-40).

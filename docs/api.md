@@ -78,7 +78,7 @@ backoff of 5 ms up to 1 s, as `net/http` does; only closing the listener ends it
 | `GET /v1/jobs/{id}`, `/events`, `/tree` | the caller's job and its descendants; any other id, existing or not, is `404` (never `403`, so ids cannot be probed) |
 | `POST /v1/jobs` | a **child job** of the caller, see below |
 | `POST /v1/jobs/{id}/kill` | descendants of the caller only (not itself, not an ancestor), else `404`; the reason defaults to `killed by job <caller>` and is cut to 512 bytes |
-| everything else (job list, logs, pause, resume, retry, switch, accounts, `GET /v1/audit`, policy test, unknown paths) | `403` |
+| everything else (job list, logs, pause, resume, retry, switch, accounts, `GET /v1/audit`, `GET /v1/notifications`, policy test, unknown paths) | `403` |
 
 **Child submit.** The body is a `SubmitRequest`. The daemon forces or checks:
 
@@ -124,7 +124,9 @@ backoff of 5 ms up to 1 s, as `net/http` does; only closing the listener ends it
   `GOTOOLCHAIN` (`400`). A child gets no variable from its parent's `extra_env` unless it names it.
 - Depth: a job's depth is its number of ancestors; a child may be at depth 4 at most (`409`).
   At most 16 unfinished children per job and 64 jobs below one root (finished ones count in the 64)
-  (`409`). A caller whose own job is finished cannot submit (`403`).
+  (`409`). A caller whose own job is finished cannot submit (`403`). Neither can a caller with a
+  `cancelled` or `failed` ancestor (`409`): cancel does not cascade, and a job still running below
+  a stopped one may not add to the tree.
 - At most 10 submit attempts per minute per tree, counted per root job over a sliding minute, including
   attempts refused above (`429`, `Retry-After` header and `retry_after`).
 
@@ -138,7 +140,7 @@ backoff of 5 ms up to 1 s, as `net/http` does; only closing the listener ends it
 
 | Status | Meaning |
 | --- | --- |
-| 400 | bad input: invalid id, JSON, duration, state or `lines` |
+| 400 | bad input: invalid id, JSON, duration, state, `lines`, `after`, `kind` or `limit` |
 | 403 | job socket only: the route is not for this caller |
 | 404 | unknown job, or unknown route |
 | 405 | wrong method for the route |
@@ -156,7 +158,8 @@ backoff of 5 ms up to 1 s, as `net/http` does; only closing the listener ends it
 | `POST /v1/jobs` | submit; `201` with a `JobView` |
 | `GET /v1/jobs?state=S…` | list, `state` repeatable; array of `JobView` |
 | `GET /v1/jobs/{id}` | one `JobView` |
-| `GET /v1/jobs/{id}/events` | timeline, array of `EventView` |
+| `GET /v1/jobs/{id}/events?after=ID&kind=K` | timeline, array of `EventView`; both filters optional, see below |
+| `GET /v1/notifications?after=ID&limit=N` | admin socket only: events of root jobs that matter to the user, array of `EventView` |
 | `GET /v1/jobs/{id}/tree` | the job and its descendants, a `TreeNode` |
 | `GET /v1/jobs/{id}/logs?lines=N` | last N transcript lines as `text/plain`; default 200, max 5000 |
 | `POST /v1/jobs/{id}/pause` | stop the process, keep the session; state `paused` |
@@ -175,6 +178,16 @@ backoff of 5 ms up to 1 s, as `net/http` does; only closing the listener ends it
 
 | `POST /v1/audit` | append one policy audit record (an `AuditRecord`); `204` |
 | `GET /v1/audit?session=&decision=&since=&limit=` | audit records, oldest first: `{"records": […], "skipped": n}` |
+
+**Event filters** (both sockets, same access rules). Without `after` and `kind` the whole
+timeline is returned. With either, only events with an id above `after` and of exactly `kind`
+(`[a-z][a-z0-9._]*`, e.g. `child`) are returned, oldest first and at most 100; the header
+`Swapos-More-Events` then counts the matches left out. Read on with `after` = the last id.
+
+**Notifications.** Moves of jobs without a parent to `done`, `failed`, `cancelled`, `overrun` or
+`suspended_limit`, and their `notify.wake_capped` events (`docs/swaposd.md`, "Notifier").
+Without `after` the newest `limit` are returned, with `after` the first `limit` above that id;
+both oldest first. `limit` defaults to 100, at most 1000.
 
 The audit routes are used by the policy hook and `swapos audit` (`docs/policies.md`, "Audit").
 `POST` takes the record as the body: `time` (RFC 3339), `session_id`, `agent_id` (optional),
@@ -319,6 +332,7 @@ swapos job show demo [--json]        # job and its last 20 events
 swapos job logs demo -n 200
 swapos job tree demo
 swapos job pause|resume|kill|retry demo [--reason "…"]
+swapos notify ls [--since ID] [--follow]   # admin socket only
 swapos audit [--session ID] [--decision deny] [--since 1h] [--limit 100] [--json]
 swapos account ls [--json] [--refresh]
 swapos account drain|undrain|unlimit main
@@ -339,6 +353,10 @@ the daemon is not running it evaluates `accounts.yaml` itself (`--accounts FILE`
 `$SWAPOS_ACCOUNTS_FILE`, else `/etc/swapos/accounts.yaml`) with usage, running sessions and
 limits unknown, and says so. With `--tool`, `--input` or `--cwd` it is the tool-call policy gate
 test of `docs/policies.md`, as before.
+
+`swapos notify ls` prints one line per notification: id, time, job, event kind and detail. It
+shows the newest 100; `--since ID` prints all after that id; `--follow` keeps printing new ones
+until interrupted. Inside a job it fails with `403`.
 
 `swapos audit` prints a table (time, decision, tool, rule ids, summary cut to 80 characters).
 If the daemon cannot be reached it reads the audit files in the state directory and says so

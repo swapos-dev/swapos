@@ -87,6 +87,25 @@ func removeIn(rootPath, id string) error {
 	return nil
 }
 
+// Gone reports whether neither the HOME nor the state directory of the job
+// exists. Anything that cannot be told (an invalid id, a stat error) is not
+// "gone".
+func (d *JobDirs) Gone(jobID string) (bool, error) {
+	if err := checkID("job id", jobID); err != nil {
+		return false, err
+	}
+	for _, p := range []string{d.HomeRoot, d.StateRoot} {
+		switch _, err := os.Lstat(p + "/" + jobID); {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			return false, err
+		default:
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // IDs lists the job ids that have a directory under either root.
 func (d *JobDirs) IDs() ([]string, error) {
 	seen := map[string]bool{}

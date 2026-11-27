@@ -17,6 +17,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/swapos-dev/swapos/internal/api"
+	"github.com/swapos-dev/swapos/internal/notify"
 )
 
 // DefaultConfigPath is read when --config is not given. It may be missing.
@@ -71,11 +72,24 @@ func (c *Config) ledgerRetention() time.Duration {
 	return DefaultLedgerRetention
 }
 
+// Notify configures how idle parent jobs are woken (docs/swaposd.md,
+// "Notifier").
+type Notify struct {
+	// WakeDebounce is how long after a child's final event (or the parent's own
+	// finish, if later) the parent is woken, so several children give one wake.
+	WakeDebounce time.Duration `yaml:"wake_debounce"`
+	// MaxWakes caps how often one job is ever woken; 0 = never.
+	MaxWakes int `yaml:"max_wakes"`
+}
+
 // Hooks selects the SwapOS hooks installed into every job's Claude Code run.
 type Hooks struct {
 	Policy   bool `yaml:"policy"`   // PreToolUse policy gate
 	Outstore bool `yaml:"outstore"` // PostToolUse output sandbox
 	Ctxguard bool `yaml:"ctxguard"` // PostToolUse context guard
+	// Notify delivers child job events to a running parent: on UserPromptSubmit,
+	// and on PostToolUse when that hook is installed (outstore and ctxguard).
+	Notify bool `yaml:"notify"`
 	// Delivery is how the hooks reach Claude Code: DeliveryFlag (`claude
 	// --settings`, the default) or DeliveryManaged (a root-owned managed
 	// settings file, ADR-0010).
@@ -147,6 +161,7 @@ type Config struct {
 	ContextWindows map[string]int64 `yaml:"context_windows"`
 	Hooks          Hooks            `yaml:"hooks"`
 	Ledger         Ledger           `yaml:"ledger"`
+	Notify         Notify           `yaml:"notify"`
 }
 
 var (
@@ -163,7 +178,8 @@ func Defaults() Config {
 	return Config{
 		Tick:            30 * time.Second,
 		ClaudeBinary:    "claude",
-		Hooks:           Hooks{Policy: true, Outstore: true, Ctxguard: true, Delivery: DeliveryFlag},
+		Hooks:           Hooks{Policy: true, Outstore: true, Ctxguard: true, Notify: true, Delivery: DeliveryFlag},
+		Notify:          Notify{WakeDebounce: notify.DefaultWakeDebounce, MaxWakes: notify.DefaultMaxWakes},
 		ManagedSettings: DefaultManagedSettings,
 		AccountsFile:    DefaultAccountsFile,
 		CredentialsDir:  DefaultCredentialsDir,
@@ -298,6 +314,7 @@ func (c *Config) Validate() error {
 		{"stall_after", c.StallAfter}, {"tool_timeout", c.ToolTimeout}, {"max_runtime", c.MaxRuntime},
 		{"reset_margin", c.ResetMargin}, {"handoff_grace", c.HandoffGrace},
 		{"ledger.retention", c.Ledger.Retention},
+		{"notify.wake_debounce", c.Notify.WakeDebounce},
 	} {
 		if d.val < 0 {
 			bad("%s must not be negative", d.name)
@@ -313,6 +330,9 @@ func (c *Config) Validate() error {
 	}
 	if c.ContextSoft > 0 && c.ContextHard > 0 && c.ContextHard < c.ContextSoft {
 		bad("context_hard (%g) must not be below context_soft (%g)", c.ContextHard, c.ContextSoft)
+	}
+	if c.Notify.MaxWakes < 0 || c.Notify.MaxWakes > notify.MaxWakesLimit {
+		bad("notify.max_wakes must be between 0 and %d", notify.MaxWakesLimit)
 	}
 	for m, w := range c.ContextWindows {
 		if m == "" || w <= 0 {
