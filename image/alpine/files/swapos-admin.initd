@@ -1,0 +1,28 @@
+#!/sbin/openrc-run
+# /etc and /home are volatile (ADR-0016), so the admin that "swapos init" saved on
+# the data volume is recreated at every boot (ADR-0017). Without a data volume or
+# a saved admin there is nothing to do.
+#
+# It runs after tiny-cloud's main stage, which may create the same user and
+# overwrites its authorized_keys, and before sshd. A failure never blocks the
+# boot or sshd: the reason goes to the console and the service reports success.
+description="Set up the admin saved by swapos init"
+
+depend() {
+	need localmount
+	after swapos-overlay tiny-cloud-main
+	before sshd swapos-jobprobe swaposd
+}
+
+start() {
+	ebegin "Setting up the saved admin"
+	out=$(timeout -k 10 120 /usr/bin/swapos init apply < /dev/null 2>&1)
+	rc=$?
+	[ -z "$out" ] || printf '%s\n' "$out" > /dev/console
+	if [ "$rc" -ne 0 ]; then
+		echo "swapos-admin: FAILED (status $rc); the saved admin is not set up" > /dev/console
+		ewarn "the saved admin is not set up; see the console"
+	fi
+	eend 0
+	return 0
+}
