@@ -54,6 +54,9 @@ func newApplyWorld(t *testing.T) *applyWorld {
 		return nil
 	}
 	s.run = func(_ context.Context, stdin []byte, argv ...string) ([]byte, int, error) {
+		if argv[0] == toolBlkid && slices.Contains(argv, "LABEL") { // only reads
+			return []byte(dataLabel + "\n"), 0, nil
+		}
 		w.calls = append(w.calls, strings.Join(argv, " ")+"|"+string(stdin))
 		if argv[0] == w.fail {
 			return []byte("boom"), 1, nil
