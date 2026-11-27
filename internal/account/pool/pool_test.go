@@ -85,6 +85,18 @@ type fakeSrc struct {
 
 func (s *fakeSrc) Name() string { return "fake" }
 
+// setErr changes the error of an account while a background refresh may read it;
+// nil removes it.
+func (s *fakeSrc) setErr(a string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil {
+		delete(s.errs, a)
+		return
+	}
+	s.errs[a] = err
+}
+
 func (s *fakeSrc) Read(_ context.Context, a string) (account.Usage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -967,6 +979,9 @@ func TestConcurrentUse(t *testing.T) {
 // merely forgot the hold has no view.
 func TestLimitContradictedNeedsAReading(t *testing.T) {
 	r := newRig(t, twoAccounts)
+	// The refresh a limit event starts would run at an arbitrary point of the
+	// clock steps below and change what the later polls may do.
+	r.noRefresh()
 	r.usage("a", 20, 30)
 	r.poll()
 	r.clk.Advance(time.Minute)
@@ -976,13 +991,13 @@ func TestLimitContradictedNeedsAReading(t *testing.T) {
 	if r.pool.LimitContradicted("a") {
 		t.Fatal("contradicted while the account is held")
 	}
-	r.src.errs["a"] = usage.ErrUnauthorized
+	r.src.setErr("a", usage.ErrUnauthorized)
 	r.clk.Advance(time.Hour)
 	r.poll()
 	if r.pool.LimitContradicted("a") {
 		t.Fatal("contradicted by a reading from before the event")
 	}
-	delete(r.src.errs, "a")
+	r.src.setErr("a", nil)
 	r.clk.Advance(2 * time.Hour)
 	r.poll()
 	if !r.pool.LimitContradicted("a") {
