@@ -1,0 +1,105 @@
+#!/sbin/openrc-run
+# The root is read-only, but first-boot configuration (tiny-cloud) and a few base
+# services have to write /etc, /root and /home. This service puts a volatile layer
+# on top (ADR-0016):
+#   /etc, /root  overlay; lower = the image directory, upper and work on a tmpfs
+#   /home        tmpfs
+# Nothing survives a reboot. All three are mounted or none of them: on a failure
+# they are removed again, the boot goes on with the read-only directories (console
+# only) and the reason is printed on the console.
+#
+# It runs in the sysinit runlevel, which OpenRC finishes before it starts the boot
+# and default runlevels. The "before" list states the same order explicitly.
+description="Volatile layers for /etc, /root and /home"
+
+STORE=/run/swapos-overlay
+STORE_SIZE=64m
+HOME_SIZE=64m
+
+depend() {
+	after devfs
+	before dmesg mdev hwdrivers modules fsck root localmount mtab sysctl
+	before hostname bootmisc networking
+	before tiny-cloud-boot tiny-cloud-early tiny-cloud-main tiny-cloud-final
+	before swapos-hostkeys sshd swaposd
+}
+
+say() {
+	echo "swapos-overlay: $*" > /dev/console 2> /dev/null
+}
+
+# True if the mount point $2 is mounted from our source name $1.
+is_ours() {
+	awk -v s="$1" -v d="$2" '$1 == s && $2 == d { f = 1 } END { exit !f }' /proc/mounts
+}
+
+# An overlay takes the owner and mode of its merged root directory from the upper
+# directory, so the upper directory has to be created with the wanted ones.
+mount_overlay() { # name mode
+	name=$1
+	mode=$2
+	upper=$STORE/$name/upper
+	work=$STORE/$name/work
+	mkdir -p "$upper" "$work" || return 1
+	chown root:root "$upper" "$work" || return 1
+	chmod "$mode" "$upper" || return 1
+	chmod 0700 "$work" || return 1
+	mount -t overlay -o "nosuid,nodev,lowerdir=/$name,upperdir=$upper,workdir=$work" \
+		"swapos-$name" "/$name"
+}
+
+has_attrs() { # dir "mode uid:gid"
+	got=$(stat -c '%a %u:%g' "$1" 2> /dev/null)
+	[ "$got" = "$2" ] && return 0
+	say "$1 is '$got', want '$2'"
+	return 1
+}
+
+mount_all() {
+	# mount loads the module by itself too; a failure shows up at the mount below.
+	modprobe overlay 2> /dev/null
+	mkdir -p "$STORE" || { say "cannot create $STORE"; return 1; }
+	# 0700 root: only root reaches the upper and work directories.
+	mount -t tmpfs -o "mode=0700,uid=0,gid=0,size=$STORE_SIZE,nosuid,nodev" \
+		swapos-store "$STORE" || { say "cannot mount the tmpfs on $STORE"; return 1; }
+	mount_overlay etc 0755 || { say "cannot mount the overlay on /etc"; return 1; }
+	mount_overlay root 0700 || { say "cannot mount the overlay on /root"; return 1; }
+	mount -t tmpfs -o "mode=0755,uid=0,gid=0,size=$HOME_SIZE,nosuid,nodev" \
+		swapos-home /home || { say "cannot mount the tmpfs on /home"; return 1; }
+	has_attrs /etc "755 0:0" && has_attrs /root "700 0:0" && has_attrs /home "755 0:0"
+}
+
+unmount_one() { # source mountpoint
+	is_ours "$1" "$2" || return 0
+	umount "$2" 2> /dev/null || umount -l "$2" || say "cannot unmount $2"
+}
+
+unmount_all() {
+	unmount_one swapos-home /home
+	unmount_one swapos-root /root
+	unmount_one swapos-etc /etc
+	unmount_one swapos-store "$STORE"
+}
+
+start() {
+	ebegin "Mounting volatile layers on /etc, /root and /home"
+	if is_ours swapos-etc /etc && is_ours swapos-root /root && is_ours swapos-home /home; then
+		eend 0
+		return 0
+	fi
+	if mount_all; then
+		say "ok"
+		eend 0
+		return 0
+	fi
+	unmount_all
+	say "FAILED: /etc, /root and /home stay read-only; no SSH login, use the console"
+	eend 1
+	return 1
+}
+
+# The mounts stay until power-off: services that are still stopping read /etc, and
+# there is nothing to save. localmount is told to leave them (conf.d/localmount).
+stop() {
+	return 0
+}

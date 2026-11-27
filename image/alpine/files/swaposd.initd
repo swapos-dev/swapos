@@ -10,6 +10,10 @@ respawn_max=0
 depend() {
 	need localmount sysctl
 	after net docker
+	# Start once user-data has been applied, so that the start-up checks (managed
+	# settings, job-uids) see its changes. "after" only orders: swaposd starts
+	# also when tiny-cloud failed or is not enabled.
+	after tiny-cloud-final swapos-jobprobe
 }
 
 # Per-job cgroups (internal/cgroup): swaposd creates one child group per job under
@@ -20,9 +24,18 @@ depend() {
 # a sibling of swapos, so swapos stays empty. Never block the daemon: log and go on.
 start_pre() {
 	checkpath --file --mode 0640 /var/log/swaposd.log
+	# Jobs must not read other users' homes: no swaposd while one is open to them.
+	swapos_home_private || { eerror "cannot make the directories in /home private"; return 1; }
 	swapos_jobdir_setup || ewarn "job dir setup incomplete; swaposd may refuse to start"
 	swapos_cgroup_setup || ewarn "swapos cgroup setup incomplete; jobs may run without cgroups"
 	return 0
+}
+
+# tiny-cloud (busybox adduser) may create home directories that everyone can read.
+# Every directory directly in /home becomes 0700. Symlinks are not followed
+# (-type d does not match them), and only root can change the entries of /home.
+swapos_home_private() {
+	find /home -mindepth 1 -maxdepth 1 -type d -exec chmod 0700 {} +
 }
 
 # Job HOME and state dirs (job_home_root, job_state_dir) default to below

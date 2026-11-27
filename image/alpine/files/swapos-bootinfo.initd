@@ -5,7 +5,7 @@ description="Print SwapOS boot facts to the console"
 
 depend() {
 	need localmount
-	after swaposd
+	after swapos-jobprobe swaposd
 }
 
 start() {
@@ -22,7 +22,21 @@ start() {
 	juid=$(id -u swapos-job 2>/dev/null || echo missing)
 	ph=$(cat /proc/sys/fs/protected_hardlinks 2>/dev/null || echo 0)
 	ps=$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo none)
+	# Volatile layers (ADR-0016): "ok" only if all three are mounted.
+	ovl=$(awk '$2 == "/etc" { e = $1 } $2 == "/root" { r = $1 } $2 == "/home" { h = $1 }
+		END { print (e == "swapos-etc" && r == "swapos-root" && h == "swapos-home" ? "ok" : "failed") }' /proc/mounts)
+	etcst=$(stat -c '%a %u:%g' /etc 2>/dev/null || echo missing)
+	rootst=$(stat -c '%a %u:%g' /root 2>/dev/null || echo missing)
+	homest=$(stat -c '%a %u:%g' /home 2>/dev/null || echo missing)
+	# Taken by swapos-jobprobe before swaposd started.
+	jw=untested
+	tc=unknown
+	if [ -r /run/swapos-jobprobe ]; then
+		read -r jw tc < /run/swapos-jobprobe
+	fi
 	{
+		echo "swapos-boot: before-swaposd tiny-cloud-final=$tc"
+		echo "swapos-boot: etc-overlay=$ovl etc=$etcst root=$rootst home=$homest job-write=$jw"
 		echo "swapos-boot: job-user=$juid protected_hardlinks=$ph ptrace_scope=$ps"
 		echo "swapos-boot: managed-settings=$ms"
 		echo "swapos-boot: managed-settings-dir=$msdir"

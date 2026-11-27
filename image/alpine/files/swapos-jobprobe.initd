@@ -1,0 +1,54 @@
+#!/sbin/openrc-run
+# Boot check, before swaposd starts and so before any job exists: can the job user
+# write /etc, /root or /home, or look into the overlay's store? swapos-bootinfo
+# prints the result.
+#
+# The probe is the only thing the image runs as the job uid outside swaposd, so it
+# gets its own session, no_new_privs, no supplementary groups, an empty
+# environment and no input. It does not run once swaposd is up.
+description="Check what the job user can write"
+
+# Two words: the job-write result and the state of tiny-cloud-final at this point.
+RESULT=/run/swapos-jobprobe
+
+depend() {
+	need localmount
+	after swapos-overlay sysctl tiny-cloud-final
+	before swaposd
+}
+
+# The script below prints "denied" or "allowed". No output (for example from a
+# setpriv that cannot switch the user) means nothing was tested. The answer comes
+# from the output, not the exit status, which setsid does not always pass on.
+job_write_probe() {
+	uid=$(id -u swapos-job 2> /dev/null) && gid=$(id -g swapos-job 2> /dev/null) \
+		|| { echo untested; return; }
+	answer=$(setsid setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- \
+		env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c '
+		[ "$(id -u)" = "$1" ] && [ "$(id -G)" = "$2" ] || exit 1
+		grep -q "^NoNewPrivs:[[:space:]]*1$" /proc/self/status || exit 1
+		for d in /etc /root /home /run/swapos-overlay; do
+			if (: > "$d/.swapos-probe") 2> /dev/null; then
+				rm -f "$d/.swapos-probe"; echo allowed; exit 0
+			fi
+		done
+		if ls /run/swapos-overlay > /dev/null 2>&1; then echo allowed; exit 0; fi
+		echo denied' probe "$uid" "$gid" < /dev/null 2> /dev/null)
+	case $answer in
+	denied | allowed) echo "$answer" ;;
+	*) echo untested ;;
+	esac
+}
+
+start() {
+	ebegin "Checking what the job user can write"
+	if service_started swaposd; then
+		jw=untested
+		ewarn "swaposd is running; not starting a process as the job user"
+	else
+		jw=$(job_write_probe)
+	fi
+	if service_started tiny-cloud-final; then tc=started; else tc=not-started; fi
+	echo "$jw $tc" > "$RESULT"
+	eend $?
+}

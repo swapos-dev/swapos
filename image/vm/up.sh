@@ -9,6 +9,7 @@
 #        SWAPOS_VM_CPUS         guest vCPUs (2)
 #        SWAPOS_VM_SSH_PORT     host port on 127.0.0.1 forwarded to guest 22 (2222)
 #        SWAPOS_VM_TIMEOUT      seconds to wait for swaposd (180)
+#        SWAPOS_VM_SEED         NoCloud seed image (label cidata) for SSH access (none)
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -68,6 +69,12 @@ esac
 export VM_EXTRA_MOUNT
 
 # --- disks ------------------------------------------------------------------
+# The seed is copied into run/, so the container sees it too.
+SEED="${SWAPOS_VM_SEED:-}"
+if [ -n "$SEED" ]; then
+  [ -f "$SEED" ] || die "seed image not found: $SEED"
+  cp "$SEED" "$RUN/seed.img"
+fi
 # The overlay gets the base image's virtual size explicitly (no resize), so the
 # guest cannot write more than that into it: it grows to at most about that size.
 vsize="$(run_tool qemu-img info "$IMG" | sed -n 's/^virtual size:.*(\([0-9]*\) bytes).*/\1/p')"
@@ -98,6 +105,9 @@ QARGS=("${ACCEL[@]}" -m "$MEM" -smp "$CPUS"
   -drive "file=$RUN/data.raw,if=virtio,format=raw"
   -device virtio-net-pci,netdev=n0
   -no-reboot)
+if [ -n "$SEED" ]; then
+  QARGS+=(-drive "file=$RUN/seed.img,if=virtio,format=raw,readonly=on")
+fi
 
 if [ "$USE_CONTAINER" -eq 0 ]; then
   MODE="native qemu"
@@ -149,6 +159,9 @@ rootopts="$(grep -o 'swapos-boot: rootopts=[^[:space:]]*' "$LOG" | tail -n1 | cu
 echo "vm: boot ok, swaposd started"
 echo "vm: rootopts: ${rootopts:-<not seen>}"
 echo "vm: serial log: tail -f $LOG"
-echo "vm: ssh (127.0.0.1:$SSH_PORT only): ssh -p $SSH_PORT <user>@127.0.0.1"
-echo "vm: note: SSH/user-data does not work yet (read-only /etc and /root, see image/README.md);"
-echo "    until the follow-up (SWAPOS-57) lands, use the serial log. Stop with image/vm/down.sh"
+if [ -n "$SEED" ]; then
+  echo "vm: ssh (127.0.0.1:$SSH_PORT only): ssh -p $SSH_PORT alpine@127.0.0.1"
+else
+  echo "vm: no SSH login without user-data; set SWAPOS_VM_SEED (see image/vm/README.md)"
+fi
+echo "vm: stop with image/vm/down.sh"

@@ -1,5 +1,13 @@
 #!/bin/sh
 # Run swaposd, logging to /var/log/swaposd.log and to the console (serial).
 # State dir is /var/lib/swapos (the data volume when present).
+#
+# swaposd must replace this shell: supervise-daemon signals the process it started,
+# and a "swaposd | tee" pipeline would leave the daemon running when the service is
+# stopped (for example at power-off). So tee reads from a FIFO instead.
 LOG=/var/log/swaposd.log
-exec /usr/sbin/swaposd "$@" 2>&1 | tee -a "$LOG" > /dev/console
+FIFO=/run/swaposd.log.fifo
+rm -f "$FIFO"
+mkfifo -m 0600 "$FIFO" || exit 1
+tee -a "$LOG" < "$FIFO" > /dev/console &
+exec /usr/sbin/swaposd "$@" > "$FIFO" 2>&1

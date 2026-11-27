@@ -27,12 +27,13 @@ is_up() {
 if is_up; then
   echo "vm: asking the guest to power down"
   monitor_send system_powerdown || echo "vm: monitor not reachable, will kill" >&2
-  for _ in $(seq 1 30); do
+  # The guest stops its services first; give it the time the smoke test allows.
+  for _ in $(seq 1 90); do
     is_up || break
     sleep 1
   done
   if is_up; then
-    echo "vm: still running after 30s, killing"
+    echo "vm: still running after 90s, killing"
     if container_running; then
       docker kill "$VM_CONTAINER" >/dev/null 2>&1 || true
     elif [ -f "$RUN/qemu.pid" ]; then

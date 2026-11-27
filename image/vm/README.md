@@ -29,7 +29,7 @@ image/vm/down.sh --purge     # also removes downloaded images and the QEMU image
 | --- | --- |
 | `fetch.sh [run-id]` | `gh run download` of artifact `swapos-alpine-qcow2` (newest successful hand-started `image-alpine` run on `main`, or the given run; only those runs keep the image) into `images/swapos-alpine-<run>.qcow2`, with `.run-id`, `.sha256` and `images/LATEST`. CI keeps artifacts 3 days. |
 | `up.sh [image.qcow2]` | disk guard, throw-away overlay + labelled data disk, start QEMU, wait for the `"msg":"starting"` swaposd line, print a summary. Refuses if a VM from a previous `up.sh` is still running. |
-| `down.sh [--purge]` | ACPI power-down through the QEMU monitor, kill after 30 s, remove container and `run/`. `--purge` also removes `images/` and `swapos-vm-qemu:local`. |
+| `down.sh [--purge]` | ACPI power-down through the QEMU monitor, kill after 90 s, remove container and `run/`. `--purge` also removes `images/` and `swapos-vm-qemu:local`. |
 
 ## Environment
 
@@ -43,6 +43,7 @@ image/vm/down.sh --purge     # also removes downloaded images and the QEMU image
 | `SWAPOS_VM_CPUS` | `2` | guest vCPUs |
 | `SWAPOS_VM_SSH_PORT` | `2222` | `127.0.0.1` port forwarded to guest port 22 |
 | `SWAPOS_VM_TIMEOUT` | `180` | seconds to wait for swaposd |
+| `SWAPOS_VM_SEED` | none | NoCloud seed image (label `cidata`), attached read-only |
 
 ## Disk guard and disk use
 
@@ -58,9 +59,14 @@ fixed-size sparse file (`SWAPOS_VM_DATA_MB`). `down.sh` deletes both.
 console), `monitor.sock` (QEMU monitor), `qemu.pid` (native mode only). In container mode
 the container is named `swapos-vm` and the SSH port is published on `127.0.0.1` only.
 
-## Known gap: SSH
+## SSH
 
-SSH and cloud-init style user-data do not work in the image yet: with a read-only `/etc`
-and `/root`, tiny-cloud cannot create a user or install keys (see "Known gap" in
-`image/README.md`). The port forward is in place for when it does (SWAPOS-57); until then
-use the serial log.
+The image has no default login. Make a NoCloud seed with your public key (see "First
+boot" in `image/README.md`) and start the VM with it:
+
+```sh
+SWAPOS_VM_SEED=$PWD/seed.iso image/vm/up.sh
+ssh -p 2222 alpine@127.0.0.1
+```
+
+`/etc`, `/root` and `/home` in the guest are volatile (ADR-0016).

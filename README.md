@@ -24,12 +24,12 @@ them running, and enforces rules around them.
   Claude Code is the only agent adapter so far.
 - **MCP job tools**: job operations as a stdio MCP server ([MCP](docs/mcp.md)).
 - **Alpine VM image**: a CI job builds the image and boots it in QEMU as a smoke
-  test. See [image/README.md](image/README.md).
+  test. SSH login works with a key you pass as NoCloud user-data. See
+  [image/README.md](image/README.md).
 
 ## What does not exist yet
 
 - A first-boot wizard.
-- SSH access to the image. This is in progress.
 - A secrets store. [ADR-0002](docs/adr/0002-openbao-for-secrets.md) chose OpenBao;
   it is not integrated yet.
 - Built-in apps such as a git forge, CI runner, metrics, logs or a private network.

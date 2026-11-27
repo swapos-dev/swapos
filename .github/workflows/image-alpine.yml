@@ -45,7 +45,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             qemu-utils qemu-system-x86 e2fsprogs util-linux fdisk kmod \
-            curl openssl ca-certificates dosfstools syslinux rsync
+            curl openssl ca-certificates dosfstools syslinux rsync \
+            genisoimage openssh-client socat
           sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
           sudo modprobe nbd max_part=16
       - run: make build

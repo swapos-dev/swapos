@@ -13,7 +13,15 @@ install -m 0755 "$SRC/files/swaposd.initd" /etc/init.d/swaposd
 install -m 0755 "$SRC/files/swaposd-run" /usr/libexec/swaposd-run
 install -m 0755 "$SRC/files/swapos-bootinfo.initd" /etc/init.d/swapos-bootinfo
 install -m 0755 "$SRC/files/swapos-hostkeys.initd" /etc/init.d/swapos-hostkeys
+install -m 0755 "$SRC/files/swapos-jobprobe.initd" /etc/init.d/swapos-jobprobe
 mkdir -p /var/lib/swapos
+
+# --- Volatile /etc, /root and /home (ADR-0016) ------------------------------
+# Mounted in the sysinit runlevel, before anything writes there. The directories
+# in the image are the lower layers of /etc and /root; /home is a mount point.
+install -m 0755 "$SRC/files/swapos-overlay.initd" /etc/init.d/swapos-overlay
+install -d -m 0755 -o root -g root /home
+chmod 0700 /root
 
 # --- Job user (ADR-0014) ------------------------------------------------------
 # Agent processes run as this user, not as root. Fixed ids so /etc/swapos/job-uids
@@ -30,8 +38,9 @@ install -d -m 0755 -o root -g root /var/lib/swapos-job
 # --- Agent hooks as managed settings (ADR-0010) -----------------------------
 # A root-owned file that Claude Code reads above every project, user and flag
 # setting, so a job cannot switch the hooks off. The root is read-only at run
-# time, so it stays as built. swaposd renders it from its own hook table and
-# checks it again at every start (hooks.delivery: managed).
+# time and the /etc overlay is volatile (ADR-0016), so every boot starts from the
+# file as built. swaposd renders it from its own hook table and checks it again
+# at every start (hooks.delivery: managed).
 install -d -m 0755 -o root -g root /etc/swapos
 # Job-mode marker: root-owned, not writable by anyone else, lists the job uid.
 printf '# uids of the SwapOS job user (ADR-0014)\n%s\n' "$JOB_UID" > /etc/swapos/job-uids
@@ -90,6 +99,9 @@ echo 'tailscaled_options="--state=/var/lib/swapos/tailscale/tailscaled.state"' \
   >> /etc/conf.d/tailscale
 
 # alpine-make-vm-image enables the base boot services; add ours.
+rc-update add swapos-overlay sysinit
+# localmount must leave the volatile layers mounted while services still stop.
+echo 'no_umounts="/etc:/root:/home:/run/swapos-overlay"' >> /etc/conf.d/localmount
 rc-update add networking boot
 # Applies /etc/sysctl.d; swaposd needs it (job isolation sysctls). Usually already on.
 rc-update add sysctl boot 2> /dev/null || true
@@ -97,20 +109,55 @@ rc-update add swapos-hostkeys default
 rc-update add sshd default
 rc-update add docker default
 rc-update add tailscale default
+rc-update add swapos-jobprobe default
 rc-update add swapos-bootinfo default
 rc-update add swaposd default
+
+# ACPI power button: a hypervisor's "shut down" runs a normal poweroff, so
+# services stop and the data volume is unmounted. busybox acpid reads input
+# events; the evdev module is not loaded by itself.
+mkdir -p /etc/modules-load.d /etc/acpi/PWRF
+printf 'button\nevdev\n' > /etc/modules-load.d/swapos-acpi.conf
+printf '#!/bin/sh\nexec /sbin/poweroff\n' > /etc/acpi/PWRF/00000080
+chmod 0755 /etc/acpi/PWRF/00000080
+rc-update add modules boot 2> /dev/null || true
+rc-update add acpid default
 # tiny-cloud: Alpine-native, shell only, no Python; NoCloud datasource.
 for s in tiny-cloud-boot tiny-cloud-early tiny-cloud-main tiny-cloud-final; do
   rc-update add "$s" default 2>/dev/null || true
 done
 
-# No password login; tiny-cloud injects SSH keys from user-data.
+# No password login and no root login; tiny-cloud injects SSH keys from user-data.
 passwd -l root
-sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
+# sshd takes the first value it reads, so these go to the top, above any Include.
+sed -i -E '/^[#[:space:]]*(PasswordAuthentication|KbdInteractiveAuthentication|PermitRootLogin)([[:space:]=]|$)/d' \
+  /etc/ssh/sshd_config
+{
+  printf 'PasswordAuthentication no\n'
+  printf 'KbdInteractiveAuthentication no\n'
+  printf 'PermitRootLogin no\n'
+  cat /etc/ssh/sshd_config
+} > /etc/ssh/sshd_config.new
+# Keeps the owner and mode of the original file.
+cat /etc/ssh/sshd_config.new > /etc/ssh/sshd_config
+rm /etc/ssh/sshd_config.new
 # Host keys off the read-only root (see swapos-hostkeys).
 sed -i '/^#\?HostKey /d' /etc/ssh/sshd_config
 printf 'HostKey /run/swapos/ssh/ssh_host_ed25519_key\n' >> /etc/ssh/sshd_config
 echo 'sshd_disable_keygen="yes"' >> /etc/conf.d/sshd
+# Fail the build unless sshd itself reports these settings. The configured host key
+# only exists at run time, so a temporary one is passed for the check.
+keydir=$(mktemp -d)
+ssh-keygen -q -N "" -t ed25519 -f "$keydir/key"
+effective=$(/usr/sbin/sshd -T -f /etc/ssh/sshd_config -h "$keydir/key" \
+  -C user=root,host=localhost,addr=127.0.0.1)
+rm -rf "$keydir"
+for want in 'passwordauthentication no' 'kbdinteractiveauthentication no' 'permitrootlogin no'; do
+  printf '%s\n' "$effective" | grep -qx "$want" || {
+    echo "configure.sh: sshd -T does not report '$want'" >&2
+    exit 1
+  }
+done
 
 # --- Disk layout: read-only root -------------------------------------------
 # Keep the root entry written by alpine-make-vm-image but force ro.

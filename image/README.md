@@ -20,10 +20,11 @@ image/smoke/smoke.sh out/swapos-alpine.qcow2
 ```
 
 Needs: `qemu-utils`, `e2fsprogs`, `util-linux`, `fdisk`, `kmod`, `curl`, `openssl`,
-`syslinux`, `qemu-system-x86` (smoke only).
+`syslinux`; for the smoke test also `qemu-system-x86`, `genisoimage`,
+`openssh-client` and `socat`.
 
 Pins live at the top of `build.sh`: the `alpine-make-vm-image` tag and its sha256
-(the build refuses to run without the hash) and the Alpine branch (`v3.22`).
+(the build refuses to run without the hash) and the Alpine branch (`v3.24`).
 
 ## Choices
 
@@ -33,20 +34,43 @@ Pins live at the top of `build.sh`: the `alpine-make-vm-image` tag and its sha25
 - **First-boot config:** `tiny-cloud` with the NoCloud datasource, not `cloud-init`:
   it is shell-only (no Python in the base image) and is Alpine's own. Other
   datasources can be added as `tiny-cloud-<name>` packages later.
-- **Access:** root password is locked, SSH password login is off. Console on
-  `ttyS0` (115200). SSH host keys live under `/run/swapos/ssh` (on the data
-  volume when present, so they survive reboots).
-- **Known gap (follow-up):** with `/etc` and `/root` read-only, tiny-cloud cannot
-  create its default user or install SSH keys from user-data
-  (`create_default_user` fails). This needs a writable overlay for `/etc` and
-  `/root` on the data volume; until then the image is reachable on the console only.
+- **Access:** root password is locked and root cannot log in over SSH. SSH takes
+  public keys only (password and keyboard-interactive login are off); the build fails
+  if `sshd -T` does not report these three settings. The image has no default key or password;
+  keys come from user-data. Console on `ttyS0` (115200). SSH host keys live under
+  `/run/swapos/ssh` (on the data volume when present, so they survive reboots).
 - **Network:** `eth0` by DHCP; `tailscaled` is enabled, state on the data volume.
+- **Power button:** busybox `acpid` turns the ACPI power button (a hypervisor's
+  "shut down", QEMU `system_powerdown`) into `poweroff`: services stop and the data
+  volume is unmounted.
+
+## First boot: user-data and SSH
+
+Attach a NoCloud seed: a volume (ISO 9660, for example) labelled `cidata` with the
+files `meta-data` and `user-data`.
+
+```sh
+printf 'instance-id: swapos-1\nlocal-hostname: swapos\n' > meta-data
+printf '#alpine-config\nssh_authorized_keys:\n  - %s\n' "$(cat ~/.ssh/id_ed25519.pub)" > user-data
+genisoimage -output seed.iso -volid cidata -joliet -rock user-data meta-data
+```
+
+tiny-cloud creates the user `alpine` and installs the key: `ssh alpine@<vm>`. `doas`
+is installed for administration.
+
+`/etc`, `/root` and `/home` are **volatile** (ADR-0016): every boot starts from the
+image and applies user-data again, so keep the seed attached. Nothing changed there
+by hand survives a reboot. If the layers cannot be mounted, the console says
+`swapos-overlay: FAILED …`, the directories stay read-only and there is no SSH login.
 
 ## Disk layout
 
 | Mount | Source | Notes |
 | --- | --- | --- |
 | `/` | root partition (ext4) | `ro` in fstab; nothing writes here at runtime |
+| `/etc` | overlay on the root directory | upper layer in `/run/swapos-overlay` (tmpfs, 64 MiB, root only, shared with `/root`); lost on reboot |
+| `/root` | overlay on the root directory | as `/etc`; mode 0700 |
+| `/home` | tmpfs | 64 MiB, `0755 root:root`; empty at every boot |
 | `/tmp`, `/run` | tmpfs | 64 MiB / 32 MiB |
 | `/var/log`, `/var/tmp`, `/var/cache`, `/var/lib/misc` | tmpfs | lost on reboot |
 | `/var/lib/swapos` | `LABEL=swapos-data` (ext4) | `nofail`: without the disk the VM still boots, but state is not writable (root is read-only) |
@@ -66,7 +90,22 @@ The build renders the file with `swaposd --print-managed-settings` and checks it
 appends its JSON log to `/var/log/swaposd.log` and to `/dev/console`.
 `swapos-bootinfo` prints root mount options, the data volume source, the
 cgroup filesystem type and the `swapos-cgroup` line to the console at boot. It runs
-after `swaposd`.
+after `swaposd`. It also prints the state of the volatile layers:
+
+```
+swapos-boot: etc-overlay=ok etc=755 0:0 root=700 0:0 home=755 0:0 job-write=denied
+```
+
+`etc-overlay` is `ok` only if all three are mounted (else `failed`); `job-write` is
+`denied`, `allowed` or `untested`. The service `swapos-jobprobe` takes that result
+before `swaposd` starts, running as the job user in its own session with
+`no_new_privs` and no input. A further line,
+`swapos-boot: before-swaposd tiny-cloud-final=started`, records that user-data had
+been applied by then.
+
+`swaposd` is ordered after `tiny-cloud-final` (without depending on its success), and
+its `start_pre` sets every directory directly in `/home` to mode 0700, so jobs cannot
+read the admin's home. A user added later gets this at the next `swaposd` start.
 
 ### Job isolation (ADR-0014)
 
@@ -120,8 +159,9 @@ failure and never blocks the daemon. The console line is
 
 ## Smoke test (`image/smoke/smoke.sh`)
 
-Boots the qcow2 on a throw-away overlay with a labelled 256 MiB data disk
-(KVM when `/dev/kvm` is usable, else TCG), serial to a log file, and checks:
+Boots the qcow2 on a throw-away overlay with a labelled 256 MiB data disk and a
+NoCloud seed holding an SSH key made for the run (KVM when `/dev/kvm` is usable, else
+TCG with longer timeouts), serial to a log file, and checks:
 
 - the `swaposd` `"msg":"starting"` JSON line appears within `SMOKE_TIMEOUT` (180 s);
 - root is mounted read-only;
@@ -132,8 +172,19 @@ Boots the qcow2 on a throw-away overlay with a labelled 256 MiB data disk
 - `swaposd` does not log a `managed settings …` rejection;
 - `swaposd` logs `"msg":"serving"` (it did not refuse to start with `job_user`);
 - `job-user=900` and `protected_hardlinks=1` in the bootinfo line (`SMOKE_JOB_UID` overrides
-  the uid); `ptrace_scope=none` and a missing job socket are warnings only.
+  the uid); `ptrace_scope=none` and a missing job socket are warnings only;
+- the `etc-overlay=ok …` line, including `job-write=denied`, and
+  `tiny-cloud-final=started` before `swaposd`;
+- SSH login (port forwarded on `127.0.0.1` only) as the user-data user `alpine`
+  within `SMOKE_SSH_TIMEOUT`; that this user cannot write `/etc` directly but can use
+  `doas`; that `/home/alpine` is mode 0700 and the job user cannot list it; that
+  `sshd -T` reports password, keyboard-interactive and root login off; and that the
+  server offers public key authentication only;
+- ACPI power-down through the QEMU monitor: QEMU exits by itself within
+  `SMOKE_POWEROFF_TIMEOUT` (90 s with KVM), `swaposd` logs `"msg":"stopped"` and the
+  data volume was unmounted cleanly.
 
-It always kills the VM on exit. It does **not** cover yet: job start/kill and
-reboot reconciliation (TODO stubs; `swaposd` has no job API), networking, SSH,
-cloud-init user-data, Docker or tailscale health.
+It needs `genisoimage` (or `xorriso`), `ssh`, `socat` and `dumpe2fs` besides QEMU. It
+kills a VM that is still running on exit. It does **not** cover yet: job start/kill
+and reboot reconciliation (TODO stubs; `swaposd` has no job API), Docker or tailscale
+health.
