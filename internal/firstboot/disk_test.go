@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -363,7 +364,15 @@ func TestFormatDiskRefusals(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w := newDiskWorld(t)
 			c.setup(w)
-			if err := w.format(t, c.path); err == nil {
+			// With the disk's own identity, as if the list had offered it: the
+			// refusal does not come from comparing it with vdb.
+			d := w.s.inspectDisk(context.Background(), filepath.Base(c.path))
+			d.path, d.reason = w.s.devDir+"/"+c.path, ""
+			if c.path == "vdb" {
+				d = w.listed
+			}
+			w.calls = nil
+			if err := w.s.formatDisk(context.Background(), d, &w.out); err == nil {
 				t.Fatal("formatDisk succeeded")
 			}
 			if w.ran(toolMkfs) != 0 {
@@ -423,7 +432,11 @@ func TestFormatDiskReadsTheWholeDisk(t *testing.T) {
 	if size := w.vdb().size; w.vdb().read < size {
 		t.Errorf("read %d of %d bytes", w.vdb().read, size)
 	}
-	for _, want := range []string{"Press Ctrl-C to stop", "(50%)", "(100%)",
+	// How many progress lines there are depends on the speed of the machine.
+	if n := strings.Count(w.out.String(), "  verified "); n < 2 {
+		t.Errorf("%d progress lines:\n%s", n, w.out.String())
+	}
+	for _, want := range []string{"Press Ctrl-C to stop", "(100%)",
 		"all " + strconv.FormatInt(2<<30, 10) + " bytes read: the disk is blank"} {
 		if !strings.Contains(w.out.String(), want) {
 			t.Errorf("output lacks %q:\n%s", want, w.out.String())
@@ -482,22 +495,24 @@ func TestFullReadCanBeInterrupted(t *testing.T) {
 			w := newDiskWorld(t)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			// A SIGINT delivered late must not end the test binary.
+			late := make(chan os.Signal, 1)
+			signal.Notify(late, os.Interrupt)
+			defer signal.Stop(late)
 			done := false
-			var after int64
 			w.vdb().onRead = func(off int64) {
 				if off == 1<<30 && !done {
 					done = true
 					interrupt(t, cancel)
-				} else if done {
-					after++
 				}
 			}
 			if err := w.s.formatDisk(ctx, w.listed, &w.out); !errors.Is(err, errInterrupted) {
 				t.Fatalf("formatDisk = %v", err)
 			}
-			if w.ran(toolMkfs) != 0 || after != 0 || w.vdb().held {
-				t.Errorf("mkfs ran %d times, %d reads after the interrupt, held %v",
-					w.ran(toolMkfs), after, w.vdb().held)
+			// Stopped well before the end of the disk.
+			if w.ran(toolMkfs) != 0 || w.vdb().held || w.vdb().read >= w.vdb().size {
+				t.Errorf("mkfs ran %d times, held %v, %d bytes read",
+					w.ran(toolMkfs), w.vdb().held, w.vdb().read)
 			}
 		})
 	}

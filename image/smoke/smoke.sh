@@ -5,7 +5,8 @@
 #
 # Usage: image/smoke/smoke.sh <image.qcow2>
 # Env:   SMOKE_TIMEOUT           seconds to wait for swaposd (180; 600 without KVM)
-#        SMOKE_SSH_TIMEOUT       then seconds to wait for an SSH login (120; 600)
+#        SMOKE_SSH_TIMEOUT       then seconds to wait for an SSH login (120; 600);
+#                                "swapos init" gets this plus 300
 #        SMOKE_POWEROFF_TIMEOUT  seconds for the ACPI power-down (90; 300)
 #        SMOKE_LOG               serial log path (default out/smoke-serial.log)
 #        SMOKE_MEM               guest RAM in MiB (default 1024)
