@@ -33,8 +33,8 @@ const (
 
 // Run opens the store, reconciles, ticks the supervisor and serves the API until
 // ctx is cancelled. Running jobs are NOT stopped on shutdown. The next start
-// does not adopt their processes: Reconcile restarts every active job from its
-// session (see docs/swaposd.md).
+// adopts an agent that is still alive in its job cgroup and restarts every other
+// active job from its session (Reconcile, see docs/swaposd.md).
 func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -50,6 +50,13 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// The config is sound. Before anything touches state, run copies or jobs: one
+	// daemon per state_dir.
+	unlock, err := lockInstance(cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	iso, err := cfg.prepareJobIsolation()
 	if err != nil {
 		return err
@@ -251,7 +258,12 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	go ledgerHousekeeper(houseCtx, cfg.Tick, lstore, store, cfg.ledgerRetention(), probe.Probe.Forget, log)
 	sup := supervisor.New(cfg.supervisorConfig(), store, clock.Real{}, probe, rt, logNotifier{log})
 
-	if err := sup.Reconcile(ctx); err != nil {
+	err = sup.Reconcile(ctx)
+	if ctx.Err() != nil {
+		log.Info("shutting down during reconcile: running jobs are left running")
+		return nil
+	}
+	if err != nil {
 		log.Error("reconcile", "error", err)
 	}
 

@@ -158,6 +158,16 @@ type RuntimeConfig struct {
 	// OnReleaseError is told about a release that failed (the run copy is kept).
 	OnReleaseError func(jobID, account string, err error)
 
+	// ProcRoot is the procfs mount Adopt reads; empty means /proc. Tests point it at
+	// a fake tree.
+	ProcRoot string
+	// Attacher takes a handle (a pidfd) on a process the runtime did not start, for
+	// Adopt. Nil means the Linux pidfd attacher.
+	Attacher Attacher
+	// AdoptTimeout bounds each read of a job process's /proc entries in Adopt (a
+	// hostile process can make them block); default 5s.
+	AdoptTimeout time.Duration
+
 	StopGrace   time.Duration // SIGTERM → cgroup kill; default 10s
 	KillTimeout time.Duration // wait for an empty cgroup; default 30s
 }
@@ -192,6 +202,13 @@ type Runtime struct {
 	jobs     map[string]*jobEntry
 	sessions map[string]string // session id → job id, while a process runs
 	leases   map[string]*lease // job id → the account run copy it holds (Acquire)
+	holds    int               // HoldReleases calls not yet resumed
+	held     []heldRelease     // releases queued while held
+}
+
+type heldRelease struct {
+	jobID string
+	l     *lease
 }
 
 // lease is the one hold a job has on its account's run copy.
@@ -214,6 +231,9 @@ func NewRuntime(cfg RuntimeConfig) *Runtime {
 	}
 	if cfg.Starter == nil {
 		cfg.Starter = ExecStarter{}
+	}
+	if cfg.Attacher == nil {
+		cfg.Attacher = PidfdAttacher{}
 	}
 	if cfg.StopGrace == 0 {
 		cfg.StopGrace = 10 * time.Second
@@ -248,8 +268,13 @@ func (r *Runtime) Nudge(ctx context.Context, j *job.Job) error {
 	return r.launch(ctx, j, NudgePrompt)
 }
 
-// Restart kills the job's cgroup, waits until it is empty and resumes.
+// Restart kills the job's cgroup, waits until it is empty and resumes. It does
+// nothing when ctx has ended (running jobs survive a shutdown) or when another
+// process holds the job's session.
 func (r *Runtime) Restart(ctx context.Context, j *job.Job) error {
+	if err := r.prepareKill(ctx, j); err != nil {
+		return err
+	}
 	if err := r.killAndWait(ctx, j.ID); err != nil {
 		return err
 	}
@@ -288,8 +313,11 @@ func (r *Runtime) Handoff(ctx context.Context, j *job.Job) error {
 }
 
 // Stop sends SIGTERM to the agent, then kills the cgroup after StopGrace, and
-// removes it.
+// removes it. It does nothing when another process holds the job's session.
 func (r *Runtime) Stop(ctx context.Context, j *job.Job) error {
+	if err := r.prepareKill(ctx, j); err != nil {
+		return err
+	}
 	r.mu.Lock()
 	e := r.jobs[j.ID]
 	r.mu.Unlock()
@@ -324,12 +352,15 @@ func (r *Runtime) CanResume(ctx context.Context, j *job.Job) bool {
 	return ok
 }
 
-// Alive reports whether the job has a running agent process or a populated cgroup.
+// Alive reports whether the job has a running agent process, or had one this
+// runtime tracked and its cgroup is still populated. A job without a process
+// record (only its cgroup is known, e.g. after a failed adoption) is not alive:
+// whatever is left in the cgroup is untracked and is killed before the next start.
 func (r *Runtime) Alive(j *job.Job) bool {
 	r.mu.Lock()
 	e := r.jobs[j.ID]
 	r.mu.Unlock()
-	if e == nil {
+	if e == nil || e.done == nil {
 		return false
 	}
 	if e.running() {
@@ -469,6 +500,51 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 		// Without per-job HOME and state dirs a job user would share the daemon's.
 		return permanent(errors.New("claude: job_user is set but no per-job directories are configured"))
 	}
+
+	session := j.Session
+	newSession := session == ""
+	if newSession {
+		if session, err = newUUID(); err != nil {
+			return err
+		}
+	}
+	if err := checkID("session", session); err != nil {
+		return err
+	}
+
+	// One process per session: in-memory registry first, then the flock.
+	r.mu.Lock()
+	if r.jobs[j.ID].running() || r.sessions[session] != "" {
+		r.mu.Unlock()
+		return ErrBusy
+	}
+	r.sessions[session] = j.ID
+	r.mu.Unlock()
+	lockDir, owner, err := r.lockSetup()
+	if err != nil {
+		r.unregister(session)
+		return err
+	}
+	fl, err := acquireFileLock(lockDir, session)
+	if err != nil {
+		r.unregister(session)
+		return err
+	}
+	started := false
+	defer func() {
+		if !started {
+			fl.release()
+			r.unregister(session)
+		}
+	}()
+
+	// Never start beside processes this runtime does not track (left by an earlier
+	// daemon): kill them first. This comes before an account is picked: such a
+	// process may hold the account's run copy, which Pick would then reject.
+	if _, _, err := r.killUntracked(ctx, j.ID, j.Account); err != nil {
+		return err
+	}
+
 	if c.CheckWorkdir != nil {
 		// Repeats the submit-time check: the directory may have changed hands since.
 		if err := c.CheckWorkdir(spec.Dir); err != nil {
@@ -501,59 +577,9 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 	if configDir == "" && c.Acquire == nil {
 		return fmt.Errorf("claude: account %q has no config dir", account)
 	}
-
-	session := j.Session
-	newSession := session == ""
-	if newSession {
-		if session, err = newUUID(); err != nil {
-			return err
-		}
-		if !freshPrompt {
-			prompt = spec.Prompt
-		}
+	if newSession && !freshPrompt {
+		prompt = spec.Prompt
 	}
-	if err := checkID("session", session); err != nil {
-		return err
-	}
-
-	// One process per session: in-memory registry first, then the flock.
-	r.mu.Lock()
-	if r.jobs[j.ID].running() || r.sessions[session] != "" {
-		r.mu.Unlock()
-		return ErrBusy
-	}
-	r.sessions[session] = j.ID
-	r.mu.Unlock()
-	owner, lockDir := noOwner, c.LockDir
-	if c.JobUID != nil {
-		owner = *c.JobUID
-		if lockDir == "" {
-			r.unregister(session)
-			return errors.New("claude: JobUID needs a root-only LockDir outside the session store")
-		}
-		if c.ConfigRoot == nil {
-			r.unregister(session)
-			return errors.New("claude: JobUID needs ConfigRoot (creds.Materializer.OpenConfigRoot)")
-		}
-	}
-	if lockDir == "" {
-		lockDir = filepath.Join(c.Store, "locks")
-	} else if err := checkLockDir(lockDir, c.Store); err != nil {
-		r.unregister(session)
-		return err
-	}
-	fl, err := acquireFileLock(lockDir, session)
-	if err != nil {
-		r.unregister(session)
-		return err
-	}
-	started := false
-	defer func() {
-		if !started {
-			fl.release()
-			r.unregister(session)
-		}
-	}()
 
 	if c.Acquire != nil {
 		dir, err := r.takeLease(ctx, j.ID, account)
@@ -582,6 +608,10 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 	}
 	defer stdout.Close()
 	defer stderr.Close()
+	// Where this run's output begins, for an adoption by a later daemon.
+	if err := r.saveRunOffset(j.ID, session, stdout); err != nil {
+		return fmt.Errorf("claude: record log offset: %w", err)
+	}
 	dir, err := cg.OpenDir()
 	if err != nil {
 		return fmt.Errorf("claude: open cgroup: %w", err)
@@ -671,6 +701,28 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 	return nil
 }
 
+// lockSetup returns the session-lock directory and the owner of the store's
+// subdirectories, after the checks ADR-0014 needs with a job user.
+func (r *Runtime) lockSetup() (lockDir string, owner int, err error) {
+	c := r.cfg
+	owner, lockDir = noOwner, c.LockDir
+	if c.JobUID != nil {
+		owner = *c.JobUID
+		if lockDir == "" {
+			return "", 0, errors.New("claude: JobUID needs a root-only LockDir outside the session store")
+		}
+		if c.ConfigRoot == nil {
+			return "", 0, errors.New("claude: JobUID needs ConfigRoot (creds.Materializer.OpenConfigRoot)")
+		}
+	}
+	if lockDir == "" {
+		lockDir = filepath.Join(c.Store, "locks")
+	} else if err := checkLockDir(lockDir, c.Store); err != nil {
+		return "", 0, err
+	}
+	return lockDir, owner, nil
+}
+
 // takeLease returns the account's config dir for a launch of job, acquiring the
 // run copy unless the job already holds it for this account. The lease is marked
 // as launching until leaseSettled, so no exit or probe releases it meanwhile.
@@ -718,9 +770,158 @@ func (r *Runtime) leaseSettled(jobID string) {
 	r.mu.Unlock()
 }
 
+// tracked reports whether this runtime has (had) a process record for the job.
+func (r *Runtime) tracked(jobID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e := r.jobs[jobID]
+	return e != nil && e.done != nil
+}
+
+// killUntracked kills the job's cgroup when it is populated and this runtime has
+// no process record for the job: leftovers of an earlier daemon. The run copy of
+// account (the one the job last ran on) is held first, so that releasing it after
+// the kill gives it back properly; leaseErr says that this failed, which does not
+// stop the kill. Nothing is killed once ctx has ended.
+func (r *Runtime) killUntracked(ctx context.Context, jobID, account string) (killed bool, leaseErr, err error) {
+	if r.tracked(jobID) {
+		return false, nil, nil
+	}
+	cg, err := r.group(jobID)
+	if err != nil {
+		return false, nil, err
+	}
+	populated, perr := cg.Populated()
+	if perr == nil && !populated {
+		return false, nil, nil
+	}
+	// Populated, or unknown: unknown is not empty.
+	if err := ctx.Err(); err != nil {
+		return false, nil, err
+	}
+	if r.cfg.Acquire != nil && account != "" {
+		if _, aerr := r.takeLease(ctx, jobID, account); aerr != nil {
+			leaseErr = fmt.Errorf("claude: job %s: hold the run copy of account %q: %w", jobID, account, aerr)
+		} else {
+			r.leaseSettled(jobID)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, leaseErr, err // shutting down: leave it running
+	}
+	if err := r.killAndWait(ctx, jobID); err != nil {
+		return false, leaseErr, err
+	}
+	return true, leaseErr, nil
+}
+
+// checkSessionFree refuses (ErrBusy, supervisor.ErrHeldElsewhere) when the job's
+// session lock is held by someone other than this runtime, for example a second
+// daemon: that job is not ours to kill.
+func (r *Runtime) checkSessionFree(j *job.Job) error {
+	if j.Session == "" || (r.cfg.Store == "" && r.cfg.LockDir == "") {
+		return nil
+	}
+	r.mu.Lock()
+	ours := r.jobs[j.ID].running() || r.sessions[j.Session] != ""
+	r.mu.Unlock()
+	if ours {
+		return nil
+	}
+	lockDir, _, err := r.lockSetup()
+	if err != nil {
+		return nil // no usable lock dir: nobody can hold a lock in it
+	}
+	fl, err := acquireFileLock(lockDir, j.Session)
+	if errors.Is(err, ErrBusy) {
+		return heldElsewhere(j.ID)
+	}
+	if err == nil {
+		fl.release()
+	}
+	return nil
+}
+
+func heldElsewhere(jobID string) error {
+	return fmt.Errorf("%w: %w: job %s is left alone", ErrBusy, supervisor.ErrHeldElsewhere, jobID)
+}
+
+// prepareKill does what comes before killing a job's processes: it refuses a
+// session held elsewhere and kills untracked leftovers while holding their run
+// copy.
+func (r *Runtime) prepareKill(ctx context.Context, j *job.Job) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := r.checkSessionFree(j); err != nil {
+		return err
+	}
+	_, _, err := r.killUntracked(ctx, j.ID, j.Account)
+	return err
+}
+
+// KillLeftover implements supervisor.LeftoverKiller: it kills what an earlier
+// daemon left in the cgroup of a job that is not running. A job without a cgroup
+// gets none.
+func (r *Runtime) KillLeftover(ctx context.Context, j *job.Job) (killed bool, err error) {
+	if r.tracked(j.ID) || r.cfg.Cgroups == nil {
+		return false, nil
+	}
+	cg, ok, err := r.cfg.Cgroups.Lookup(j.ID)
+	if err != nil || !ok {
+		return false, err
+	}
+	if populated, perr := cg.Populated(); perr == nil && !populated {
+		return false, nil
+	}
+	if err := r.checkSessionFree(j); err != nil {
+		return false, err
+	}
+	r.mu.Lock()
+	if r.jobs[j.ID] == nil {
+		r.jobs[j.ID] = &jobEntry{cg: cg} // no spec needed to kill it
+	}
+	r.mu.Unlock()
+	killed, leaseErr, err := r.killUntracked(ctx, j.ID, j.Account)
+	return killed, errors.Join(leaseErr, err)
+}
+
+// HoldReleases postpones every lease release until resume is called. Reconcile
+// holds them for its whole pass: the last release of an account deletes its run
+// copy, which must not happen while a job of that account that is not yet adopted
+// or killed may still be using it.
+func (r *Runtime) HoldReleases() (resume func()) {
+	r.mu.Lock()
+	r.holds++
+	r.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.mu.Lock()
+			r.holds--
+			var queued []heldRelease
+			if r.holds == 0 {
+				queued, r.held = r.held, nil
+			}
+			r.mu.Unlock()
+			for _, h := range queued {
+				r.releaseLease(h.jobID, h.l)
+			}
+		})
+	}
+}
+
 // releaseLease calls l's release (which the caller has already removed from the
-// map, so it runs at most once) and reports a failure.
+// map, so it runs at most once) and reports a failure. While releases are held it
+// queues l instead.
 func (r *Runtime) releaseLease(jobID string, l *lease) {
+	r.mu.Lock()
+	if r.holds > 0 {
+		r.held = append(r.held, heldRelease{jobID, l})
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
 	if err := l.release(); err != nil && r.cfg.OnReleaseError != nil {
 		r.cfg.OnReleaseError(jobID, l.account, err)
 	}
@@ -733,17 +934,30 @@ func (r *Runtime) maybeRelease(jobID string, own *jobEntry) {
 	r.mu.Lock()
 	l, e := r.leases[jobID], r.jobs[jobID]
 	skip := l == nil || l.launching || e.running() || (own != nil && e != own)
+	var cg Cgroup
+	if e != nil {
+		cg = e.cg
+	}
 	r.mu.Unlock()
 	if skip {
 		return
 	}
-	if e != nil && e.cg != nil {
-		if populated, err := e.cg.Populated(); err != nil || populated {
-			return // orphaned tools still run: a later Alive/Stop/kill releases
+	// The cgroup is checked even when there is no record of it yet; when it cannot
+	// be had, the lease is kept.
+	if cg == nil {
+		var err error
+		if cg, err = r.group(jobID); err != nil {
+			return
 		}
 	}
+	if populated, err := cg.Populated(); err != nil || populated {
+		return // processes still run: a later Alive/Stop/kill/Reap releases
+	}
 	r.mu.Lock()
-	if r.leases[jobID] != l || l.launching || r.jobs[jobID] != e {
+	if e == nil {
+		e = r.jobs[jobID] // the record group made
+	}
+	if r.leases[jobID] != l || l.launching || r.jobs[jobID] != e || e.running() {
 		r.mu.Unlock()
 		return
 	}

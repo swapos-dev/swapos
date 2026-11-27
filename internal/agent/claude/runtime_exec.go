@@ -23,6 +23,8 @@ type Cgroup interface {
 	Kill() error
 	WaitEmpty(ctx context.Context) error
 	Populated() (bool, error)
+	// Procs lists the pids directly in the group (cgroup.procs); empty without cgroups.
+	Procs() ([]int, error)
 	Stats() (cpuUsec, ioBytes uint64, err error)
 	Remove() error
 }
@@ -31,6 +33,8 @@ type Cgroup interface {
 // Restart after a daemon restart calls it for a group that already exists.
 type CgroupFactory interface {
 	Create(name string, lim cgroup.Limits) (Cgroup, error)
+	// Lookup returns the group of a job only if it already exists.
+	Lookup(name string) (Cgroup, bool, error)
 }
 
 // ManagerCgroups adapts a real *cgroup.Manager.
@@ -45,12 +49,24 @@ func (f ManagerCgroups) Create(name string, lim cgroup.Limits) (Cgroup, error) {
 	return g, nil
 }
 
+// Lookup implements CgroupFactory.
+func (f ManagerCgroups) Lookup(name string) (Cgroup, bool, error) {
+	g, ok, err := f.M.Lookup(name)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	return g, true, nil
+}
+
 // NoopCgroups starts processes without any cgroup. For tests and hosts without a
 // delegated cgroup; Kill does nothing, so it gives no tree-kill guarantee.
 type NoopCgroups struct{}
 
 // Create implements CgroupFactory.
 func (NoopCgroups) Create(string, cgroup.Limits) (Cgroup, error) { return noopGroup{}, nil }
+
+// Lookup implements CgroupFactory: without cgroups there is never a group.
+func (NoopCgroups) Lookup(string) (Cgroup, bool, error) { return nil, false, nil }
 
 type noopGroup struct{}
 
@@ -59,6 +75,7 @@ func (noopGroup) AddProc(int) error               { return nil }
 func (noopGroup) Kill() error                     { return nil }
 func (noopGroup) WaitEmpty(context.Context) error { return nil }
 func (noopGroup) Populated() (bool, error)        { return false, nil }
+func (noopGroup) Procs() ([]int, error)           { return nil, nil }
 func (noopGroup) Stats() (uint64, uint64, error)  { return 0, 0, nil }
 func (noopGroup) Remove() error                   { return nil }
 

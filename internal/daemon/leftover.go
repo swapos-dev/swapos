@@ -2,9 +2,12 @@ package daemon
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/swapos-dev/swapos/internal/account/creds"
 	"github.com/swapos-dev/swapos/internal/cgroup"
@@ -53,14 +56,15 @@ func jobCgroupsPopulated(cfg *Config) (populated, known bool, err error) {
 // held, sync a refreshed token back to the credential source (a lost refresh
 // token revokes the login, ADR-0013) and delete the copy, which is materialized
 // afresh on next use. Nothing is touched while any job cgroup still has a
-// process: that job is restarted by Reconcile and its tree killed first. A copy
-// that cannot be adopted (it was tampered with) is kept and reported at error
-// level; the materializer counts it for the insecure alert.
+// process: Reconcile adopts or kills it. The names kept for that reason are
+// returned, for retryLeftoverSweep. A copy that cannot be adopted (it was
+// tampered with) is kept and reported at error level; the materializer counts it
+// for the insecure alert.
 func sweepLeftoverRunCopies(ctx context.Context, mat *creds.Materializer, cfg *Config, jobUID int,
-	populated func(*Config) (populated, known bool, err error), log *slog.Logger) {
+	populated func(*Config) (populated, known bool, err error), log *slog.Logger) (skipped []string) {
 	ents, err := os.ReadDir(cfg.AccountsRunDir)
 	if err != nil {
-		return // no run dir: nothing left over
+		return nil // no run dir: nothing left over
 	}
 	var names []string
 	for _, e := range ents {
@@ -68,22 +72,57 @@ func sweepLeftoverRunCopies(ctx context.Context, mat *creds.Materializer, cfg *C
 			names = append(names, e.Name())
 		}
 	}
+	return sweepRunCopies(ctx, mat, cfg, jobUID, populated, log, log.Warn, names, nil)
+}
+
+// retryLeftoverSweep sweeps the copies a start had to skip, once per tick, until
+// every job cgroup is empty or ctx ends. A swept account is materialized again:
+// the usage poller reads its token there.
+func retryLeftoverSweep(ctx context.Context, every time.Duration, mat *creds.Materializer, cfg *Config, jobUID int,
+	populated func(*Config) (populated, known bool, err error), log *slog.Logger, names []string) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	again := func(name string) {
+		pctx, cancel := context.WithTimeout(ctx, prepareTimeout)
+		defer cancel()
+		if _, err := mat.Prepare(pctx, name); err != nil {
+			log.Warn("account has no config dir after the sweep", "account", name, "error", err)
+		}
+	}
+	for len(names) > 0 {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			names = sweepRunCopies(ctx, mat, cfg, jobUID, populated, log, log.Debug, names, again)
+		}
+	}
+}
+
+// sweepRunCopies gives back the run copies of names (swept is called for each one
+// removed) unless a job cgroup is populated; then it returns names.
+func sweepRunCopies(ctx context.Context, mat *creds.Materializer, cfg *Config, jobUID int,
+	populated func(*Config) (populated, known bool, err error), log *slog.Logger,
+	logSkip func(string, ...any), names []string, swept func(string)) (skipped []string) {
 	if len(names) == 0 {
-		return
+		return nil
 	}
 	pop, known, perr := populated(cfg)
 	switch {
 	case perr != nil || pop:
-		log.Warn("leftover account run copies kept: a job cgroup still has processes (or could not be read)",
+		logSkip("leftover account run copies kept for now: a job cgroup still has processes (or could not be read)",
 			"accounts", names, "error", perr)
-		return
+		return names
 	case !known && jobUID < 0:
 		log.Debug("leftover account run copies not swept: cgroups are off and jobs share the daemon uid")
-		return
+		return nil
 	}
 	for _, name := range names {
 		if ctx.Err() != nil {
-			return
+			return nil
+		}
+		if _, err := os.Lstat(filepath.Join(cfg.AccountsRunDir, name)); errors.Is(err, fs.ErrNotExist) {
+			continue // given back meanwhile
 		}
 		sctx, cancel := context.WithTimeout(ctx, prepareTimeout)
 		_, release, err := mat.Acquire(sctx, name, jobUID)
@@ -97,5 +136,9 @@ func sweepLeftoverRunCopies(ctx context.Context, mat *creds.Materializer, cfg *C
 			continue
 		}
 		log.Info("removed a leftover account run copy from an earlier daemon (credentials synced back)", "account", name)
+		if swept != nil {
+			swept(name)
+		}
 	}
+	return nil
 }

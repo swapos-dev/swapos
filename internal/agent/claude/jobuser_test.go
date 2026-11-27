@@ -27,6 +27,8 @@ func (f fdFactory) Create(string, cgroup.Limits) (Cgroup, error) {
 	return &fdCgroup{fakeCgroup: &fakeCgroup{rec: &recorder{}}, dir: f.dir}, nil
 }
 
+func (fdFactory) Lookup(string) (Cgroup, bool, error) { return nil, false, nil }
+
 // notInCgroupProc is a process that was started but did not land in the cgroup.
 type notInCgroupProc struct{ fakeProc }
 

@@ -192,7 +192,8 @@ starts, every run copy found in `accounts_run_dir` is a leftover from an earlier
 in memory): unless a job cgroup still has processes, each is taken with `Acquire` and released at
 once, which syncs a refreshed token back and deletes the copy (it is materialized afresh on next
 use), and the daemon logs what it did. A copy that was tampered with is kept and reported as an
-`ALERT`.
+`ALERT`. A sweep skipped because a job cgroup has processes is retried every `tick` until all
+job cgroups are empty (a copy swept then is materialized again at once).
 
 **Audit fallback.** When a job is finished, its hooks' `policy-fallback.jsonl` is imported into the
 daemon audit log (as records marked unverified, with the job id set by the daemon) before the job's
@@ -244,17 +245,63 @@ at start. A root daemon without `job_user` logs the same warning: the isolation 
 
 ## Start, stop, restart
 
-Start: create the directories, open the store, build the runtime, **reconcile once**, open the
-socket, then tick every `tick`.
+Start: check the config, **take the single-instance lock**, create the directories, open the
+store, build the runtime, **reconcile once**, open the socket, then tick every `tick`.
 
-- Reconcile looks at every job that was running, stalled or overrun. If its process is gone
-  (including every job after a daemon restart: the new daemon has no process records) the job
-  is **restarted** from its session: the old process tree is killed through its cgroup, then
-  `claude --resume` runs. Without cgroups an orphaned agent from the previous daemon is **not**
-  killed (the session lock is released when the old daemon dies), so it can keep running beside
-  the resumed one. Keep cgroups enabled on any host where the daemon can be restarted while jobs
-  run. These reconcile restarts do not count toward `MaxRestarts`; after
-  `max_reconcile_restarts` of them without progress in between the job fails as a crash loop.
+- **One daemon per `state_dir`.** The daemon holds an exclusive lock on
+  `<state_dir>/swaposd.lock` (mode `0600`, a symlink is refused) for as long as it runs. A
+  second `swaposd` on the same `state_dir` exits with an error before it touches jobs, run
+  copies or sockets. As a second line of defence, a job whose session lock is held by another
+  process is never killed: it is left alone and the error is logged.
+- **Jobs that are not running.** Reconcile first looks at every other job (queued, suspended on
+  a limit, waiting for a reset, paused, done, failed, cancelled). If its cgroup still has
+  processes, the daemon takes the run copy of the job's account, kills the cgroup, releases the
+  copy and records a `leftover` event (also when the kill fails; the copy is then kept until the
+  cgroup is empty). A start does the same for its own job before an account is picked.
+- **Shutdown during reconcile.** Nothing further is killed, restarted or stopped, and releases
+  that were postponed are not run: running jobs and the run copies they use stay as they are.
+- Reconcile then looks at every job that was running, stalled or overrun. The new daemon has no
+  process records, so for each of them it first tries to **adopt** the agent (below). If that
+  does not work, the job is **restarted** from its session: the old process tree is killed
+  through its cgroup, then `claude --resume` runs. Without cgroups an orphaned agent from the
+  previous daemon is **not** adopted or killed (the session lock is released when the old daemon
+  dies), so it can keep running beside the resumed one. Keep cgroups enabled on any host where
+  the daemon can be restarted while jobs run. These reconcile restarts do not count toward
+  `MaxRestarts`; after `max_reconcile_restarts` of them without progress in between the job
+  fails as a crash loop.
+- **Adoption.** With cgroups on, the daemon reads `cgroup.procs` of the job's cgroup and looks
+  for the agent: a process whose executable is the configured `claude` binary (or an
+  interpreter running it as its script) and whose command line has `--session-id <session>` or
+  `--resume <session>` before the `--`; with `job_user` it must also belong to that uid.
+  The process must still be in the job's cgroup after the pidfd is taken, and its
+  `CLAUDE_CONFIG_DIR` must be the config dir of the job's account (a capped, compare-only read
+  of `/proc/<pid>/environ`). Reading `/proc` of a job process is bounded by 5 s per job
+  (`AdoptTimeout`): a process that blocks the read only makes that job fall back to a restart.
+  For a populated cgroup the daemon first takes the account lease again (so the run copy's
+  refcount is right). Exactly one match is adopted: the daemon takes a pidfd for it and the
+  session flock, and from then on `Alive`, `Stop`, stats and the probe work as for a process it
+  started. Reconcile adopts before it probes the job, so the account pool does not see the
+  adopted job as exited. The job keeps its state and counters, an `adopted` event is recorded,
+  and no reconcile restart is counted. `/proc` data of job-owned processes is only compared,
+  never trusted further. Every job is tried for adoption before the first one is restarted.
+- **Nothing left.** A job with an empty cgroup (its agent ended while the daemon was down) is
+  probed before it is restarted, so a usage limit it hit reaches the account pool first.
+- **Refused adoption.** No match among the remaining processes, two matches, a config dir
+  mismatch, a timeout, a lease or lock failure (other than a lock held by someone else, see
+  above): the daemon does not ask whether the job is alive. It kills the job's cgroup and restarts the job (or fails it at the cap); the reason is
+  in the restart event (or the job's failure reason) and in the daemon log. The lease is released
+  only once the cgroup is empty, and every release is postponed to the end of the reconcile
+  pass, so no account run copy is deleted while another job of that account is still to be
+  adopted or killed. If the kill fails, nothing is started and the next tick tries again. Any
+  start of a job whose cgroup holds processes the daemon does not track kills them first.
+  The agent keeps writing `stdout.jsonl` and `stderr.log` through the descriptors it inherited;
+  the logs are opened with `O_APPEND` and never truncated. An adopted process is not a child,
+  so its exit status is unknown. If the last line of `stdout.jsonl` is a successful
+  stream-json `result` of the current run, the exit counts as status 0 and the job becomes
+  `done`; otherwise it is handled as a crash (resume, at most `MaxRestarts` times). The log is
+  append-only across runs, so each launch records where its output begins
+  (`run-offset.json` beside the log), and earlier lines never count; a result written while
+  the daemon was down does. Without a usable record only output after the adoption counts.
 - A tick error is logged and never fatal; a panic in a tick is logged and recovered. With no
   account configured (or, in pool mode, none eligible), queued jobs stay queued and the daemon
   logs one warning at most every 10 minutes; in pool mode it adds the time an account is
@@ -266,8 +313,8 @@ socket, then tick every `tick`.
 
 Stop (SIGINT/SIGTERM): stop ticking, shut the API down (5 s), close the store, remove the
 socket. Running jobs are **not** stopped by the daemon; whether their processes survive is up
-to the service manager (cgroup, process group). After the next start reconcile restarts them
-as above.
+to the service manager (cgroup, process group). After the next start reconcile adopts them, or
+restarts them, as above.
 
 ## Task ledger
 

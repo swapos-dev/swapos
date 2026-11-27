@@ -71,6 +71,26 @@ func (m *Manager) Create(name string, lim Limits) (*Group, error) {
 	return g, nil
 }
 
+// Lookup returns the existing group Root/name, without creating or changing
+// anything; ok is false when there is none.
+func (m *Manager) Lookup(name string) (g *Group, ok bool, err error) {
+	if err := validName(name); err != nil {
+		return nil, false, err
+	}
+	dir := filepath.Join(m.Root, name)
+	fi, err := os.Lstat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("cgroup: look up %s: %w", dir, err)
+	}
+	if !fi.IsDir() {
+		return nil, false, nil
+	}
+	return &Group{Path: dir}, true, nil
+}
+
 func validName(n string) error {
 	if n == "" || n == "." || n == ".." || strings.ContainsAny(n, "/\x00") {
 		return fmt.Errorf("cgroup: invalid group name %q", n)

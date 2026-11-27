@@ -51,6 +51,9 @@ type accountPool struct {
 	pollerDone chan struct{}
 	// refreshDone is closed when the token refresh loop (ADR-0013) has returned.
 	refreshDone chan struct{}
+	// sweepDone is closed when the retry of a skipped leftover sweep has
+	// returned; nil when nothing was skipped.
+	sweepDone chan struct{}
 }
 
 // newAccountPool loads accounts.yaml and builds the pool with its credential
@@ -68,7 +71,7 @@ func newAccountPool(ctx context.Context, cfg *Config, store *job.Store, log *slo
 	// A run copy left by an earlier daemon (crash, kill, a release that failed) may
 	// still belong to the job user, which the new daemon's Prepare would refuse as
 	// insecure: adopt and remove such copies before the pool starts.
-	sweepLeftoverRunCopies(ctx, mat, cfg, cfgJobUID(cfg), jobCgroupsPopulated, log)
+	skipped := sweepLeftoverRunCopies(ctx, mat, cfg, cfgJobUID(cfg), jobCgroupsPopulated, log)
 
 	// The usage poller reads each token from the account's config dir and must
 	// not create dirs itself, so every account is materialized here when its
@@ -132,6 +135,19 @@ func newAccountPool(ctx context.Context, cfg *Config, store *job.Store, log *slo
 		defer close(ap.refreshDone)
 		p.RunTokenRefresh(ctx)
 	}()
+	if len(skipped) > 0 {
+		// A sweep that had to be skipped is retried on later ticks, not only at the
+		// next start.
+		ap.sweepDone = make(chan struct{})
+		every := cfg.Tick
+		if every <= 0 {
+			every = 30 * time.Second
+		}
+		go func() {
+			defer close(ap.sweepDone)
+			retryLeftoverSweep(ctx, every, mat, cfg, cfgJobUID(cfg), jobCgroupsPopulated, log, skipped)
+		}()
+	}
 	if len(sources) > 0 {
 		ap.pollerDone = make(chan struct{})
 		go func() {
@@ -213,6 +229,13 @@ func (a *accountPool) stop(log *slog.Logger) {
 		return
 	}
 	defer a.audit.Close()
+	if a.sweepDone != nil {
+		select {
+		case <-a.sweepDone:
+		case <-time.After(pollerStopTimeout):
+			log.Warn("leftover run copy sweep did not stop in time")
+		}
+	}
 	if a.refreshDone != nil {
 		// a refresh in flight is not aborted (its response would be lost)
 		select {

@@ -61,6 +61,39 @@ type Runtime interface {
 	CanResume(ctx context.Context, j *job.Job) bool
 }
 
+// Adopter is an optional Runtime capability: take over an agent that outlived the
+// previous daemon instead of restarting it.
+type Adopter interface {
+	// Adopt reports whether j's still-running agent is now tracked by the runtime.
+	// On false, unless the error wraps ErrTracked, Reconcile restarts the job
+	// without asking whether it is alive: Restart (or Stop) must kill whatever is
+	// left of it.
+	Adopt(ctx context.Context, j *job.Job) (adopted bool, err error)
+}
+
+// ErrTracked is wrapped by an Adopt error for a job whose process the runtime
+// already tracks: it is observed as usual.
+var ErrTracked = errors.New("job process already tracked")
+
+// ErrHeldElsewhere is wrapped by a Runtime error for a job whose session is held
+// by someone else (a second daemon): the job is left alone.
+var ErrHeldElsewhere = errors.New("job session held by another process")
+
+// LeftoverKiller is an optional Runtime capability: kill what an earlier daemon
+// left of a job that is not running.
+type LeftoverKiller interface {
+	// KillLeftover reports whether it killed processes of j. It must kill nothing
+	// once ctx has ended.
+	KillLeftover(ctx context.Context, j *job.Job) (killed bool, err error)
+}
+
+// ReleaseHolder is an optional Runtime capability: postpone releasing what jobs
+// hold (account run copies) until every job of a Reconcile pass has been adopted
+// or restarted.
+type ReleaseHolder interface {
+	HoldReleases() (resume func())
+}
+
 // Notifier delivers job events to the parent job's session or to the user.
 type Notifier interface {
 	Notify(ctx context.Context, parentID string, e job.Event) error
@@ -195,22 +228,106 @@ func (s *Supervisor) Cancel(ctx context.Context, id, reason string) error {
 	return s.move(ctx, j, job.Cancelled, reason)
 }
 
-// Reconcile runs once at daemon start: every job that was active but whose
-// process is gone (daemon restart, reboot) is restarted from its ledger.
+// Reconcile runs once at daemon start. First it kills what an earlier daemon left
+// of jobs that are not running. Then every job that was active is adopted if its
+// agent still runs; the rest are restarted from their ledger.
+//
+// When ctx ends (daemon shutdown) it returns without killing, restarting or
+// stopping anything further, and without running the releases it holds: running
+// jobs survive a shutdown, and so must the account run copies they use.
 func (s *Supervisor) Reconcile(ctx context.Context) error {
+	idle, err := s.store.List(ctx, job.Queued, job.SuspendedLimit, job.WaitingReset, job.Paused,
+		job.Done, job.Failed, job.Cancelled)
+	if err != nil {
+		return err
+	}
 	jobs, err := s.store.List(ctx, job.Running, job.Stalled, job.Overrun)
 	if err != nil {
 		return err
 	}
+	resume := func() {}
+	if h, ok := s.rt.(ReleaseHolder); ok {
+		resume = h.HoldReleases()
+	}
 	var errs []error
+	interrupted := func() error {
+		return errors.Join(append(errs, fmt.Errorf("reconcile interrupted: %w", ctx.Err()))...)
+	}
+
+	if k, ok := s.rt.(LeftoverKiller); ok {
+		for _, j := range idle {
+			if ctx.Err() != nil {
+				return interrupted()
+			}
+			killed, err := k.KillLeftover(ctx, j)
+			if ctx.Err() != nil {
+				return interrupted()
+			}
+			errs = append(errs, s.leftover(ctx, j, killed, err))
+		}
+	}
+
+	// Adopt every job before any restart: a restart picks an account, and by then
+	// each live agent's run copy must be held.
+	type refused struct {
+		j    *job.Job
+		aerr error
+	}
+	var rest []refused
 	for _, j := range jobs {
-		obs, err := s.probe.Observe(ctx, j)
-		if err != nil {
-			errs = append(errs, err)
+		if ctx.Err() != nil {
+			return interrupted()
+		}
+		// Adopt comes before Observe: Observe feeds the account pool ("this job
+		// exited"), which must not run for an agent that is about to be taken over
+		// (the run copy of a job the pool does not know yet would be judged insecure).
+		var aerr error
+		if ad, ok := s.rt.(Adopter); ok {
+			var adopted bool
+			if adopted, aerr = ad.Adopt(ctx, j); adopted {
+				errs = append(errs, s.adopted(ctx, j))
+				continue
+			}
+		}
+		if ctx.Err() != nil {
+			return interrupted() // the refusal may only be the cancellation
+		}
+		if errors.Is(aerr, ErrHeldElsewhere) {
+			errs = append(errs, fmt.Errorf("adopt job %s: %w", j.ID, aerr))
 			continue
 		}
-		if obs.ProcessAlive {
-			continue
+		rest = append(rest, refused{j, aerr})
+	}
+
+	for _, r := range rest {
+		if ctx.Err() != nil {
+			return interrupted()
+		}
+		j, aerr := r.j, r.aerr
+		// After a refusal, whatever is left of the job is untracked: it must not
+		// count as alive, and the restart (or stop) below kills it. With no
+		// refusal the probe runs first, so that a usage limit the agent hit before
+		// it ended reaches the account pool.
+		if aerr == nil || errors.Is(aerr, ErrTracked) {
+			obs, err := s.probe.Observe(ctx, j)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if obs.ProcessAlive {
+				continue
+			}
+			aerr = nil
+		}
+		reason := "reconcile: process gone after daemon restart"
+		failure := ""
+		if aerr != nil {
+			failure = " (adopt failed: " + aerr.Error() + ")"
+			// Returned so the daemon logs it.
+			errs = append(errs, fmt.Errorf("adopt job %s: %w", j.ID, aerr))
+		}
+		if ctx.Err() != nil {
+			return interrupted()
 		}
 		if j.ReconcileRestarts >= s.cfg.MaxReconcileRestarts {
 			if err := s.rt.Stop(ctx, j); err != nil {
@@ -218,12 +335,46 @@ func (s *Supervisor) Reconcile(ctx context.Context) error {
 				continue
 			}
 			errs = append(errs, s.move(ctx, j, job.Failed,
-				fmt.Sprintf("crash loop: no progress across %d daemon restarts", j.ReconcileRestarts)))
+				fmt.Sprintf("crash loop: no progress across %d daemon restarts", j.ReconcileRestarts)+failure))
 			continue
 		}
-		errs = append(errs, s.restart(ctx, j, "reconcile: process gone after daemon restart", job.EvReconciled))
+		errs = append(errs, s.restart(ctx, j, reason+failure, job.EvReconciled))
 	}
+	if ctx.Err() != nil {
+		return interrupted()
+	}
+	resume()
 	return errors.Join(errs...)
+}
+
+// leftover records what KillLeftover did to a job that is not running.
+func (s *Supervisor) leftover(ctx context.Context, j *job.Job, killed bool, kerr error) error {
+	if kerr != nil {
+		kerr = fmt.Errorf("leftover processes of job %s: %w", j.ID, kerr)
+	}
+	if (!killed && kerr == nil) || errors.Is(kerr, ErrHeldElsewhere) {
+		return kerr
+	}
+	detail := "killed processes left over from an earlier daemon"
+	switch {
+	case !killed:
+		detail = "could not kill processes left over from an earlier daemon: " + kerr.Error()
+	case kerr != nil:
+		detail += " (" + kerr.Error() + ")"
+	}
+	e := job.Event{JobID: j.ID, At: s.clock.Now(), Kind: job.EvLeftover, Detail: detail}
+	return errors.Join(kerr, s.store.AddEvents(ctx, e))
+}
+
+// adopted records that j's running agent was taken over. It is not a restart and
+// does not touch the restart counters or the job's state.
+func (s *Supervisor) adopted(ctx context.Context, j *job.Job) error {
+	e := job.Event{JobID: j.ID, At: s.clock.Now(), Kind: job.EvAdopted,
+		Detail: "adopted the running agent after a daemon restart"}
+	if err := s.store.Save(ctx, j, e); err != nil {
+		return err
+	}
+	return s.toParent(ctx, j, e)
 }
 
 // Tick evaluates all non-terminal jobs once. Call it every ~30 s.

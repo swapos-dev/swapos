@@ -104,6 +104,12 @@ const (
 	EvExpected   = "expected_exceeded"
 	EvChild      = "child"
 	EvReconciled = "reconciled"
+	// EvAdopted: after a daemon restart the job's agent was still running and the
+	// new daemon took it over instead of restarting it.
+	EvAdopted = "adopted"
+	// EvLeftover: at daemon start, processes were left in the cgroup of a job that
+	// is not running; the daemon killed them (or the detail says why it could not).
+	EvLeftover = "leftover"
 
 	// Context guard (ADR-0007 §1 context.* signals). Details are space-separated
 	// key=value pairs: "session=<id> tokens=T window=W" for soft/hard, and

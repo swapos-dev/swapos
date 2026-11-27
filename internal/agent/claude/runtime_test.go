@@ -37,6 +37,8 @@ func (r *recorder) get() []string {
 type fakeCgroup struct {
 	rec       *recorder
 	populated bool
+	pids      []int // cgroup.procs
+	pidsMu    sync.Mutex
 }
 
 func (c *fakeCgroup) OpenDir() (*os.File, error)      { return nil, nil }
@@ -44,13 +46,26 @@ func (c *fakeCgroup) AddProc(pid int) error           { c.rec.add("addproc"); re
 func (c *fakeCgroup) Kill() error                     { c.rec.add("kill"); return nil }
 func (c *fakeCgroup) WaitEmpty(context.Context) error { c.rec.add("waitempty"); return nil }
 func (c *fakeCgroup) Populated() (bool, error)        { return c.populated, nil }
-func (c *fakeCgroup) Stats() (uint64, uint64, error)  { return 42, 7, nil }
-func (c *fakeCgroup) Remove() error                   { c.rec.add("remove"); return nil }
+func (c *fakeCgroup) Procs() ([]int, error) {
+	c.pidsMu.Lock()
+	defer c.pidsMu.Unlock()
+	return append([]int(nil), c.pids...), nil
+}
+func (c *fakeCgroup) Stats() (uint64, uint64, error) { return 42, 7, nil }
+func (c *fakeCgroup) Remove() error                  { c.rec.add("remove"); return nil }
 
 type fakeFactory struct {
 	rec    *recorder
 	groups map[string]*fakeCgroup
 	limits map[string]cgroup.Limits
+}
+
+func (f *fakeFactory) Lookup(name string) (Cgroup, bool, error) {
+	g, ok := f.groups[name]
+	if !ok {
+		return nil, false, nil
+	}
+	return g, true, nil
 }
 
 func (f *fakeFactory) Create(name string, lim cgroup.Limits) (Cgroup, error) {

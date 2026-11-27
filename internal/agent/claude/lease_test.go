@@ -79,6 +79,14 @@ type popCgroup struct {
 	*fakeCgroup
 	pop      atomic.Bool
 	failWait atomic.Bool // WaitEmpty reports the cgroup never emptied
+	onKill   func()      // what a kill does to the fake tree
+}
+
+func (c *popCgroup) Kill() error {
+	if c.onKill != nil {
+		c.onKill()
+	}
+	return c.fakeCgroup.Kill()
 }
 
 func (c *popCgroup) Populated() (bool, error) { return c.pop.Load(), nil }
@@ -94,6 +102,16 @@ type popFactory struct {
 	inner  *fakeFactory
 	mu     sync.Mutex
 	groups map[string]*popCgroup
+}
+
+func (p *popFactory) Lookup(name string) (Cgroup, bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	g, ok := p.groups[name]
+	if !ok {
+		return nil, false, nil
+	}
+	return g, true, nil
 }
 
 func (p *popFactory) Create(name string, lim cgroup.Limits) (Cgroup, error) {
