@@ -7,45 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
-	"time"
 
 	"github.com/swapos-dev/swapos/internal/api"
 	"github.com/swapos-dev/swapos/internal/audit"
 )
-
-func TestReadTailRefusesSymlinksAndFIFOs(t *testing.T) {
-	dir := t.TempDir()
-	real := filepath.Join(dir, "real.jsonl")
-	if err := os.WriteFile(real, []byte("line\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	link := filepath.Join(dir, "link.jsonl")
-	if err := os.Symlink(real, link); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := readTail(link, 100); err == nil {
-		t.Fatal("followed a symlink")
-	}
-	fifo := filepath.Join(dir, "fifo.jsonl")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Skip("no FIFOs here:", err)
-	}
-	done := make(chan error, 1)
-	go func() { _, err := readTail(fifo, 100); done <- err }()
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("read a FIFO")
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("readTail blocked on a FIFO")
-	}
-	if b, err := readTail(real, 100); err != nil || string(b) != "line\n" {
-		t.Fatalf("regular file: %q, %v", b, err)
-	}
-}
 
 func TestPoolAPIUnlimitCapAndErrors(t *testing.T) {
 	ctx := context.Background()

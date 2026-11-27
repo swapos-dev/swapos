@@ -37,7 +37,7 @@ func (r *Runtime) buildBrief(ctx context.Context, j *job.Job, old, transcript st
 	text := r.agentHandoff(j.ID, old)
 	if text == "" {
 		var err error
-		if text, err = BuildHandoff(transcript); err != nil {
+		if text, err = r.buildStoreHandoff(transcript); err != nil {
 			return "", fmt.Errorf("claude: build handoff from transcript: %w", err)
 		}
 		if r.cfg.LedgerBlock != nil {
@@ -115,7 +115,17 @@ type todoItem struct {
 // agent wrote none: the original task, files touched, the last todo list, the
 // last Bash commands and the last assistant notes. The file is streamed.
 func BuildHandoff(transcriptPath string) (string, error) {
-	f, info, err := openUntrusted(transcriptPath)
+	return handoffFrom(openUntrusted(transcriptPath))
+}
+
+// buildStoreHandoff is BuildHandoff for a transcript in the session store, which
+// is job-writable in every directory below the store (see openInStore).
+func (r *Runtime) buildStoreHandoff(transcriptPath string) (string, error) {
+	return handoffFrom(r.openInStore(transcriptPath))
+}
+
+// handoffFrom builds the handoff from the result of opening a transcript.
+func handoffFrom(f *os.File, info os.FileInfo, err error) (string, error) {
 	if err != nil {
 		return "", err
 	}

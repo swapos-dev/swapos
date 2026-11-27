@@ -128,6 +128,33 @@ func TestImportFIFODoesNotBlock(t *testing.T) {
 	}
 }
 
+func TestImportFIFOAsAuditDirDoesNotBlock(t *testing.T) {
+	state := t.TempDir()
+	if err := os.Mkdir(filepath.Join(state, "job-1"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(state, "job-1", "audit")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	// unblock a stuck open when the test ends
+	t.Cleanup(func() {
+		if f, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			f.Close()
+		}
+	})
+	done := make(chan error, 1)
+	go func() { _, _, err := collect(t, state, "job-1"); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a FIFO as the audit directory must be refused")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("import blocked on a FIFO")
+	}
+}
+
 func TestImportCaps(t *testing.T) {
 	state := t.TempDir()
 	// line cap

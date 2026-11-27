@@ -276,10 +276,23 @@ func TestTailLines(t *testing.T) {
 	os.WriteFile(p, []byte("a\nb\nc\nd\n"), 0o600)
 	f, _ := os.Open(p)
 	defer f.Close()
-	if got, _ := tailLines(f, 2); got != "c\nd\n" {
+	if got, _ := tailLines(f, 8, 2); got != "c\nd\n" {
 		t.Errorf("tail 2 = %q", got)
 	}
-	if got, _ := tailLines(f, 10); got != "a\nb\nc\nd\n" {
+	if got, _ := tailLines(f, 8, 10); got != "a\nb\nc\nd\n" {
 		t.Errorf("tail 10 = %q", got)
+	}
+	if got, _ := tailLines(f, 8, 4); got != "a\nb\nc\nd\n" {
+		t.Errorf("tail 4 = %q", got)
+	}
+	if got, _ := tailLines(f, 4, 10); got != "a\nb\n" {
+		t.Errorf("bytes appended after the stat must not be read: %q", got)
+	}
+	if got, _ := tailLines(f, 100, 1); got != "d\n" {
+		t.Errorf("a file shorter than at the stat: %q", got)
+	}
+	os.WriteFile(p, []byte("\n\nz\n"), 0o600)
+	if got, _ := tailLines(f, 4, 2); got != "\nz\n" {
+		t.Errorf("empty lines = %q", got)
 	}
 }

@@ -65,9 +65,9 @@ func regularOnly(f *os.File, path string) (*os.File, os.FileInfo, error) {
 	return f, fi, nil
 }
 
-// underRoots opens each directory of rel (below store) as its own os.Root, so a
-// symlink in any component can only point inside the directory that holds it and
-// never to a sibling job's tree. It returns the innermost root and a close func.
+// underRoots opens each directory of rel (below store) as its own os.Root with
+// openSubRoot, so no component can be a symlink (to anywhere) or block. It
+// returns the innermost root and a close func.
 func underRoots(store, rel string) (*os.Root, func(), error) {
 	cur, err := os.OpenRoot(store)
 	if err != nil {
@@ -81,7 +81,7 @@ func underRoots(store, rel string) (*os.Root, func(), error) {
 	}
 	if rel != "." && rel != "" {
 		for _, c := range strings.Split(rel, string(filepath.Separator)) {
-			next, err := cur.OpenRoot(c)
+			next, err := openSubRoot(cur, c)
 			if err != nil {
 				closeAll()
 				return nil, nil, err
@@ -91,6 +91,38 @@ func underRoots(store, rel string) (*os.Root, func(), error) {
 		}
 	}
 	return cur, closeAll, nil
+}
+
+// openSubRoot opens the directory name (a single path element) of r as a Root
+// and refuses anything that is not a real directory.
+//
+// Root.OpenRoot(name) alone is not enough for a job-writable name: it blocks on
+// a FIFO and follows a symlink that stays inside r. The trailing "." makes it
+// open name as an intermediate component, which must be a directory (a FIFO
+// fails at once); comparing with the Lstat refuses a symlink, also one swapped
+// in between the two calls.
+func openSubRoot(r *os.Root, name string) (*os.Root, error) {
+	li, err := r.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	notDir := fmt.Errorf("%w: %s is not a directory", ErrNotRegular, filepath.Join(r.Name(), name))
+	if !li.IsDir() {
+		return nil, notDir
+	}
+	next, err := r.OpenRoot(name + string(filepath.Separator) + ".")
+	if err != nil {
+		return nil, err
+	}
+	fi, err := next.Stat(".")
+	if err == nil && !os.SameFile(li, fi) {
+		err = notDir
+	}
+	if err != nil {
+		next.Close()
+		return nil, err
+	}
+	return next, nil
 }
 
 // relUnder returns path relative to store, or an error if it is not below it.
@@ -103,7 +135,9 @@ func relUnder(store, path string) (string, error) {
 }
 
 // openUnder is openUntrusted for a file below the session store: every directory
-// on the way is opened through os.Root (see underRoots).
+// on the way is opened through os.Root (see underRoots). os.Root follows a
+// symlink that stays inside it even with O_NOFOLLOW, so the open file is also
+// compared with an Lstat of its name.
 func openUnder(store, path string) (*os.File, os.FileInfo, error) {
 	rel, err := relUnder(store, path)
 	if err != nil {
@@ -114,11 +148,27 @@ func openUnder(store, path string) (*os.File, os.FileInfo, error) {
 		return nil, nil, err
 	}
 	defer closeAll()
-	f, err := root.OpenFile(filepath.Base(rel), openFlags, 0)
+	name := filepath.Base(rel)
+	li, err := root.Lstat(name)
 	if err != nil {
 		return nil, nil, err
 	}
-	return regularOnly(f, path)
+	if !li.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%w: %s (%s)", ErrNotRegular, path, li.Mode().Type())
+	}
+	f, err := root.OpenFile(name, openFlags, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	f, fi, err := regularOnly(f, path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !os.SameFile(li, fi) { // swapped between the Lstat and the open
+		f.Close()
+		return nil, nil, fmt.Errorf("%w: %s changed while it was opened", ErrNotRegular, path)
+	}
+	return f, fi, nil
 }
 
 // openDir opens a job-writable directory for listing: through os.Root below the

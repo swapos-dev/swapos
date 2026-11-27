@@ -363,21 +363,15 @@ func TestTickLoggerAddsPoolWait(t *testing.T) {
 }
 
 func TestReadTailAndLimitEventHelpers(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "t.jsonl")
-	if err := os.WriteFile(p, []byte("0123456789"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if b, err := readTail(p, 4); err != nil || string(b) != "6789" {
+	r := strings.NewReader("0123456789")
+	if b, err := readTail(r, 10, 4); err != nil || string(b) != "6789" {
 		t.Fatalf("readTail = %q, %v", b, err)
 	}
-	if b, err := readTail(p, 100); err != nil || string(b) != "0123456789" {
+	if b, err := readTail(r, 10, 100); err != nil || string(b) != "0123456789" {
 		t.Fatalf("readTail all = %q, %v", b, err)
 	}
-	if _, err := readTail(filepath.Dir(p), 4); err == nil {
-		t.Fatal("readTail of a directory")
-	}
-	if _, err := readTail(p+".missing", 4); err == nil {
-		t.Fatal("readTail of a missing file")
+	if b, err := readTail(r, 6, 4); err != nil || string(b) != "2345" {
+		t.Fatalf("readTail of a grown file = %q, %v", b, err)
 	}
 	// a runtime that never started the job cannot attribute a limit to an account
 	rt := claude.NewRuntime(claude.RuntimeConfig{Specs: func(string) (claude.RunSpec, error) { return claude.RunSpec{Dir: "/w"}, nil }, Store: t.TempDir()})

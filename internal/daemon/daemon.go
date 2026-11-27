@@ -544,14 +544,8 @@ func transcriptTail(rt *claude.Runtime, store *job.Store) api.LogsFunc {
 		if err != nil {
 			return "", err
 		}
-		path, err := rt.Transcript(j)
-		if errors.Is(err, fs.ErrNotExist) {
-			return "", nil
-		}
-		if err != nil {
-			return "", err
-		}
-		f, err := os.Open(path)
+		// The job can write the session store: never open the path directly.
+		f, fi, err := rt.OpenTranscript(j)
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", nil
 		}
@@ -559,19 +553,17 @@ func transcriptTail(rt *claude.Runtime, store *job.Store) api.LogsFunc {
 			return "", err
 		}
 		defer f.Close()
-		return tailLines(f, lines)
+		return tailLines(f, fi.Size(), lines)
 	}
 }
 
-// tailLines returns the last n lines of f, reading at most maxLogTail bytes.
-func tailLines(f *os.File, n int) (string, error) {
-	fi, err := f.Stat()
+// tailLines returns the last n lines of the first size bytes of f, reading at
+// most maxLogTail bytes of them: a file that grows meanwhile adds nothing, and
+// one that shrinks gives what is left.
+func tailLines(f io.ReaderAt, size int64, n int) (string, error) {
+	off := max(size-maxLogTail, 0)
+	buf, err := io.ReadAll(io.NewSectionReader(f, off, size-off))
 	if err != nil {
-		return "", err
-	}
-	off := max(fi.Size()-maxLogTail, 0)
-	buf := make([]byte, fi.Size()-off)
-	if _, err := f.ReadAt(buf, off); err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
 	s := string(buf)
@@ -581,12 +573,13 @@ func tailLines(f *os.File, n int) (string, error) {
 		}
 	}
 	s = strings.TrimSuffix(s, "\n")
-	if s == "" {
+	if s == "" || n <= 0 {
 		return "", nil
 	}
-	parts := strings.Split(s, "\n")
-	if len(parts) > n {
-		parts = parts[len(parts)-n:]
+	// Walk back over at most n newlines: no slice of every line of the buffer.
+	start := len(s)
+	for ; n > 0 && start >= 0; n-- {
+		start = strings.LastIndexByte(s[:start], '\n')
 	}
-	return strings.Join(parts, "\n") + "\n", nil
+	return s[start+1:] + "\n", nil
 }

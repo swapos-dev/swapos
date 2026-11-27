@@ -59,7 +59,9 @@ func ImportJobFallback(jobStateDir, jobID string, sink func(Record) error) (Impo
 		return st, fmt.Errorf("audit: import %s: %w", jobID, err)
 	}
 	defer jobRoot.Close()
-	auditRoot, err := jobRoot.OpenRoot("audit")
+	// The job makes "audit": a plain OpenRoot of the name would block on a FIFO
+	// there. With the trailing "." it must be a directory.
+	auditRoot, err := jobRoot.OpenRoot("audit" + string(os.PathSeparator) + ".")
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return st, nil

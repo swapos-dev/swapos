@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -256,7 +255,7 @@ func (a *accountPool) stop(log *slog.Logger) {
 
 // limitEventOf returns the newest rate-limit event in the job's own main
 // transcript that belongs to the job's current process: ParseLimitEvent on
-// lines of rt.Transcript(j) only (never a sub-agent transcript or any other
+// lines of rt.OpenTranscript(j) only (never a sub-agent transcript or any other
 // path), and not older than the process start, so an event of the account the
 // session used before cannot be charged to the account it runs on now (ADR-0012).
 func limitEventOf(rt *claude.Runtime, j *job.Job, now time.Time) (claude.LimitEvent, bool) {
@@ -264,11 +263,12 @@ func limitEventOf(rt *claude.Runtime, j *job.Job, now time.Time) (claude.LimitEv
 	if started.IsZero() {
 		return claude.LimitEvent{}, false
 	}
-	path, err := rt.Transcript(j)
+	f, fi, err := rt.OpenTranscript(j)
 	if err != nil {
 		return claude.LimitEvent{}, false
 	}
-	b, err := readTail(path, maxLimitScan)
+	defer f.Close()
+	b, err := readTail(f, fi.Size(), maxLimitScan)
 	if err != nil {
 		return claude.LimitEvent{}, false
 	}
@@ -288,36 +288,10 @@ func limitEventOf(rt *claude.Runtime, j *job.Job, now time.Time) (claude.LimitEv
 	return claude.LimitEvent{}, false
 }
 
-// readTail returns the last n bytes of a regular file (a partial first line
-// included; it simply fails to parse).
-//
-// A job can replace its transcript with a FIFO or a symlink, so the path is
-// Lstat'ed, opened with O_NOFOLLOW|O_NONBLOCK (a FIFO would block the daemon
-// otherwise) and the open file is checked again.
-func readTail(path string, n int64) ([]byte, error) {
-	li, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !li.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", path)
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|noFollow|noBlock, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", path)
-	}
-	off := max(fi.Size()-n, 0)
-	buf := make([]byte, fi.Size()-off)
-	if _, err := f.ReadAt(buf, off); err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
-	}
-	return buf, nil
+// readTail returns the last n bytes of the first size bytes of f (a partial
+// first line included; it simply fails to parse). A file that grows meanwhile
+// adds nothing.
+func readTail(f io.ReaderAt, size, n int64) ([]byte, error) {
+	off := max(size-n, 0)
+	return io.ReadAll(io.NewSectionReader(f, off, size-off))
 }

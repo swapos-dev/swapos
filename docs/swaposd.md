@@ -181,7 +181,10 @@ killed for a restart. The last holder's release syncs the credentials back and d
 a restart takes a new lease. With `job_user` the daemon also opens the config dir through
 `OpenConfigRoot` (never by path), keeps the session locks in `<state_dir>/locks` (root, `0700`)
 and hands the session store to the job uid. Transcripts are read through `os.Root` below
-`session_store`, with or without `job_user`. `job_user` needs the account pool: a static
+`session_store`, with or without `job_user` (probe, limit scan, handoff brief and the logs route):
+a symlink in any component below the store, a FIFO or anything but a regular file is refused,
+never followed or waited on. `job logs` returns at most the last 4 MiB. `job_user` needs the
+account pool: a static
 `account:` is refused at start. The daemon also refuses to start with `job_user` unless
 `fs.protected_hardlinks` is 1 (`sysctl fs.protected_hardlinks=1`). When a job made its run copy
 insecure (a credential file with a foreign owner, a symlink, extra hard links) and the copy was
