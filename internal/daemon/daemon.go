@@ -254,14 +254,16 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 	}
 	probe := &exitProbe{
 		Probe: claude.NewProbe(claude.ProbeConfig{
-			Locate:      rt.Transcript,
-			Alive:       func(j *job.Job) (bool, error) { return rt.Alive(j), nil },
-			Stats:       rt.Stats,
-			Windows:     cfg.ContextWindows,
-			StoreRoot:   cfg.SessionStore, // transcripts are opened below it, never by path
-			OpenHandoff: rt.OpenHandoff,   // per-job state dir with job_user, else <state_dir>/handoff
-			Clock:       clock.Real{},
-			Ledger:      lstore,
+			Locate: rt.Transcript,
+			Alive:  func(j *job.Job) (bool, error) { return rt.Alive(j), nil },
+			Stats:  rt.Stats,
+			// A resumed agent is not suspended for the limit entry of its last run.
+			RunStartedAt: rt.RunStartedAt,
+			Windows:      cfg.ContextWindows,
+			StoreRoot:    cfg.SessionStore, // transcripts are opened below it, never by path
+			OpenHandoff:  rt.OpenHandoff,   // per-job state dir with job_user, else <state_dir>/handoff
+			Clock:        clock.Real{},
+			Ledger:       lstore,
 
 			WaitingOnChild: waitingOnChild(store, clock.Real{}, cfg.supervisorConfig().StallAfter, log),
 		}),

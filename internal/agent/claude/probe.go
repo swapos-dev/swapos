@@ -35,6 +35,10 @@ type ProbeConfig struct {
 	Stats func(j *job.Job) (cpuUsec, ioBytes uint64, err error)
 	// WaitingOnChild reports whether the job is blocked on a child job (optional).
 	WaitingOnChild func(j *job.Job) bool
+	// RunStartedAt returns when the job's current run began, or zero when that is
+	// not known (optional). A limit entry or an unanswered tool call that is older
+	// belongs to an earlier run and is ignored.
+	RunStartedAt func(j *job.Job) time.Time
 
 	Clock clock.Clock
 	// BusyCPUFraction is the share of one CPU between two observations that
@@ -70,6 +74,10 @@ type ProbeConfig struct {
 // MaxTranscriptReset caps a reset time read from a transcript: a job can write a
 // limit entry itself, so it may park only itself, and for at most this long.
 const MaxTranscriptReset = 7 * 24 * time.Hour
+
+// runStartSlack is how much earlier than the run's start stamp an entry of that
+// run may be dated: the stamp is taken after the process was spawned.
+const runStartSlack = 2 * time.Second
 
 // SubagentEnd describes a sub-agent that ended on a usage limit.
 type SubagentEnd struct {
@@ -126,6 +134,7 @@ type fileState struct {
 	lastProg  time.Time
 	inert     bool // a conversation entry that is not progress was seen
 	limit     bool
+	limitAt   time.Time
 	resetAt   time.Time
 	pending   map[string]time.Time // tool_use id -> timestamp, no result yet
 	ctxTokens int64                // latest main-chain usage seen (main file only)
@@ -230,7 +239,17 @@ func (p *Probe) observe(j *job.Job) (supervisor.Observation, error) {
 		best = mtime
 	}
 	obs.LastProgress = best
-	obs.LimitHit, obs.ResetAt = main.limit, main.resetAt
+	// What an earlier run left unfinished says nothing about this one: until the
+	// resumed agent answers, the transcript still ends with it.
+	var runFrom time.Time
+	if p.cfg.RunStartedAt != nil {
+		if at := p.cfg.RunStartedAt(j); !at.IsZero() {
+			runFrom = at.Add(-runStartSlack)
+		}
+	}
+	if main.limit && !main.limitAt.Before(runFrom) {
+		obs.LimitHit, obs.ResetAt = true, main.resetAt
+	}
 	if main.ctxTokens == 0 && !main.ctxTried {
 		// The tail read held no usage entry: look further back, once.
 		main.ctxTried = true
@@ -258,6 +277,9 @@ func (p *Probe) observe(j *job.Job) (supervisor.Observation, error) {
 	// The oldest open call decides ToolStartedAt, so tool_timeout counts from
 	// the call that has waited longest.
 	for _, t := range main.pending {
+		if t.Before(runFrom) {
+			continue
+		}
 		if !obs.ToolRunning || t.Before(obs.ToolStartedAt) {
 			obs.ToolStartedAt = t
 		}
@@ -430,7 +452,7 @@ func (f *fileState) apply(e *entry, isMain bool, now time.Time) {
 	}
 	if e.Type == "assistant" {
 		if e.isLimit() {
-			f.limit = true
+			f.limit, f.limitAt = true, ts
 			f.resetAt = time.Time{}
 			if t, ok := e.resetsAt(); ok {
 				f.resetAt = t

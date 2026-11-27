@@ -147,6 +147,7 @@ type Pool struct {
 	alt            map[string]*account.Config // strategy override -> config
 	lastUsed       map[string]time.Time
 	holds          map[string]*limitHold  // limit events from transcripts, by account
+	limitSeen      map[string]time.Time   // when the last limit event was taken per account
 	eventAt        map[string]time.Time   // timestamp of the last limit event taken per account
 	altOrder       []string               // keys of alt, oldest first
 	exited         map[string]time.Time   // job id -> start stamp of the run whose exit was synced
@@ -179,6 +180,8 @@ type Pool struct {
 
 var _ claude.AccountPicker = (*Pool)(nil)
 
+var _ claude.LimitViewer = (*Pool)(nil)
+
 // New builds a pool and loads <StateDir>/accounts-state.json over the config.
 func New(o Options) (*Pool, error) {
 	switch {
@@ -198,6 +201,7 @@ func New(o Options) (*Pool, error) {
 		lastUsed:       map[string]time.Time{},
 		holds:          map[string]*limitHold{},
 		eventAt:        map[string]time.Time{},
+		limitSeen:      map[string]time.Time{},
 		exited:         map[string]time.Time{},
 		refreshes:      map[string][]time.Time{},
 		spawn:          func(f func()) { go f() },
