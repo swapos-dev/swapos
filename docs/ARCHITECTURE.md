@@ -1,7 +1,7 @@
 # SwapOS — Architecture (draft v0.1, 2026-11-23)
 
 Name: **SwapOS** (decided 2026-11-23). CLI `swapos` (short alias `swp`), daemon `swaposd`. GitHub org candidate `swapos-dev` (the `SwapOS` user handle is an empty 2026-07 account).
-Status: proposal. Nothing here is built yet. Public open-source project.
+Status: living design document. See the README for what is built today. Public open-source project.
 
 ## 1. Vision
 

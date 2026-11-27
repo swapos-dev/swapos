@@ -27,7 +27,7 @@ image/vm/down.sh --purge     # also removes downloaded images and the QEMU image
 
 | Script | What it does |
 | --- | --- |
-| `fetch.sh [run-id]` | `gh run download` of artifact `swapos-alpine-qcow2` (newest successful `image-alpine` run on `main`, or the given run) into `images/swapos-alpine-<run>.qcow2`, with `.run-id`, `.sha256` and `images/LATEST`. CI keeps artifacts 3 days. |
+| `fetch.sh [run-id]` | `gh run download` of artifact `swapos-alpine-qcow2` (newest successful hand-started `image-alpine` run on `main`, or the given run; only those runs keep the image) into `images/swapos-alpine-<run>.qcow2`, with `.run-id`, `.sha256` and `images/LATEST`. CI keeps artifacts 3 days. |
 | `up.sh [image.qcow2]` | disk guard, throw-away overlay + labelled data disk, start QEMU, wait for the `"msg":"starting"` swaposd line, print a summary. Refuses if a VM from a previous `up.sh` is still running. |
 | `down.sh [--purge]` | ACPI power-down through the QEMU monitor, kill after 30 s, remove container and `run/`. `--purge` also removes `images/` and `swapos-vm-qemu:local`. |
 

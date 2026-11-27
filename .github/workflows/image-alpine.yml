@@ -1,6 +1,14 @@
 name: image-alpine
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - "image/alpine/**"
+      - "image/smoke/**"
+      - "cmd/**"
+      - "internal/**"
+      - ".github/workflows/image-alpine.yml"
   pull_request:
     paths:
       - "image/alpine/**"
@@ -47,8 +55,12 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" out
       - name: Smoke test
         run: bash image/smoke/smoke.sh out/swapos-alpine.qcow2
+      # Artifacts count against a small storage quota, so a full quota must not
+      # fail a build that passed, and the image (hundreds of MB) is kept only
+      # when the workflow is started by hand.
       - name: Upload serial log
-        if: always()
+        if: failure()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: swapos-alpine-serial-log
@@ -56,7 +68,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
       - name: Upload image
-        if: success()
+        if: success() && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: swapos-alpine-qcow2

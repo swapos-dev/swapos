@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/swapos-dev/swapos/security
+    about: Use the Security tab to report vulnerabilities privately. Do not open a public issue for them.

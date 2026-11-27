@@ -1,0 +1,66 @@
+name: Bug report
+description: Something in SwapOS does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Do not include secrets, tokens, account
+        emails or credentials in this issue. Security problems go through the
+        Security tab instead (see config.yml).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest set of steps that shows the problem.
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Output of `swapos version`, or the commit hash.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - swaposd (daemon)
+        - swapos (CLI)
+        - Accounts and account pool
+        - Policies and hooks
+        - Tool-output sandbox or compaction
+        - Skills
+        - MCP job tools
+        - Alpine image
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS and kernel, Go version, and how you built or ran SwapOS.
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Remove any tokens, keys or personal data before you paste.
+      render: text
+    validations:
+      required: false

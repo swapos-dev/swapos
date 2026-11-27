@@ -17,7 +17,7 @@ REPO="${SWAPOS_REPO:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}"
 [ -n "$REPO" ] || die "cannot determine repo; set SWAPOS_REPO=owner/name"
 
 if [ -z "$RUN" ]; then
-  RUN="$(gh run list -R "$REPO" --workflow image-alpine.yml --branch main \
+  RUN="$(gh run list -R "$REPO" --workflow image-alpine.yml --branch main --event workflow_dispatch \
     --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
   { [ -n "$RUN" ] && [ "$RUN" != "null" ]; } || die "no successful image-alpine run on main in $REPO"
 fi
