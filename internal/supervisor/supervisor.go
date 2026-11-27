@@ -62,7 +62,9 @@ type Runtime interface {
 	// Handoff kills the process tree and starts a NEW session whose first prompt
 	// is a brief built from the old one. On success j.Session is the new id.
 	Handoff(ctx context.Context, j *job.Job) error
-	// Stop checkpoints and stops the job.
+	// Stop checkpoints and stops the job. A nil error means that nothing of the
+	// job runs any more; it must be safe to call when nothing runs, whatever the
+	// job's state, a job that was never launched included.
 	Stop(ctx context.Context, j *job.Job) error
 	// CanResume reports whether an eligible account is free now (ADR-0005).
 	CanResume(ctx context.Context, j *job.Job) bool
@@ -127,6 +129,20 @@ type Config struct {
 	LaunchBackoff     time.Duration
 	LaunchBackoffMax  time.Duration
 
+	// MaxLimitStreak is how many limit suspensions in a row, without agent output
+	// between them, a job survives before it fails; MaxLimitSuspensions caps all
+	// of them since the job was queued. From the second in a row on, the resume
+	// waits at least LimitBackoff, doubling up to LimitBackoffMax. Zero values get
+	// the defaults in New.
+	MaxLimitStreak      int
+	MaxLimitSuspensions int
+	LimitBackoff        time.Duration
+	LimitBackoffMax     time.Duration
+
+	// KillLockWait bounds how long a kill over the job socket waits for the job's
+	// lock. Zero gets the default in New.
+	KillLockWait time.Duration
+
 	// Context guard (ARCHITECTURE §6.4). Fractions of the model window; zero
 	// values get the defaults in New.
 	ContextSoft  float64
@@ -149,6 +165,13 @@ func DefaultConfig() Config {
 		MaxLaunchFailures: 8,
 		LaunchBackoff:     30 * time.Second,
 		LaunchBackoffMax:  15 * time.Minute,
+
+		MaxLimitStreak:      8,
+		MaxLimitSuspensions: 100,
+		LimitBackoff:        time.Minute,
+		LimitBackoffMax:     30 * time.Minute,
+
+		KillLockWait: time.Minute,
 
 		ContextSoft:  0.70,
 		ContextHard:  0.90,
@@ -181,6 +204,21 @@ func New(cfg Config, s *job.Store, c clock.Clock, p Probe, rt Runtime, n Notifie
 	}
 	if cfg.LaunchBackoffMax <= 0 {
 		cfg.LaunchBackoffMax = d.LaunchBackoffMax
+	}
+	if cfg.MaxLimitStreak <= 0 {
+		cfg.MaxLimitStreak = d.MaxLimitStreak
+	}
+	if cfg.MaxLimitSuspensions <= 0 {
+		cfg.MaxLimitSuspensions = d.MaxLimitSuspensions
+	}
+	if cfg.LimitBackoff <= 0 {
+		cfg.LimitBackoff = d.LimitBackoff
+	}
+	if cfg.LimitBackoffMax <= 0 {
+		cfg.LimitBackoffMax = d.LimitBackoffMax
+	}
+	if cfg.KillLockWait <= 0 {
+		cfg.KillLockWait = d.KillLockWait
 	}
 	if cfg.ContextSoft <= 0 {
 		cfg.ContextSoft = d.ContextSoft
@@ -257,7 +295,23 @@ func (s *Supervisor) Cancel(ctx context.Context, id, reason string) error {
 		// A caller that hangs up must not drop its kill, waiting or half done.
 		ctx = context.WithoutCancel(ctx)
 	}
-	return s.locked(ctx, id, func(j *job.Job) error { return s.cancel(ctx, j, by, reason) })
+	op := func(j *job.Job) error { return s.cancel(ctx, j, by, reason) }
+	if by == "" {
+		return s.locked(ctx, id, op)
+	}
+	// The kill itself must not be dropped, but its wait for the job is bounded.
+	wait, stop := context.WithTimeout(ctx, s.cfg.KillLockWait)
+	defer stop()
+	unlock, err := s.locks.lock(wait, id)
+	if err != nil {
+		return fmt.Errorf("job %s is busy, try the kill again: %w", id, err)
+	}
+	defer unlock()
+	j, err := s.store.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	return op(j)
 }
 
 func (s *Supervisor) cancel(ctx context.Context, j *job.Job, by, reason string) error {
@@ -272,15 +326,11 @@ func (s *Supervisor) cancel(ctx context.Context, j *job.Job, by, reason string) 
 			return err
 		}
 	}
-	if j.State.Active() {
-		if err := s.rt.Stop(ctx, j); err != nil {
-			if by != "" { // the job was not cancelled: its end is news again
-				err = errors.Join(err, s.store.ClearStopActor(ctx, id))
-			}
-			return err
-		}
+	err := s.move(ctx, j, job.Cancelled, reason)
+	if by != "" && isStopError(err) { // the job was not cancelled: its end is news again
+		err = errors.Join(err, s.store.ClearStopActor(ctx, id))
 	}
-	return s.move(ctx, j, job.Cancelled, reason)
+	return err
 }
 
 // Reconcile runs once at daemon start. First it kills what an earlier daemon left
@@ -423,9 +473,6 @@ func (s *Supervisor) reconcileRefused(ctx context.Context, j *job.Job, aerr erro
 		return errors.Join(errs...)
 	}
 	if j.ReconcileRestarts >= s.cfg.MaxReconcileRestarts {
-		if err := s.rt.Stop(ctx, j); err != nil {
-			return errors.Join(append(errs, err)...)
-		}
 		return errors.Join(append(errs, s.move(ctx, j, job.Failed,
 			fmt.Sprintf("crash loop: no progress across %d daemon restarts", j.ReconcileRestarts)+failure))...)
 	}
@@ -518,12 +565,18 @@ func (s *Supervisor) tickWaiting(ctx context.Context, j *job.Job) error {
 	now := s.clock.Now()
 	if j.State == job.SuspendedLimit {
 		reason := "waiting for an account"
+		if j.Reason == parkedNudge {
+			reason = waitingNudge
+		}
 		if !j.ResetAt.IsZero() {
 			reason = "waiting for limit reset at " + j.ResetAt.Format(time.RFC3339)
 		}
 		return s.move(ctx, j, job.WaitingReset, reason)
 	}
 	if wait, err := s.backingOff(ctx, j.ID); err != nil || wait {
+		return err
+	}
+	if wait, err := s.limitBackingOff(ctx, j.ID); err != nil || wait {
 		return err
 	}
 	if !j.ResetAt.IsZero() && !now.Before(j.ResetAt.Add(s.cfg.ResetMargin)) {
@@ -543,25 +596,39 @@ func (s *Supervisor) tickWaiting(ctx context.Context, j *job.Job) error {
 
 func (s *Supervisor) tickActive(ctx context.Context, j *job.Job) error {
 	now := s.clock.Now()
+	// First of all: nothing the job does, to its transcript or to a launch, may
+	// keep this check from running.
+	if maxRun := pick(j.MaxRuntime, s.cfg.MaxRuntime); maxRun > 0 {
+		ran, err := s.activeTime(ctx, j, now)
+		if err != nil {
+			return err
+		}
+		if ran >= maxRun {
+			return s.move(ctx, j, job.Failed, fmt.Sprintf("max runtime %s exceeded", maxRun))
+		}
+	}
 	obs, err := s.probe.Observe(ctx, j)
 	if err != nil {
 		return err
 	}
-	if !obs.ProcessAlive {
-		if obs.ExitedOK && !obs.LimitHit {
-			// Best effort: release the job's cgroup. The job is done either way, but a
-			// failed Stop is reported (the tick logs it): something may still run.
-			stopErr := s.rt.Stop(ctx, j)
-			err := s.move(ctx, j, job.Done, "agent exited with status 0")
-			if stopErr != nil {
-				err = errors.Join(fmt.Errorf("stop finished job %s: %w", j.ID, stopErr), err)
-			}
+	// LastProgress is stamped at every launch, so anything newer is output of the
+	// current run.
+	if obs.LastProgress.After(j.LastProgress) {
+		if err := s.agentProgressed(ctx, j.ID); err != nil {
 			return err
 		}
-		if !obs.LimitHit && j.Restarts >= s.cfg.MaxRestarts {
-			if err := s.rt.Stop(ctx, j); err != nil {
-				return err
-			}
+		j.LastProgress = obs.LastProgress
+		j.ReconcileRestarts = 0
+	}
+	// A limit suspends the job whether or not the agent still runs.
+	if obs.LimitHit {
+		return s.limitHit(ctx, j, obs.ResetAt)
+	}
+	if !obs.ProcessAlive {
+		if obs.ExitedOK {
+			return s.move(ctx, j, job.Done, "agent exited with status 0")
+		}
+		if j.Restarts >= s.cfg.MaxRestarts {
 			reason := fmt.Sprintf("agent exited non-zero %d times", j.Restarts+1)
 			if j.State == job.Stalled {
 				// The supervisor may have stopped it itself (a nudge whose launch failed).
@@ -571,27 +638,12 @@ func (s *Supervisor) tickActive(ctx context.Context, j *job.Job) error {
 		}
 		return s.tickRestart(ctx, j, "process exited unexpectedly")
 	}
-	if obs.LastProgress.After(j.LastProgress) {
-		j.LastProgress = obs.LastProgress
-		j.ReconcileRestarts = 0
-	}
-
-	if obs.LimitHit {
-		j.ResetAt = obs.ResetAt
-		return s.move(ctx, j, job.SuspendedLimit, "usage limit")
-	}
 
 	if handed, err := s.checkContext(ctx, j, obs); err != nil || handed {
 		return err
 	}
 
 	runtime := now.Sub(j.StartedAt)
-	if maxRun := pick(j.MaxRuntime, s.cfg.MaxRuntime); maxRun > 0 && runtime >= maxRun {
-		if err := s.rt.Stop(ctx, j); err != nil {
-			return err
-		}
-		return s.move(ctx, j, job.Failed, fmt.Sprintf("max runtime %s exceeded", maxRun))
-	}
 
 	// A stalled job that made progress since the nudge is running again.
 	if j.State == job.Stalled && j.LastProgress.After(j.NudgedAt) {
@@ -642,9 +694,6 @@ func (s *Supervisor) tickActive(ctx context.Context, j *job.Job) error {
 		return s.store.Save(ctx, j)
 	}
 	if j.Restarts >= s.cfg.MaxRestarts {
-		if err := s.rt.Stop(ctx, j); err != nil {
-			return err
-		}
 		return s.move(ctx, j, job.Failed, fmt.Sprintf("still stalled after %d restarts", j.Restarts))
 	}
 	return s.tickRestart(ctx, j, "no progress after nudge")
@@ -680,7 +729,7 @@ func (s *Supervisor) nudge(ctx context.Context, j *job.Job, idle time.Duration) 
 	if errors.Is(nerr, ErrNoAccount) {
 		// The agent is stopped; resuming it after the wait is the nudge's launch.
 		e := job.Event{JobID: j.ID, At: now, Kind: job.EvNudge, Detail: "nudge: stopped the agent, no account free to resume it"}
-		return errors.Join(nerr, s.awaitAccount(ctx, j, e))
+		return errors.Join(nerr, s.awaitAccount(ctx, j, parkedNudge, e))
 	}
 	var cleared []job.Event
 	var cerr error
@@ -768,7 +817,7 @@ func (s *Supervisor) checkContext(ctx context.Context, j *job.Job, obs Observati
 		if errors.Is(err, ErrNoAccount) {
 			// The old agent is stopped; the handoff is tried again after the wait.
 			e := job.Event{JobID: j.ID, At: now, Kind: job.EvRestart, Detail: "context handoff: stopped the agent, no account free"}
-			return true, errors.Join(err, s.awaitAccount(ctx, j, e))
+			return true, errors.Join(err, s.awaitAccount(ctx, j, parked, e))
 		}
 		return false, s.launchFailed(ctx, j, err)
 	}
@@ -804,7 +853,13 @@ func findEvent(events []job.Event, kind, key, value string) (time.Time, bool) {
 // start launches j and moves it to running. It reports whether an agent was
 // started. The caller has waited out the backoff of failed launches.
 func (s *Supervisor) start(ctx context.Context, j *job.Job, reason string) (bool, error) {
-	if err := s.rt.Start(ctx, j); err != nil {
+	launch := s.rt.Start
+	if j.State == job.WaitingReset && j.Reason == waitingNudge {
+		// The nudge stopped the agent and no account was free: this launch is the
+		// nudge's, with its prompt.
+		launch = s.rt.Nudge
+	}
+	if err := launch(ctx, j); err != nil {
 		if errors.Is(err, ErrPermanent) {
 			// Retrying cannot help: fail the job with the reason.
 			return false, errors.Join(err, s.move(ctx, j, job.Failed, "refused: "+err.Error()))
@@ -855,7 +910,7 @@ func (s *Supervisor) restart(ctx context.Context, j *job.Job, reason, kind strin
 	}
 	e := job.Event{JobID: j.ID, At: now, Kind: kind, Detail: detail}
 	if noAccount {
-		return errors.Join(rerr, s.awaitAccount(ctx, j, e))
+		return errors.Join(rerr, s.awaitAccount(ctx, j, parked, e))
 	}
 	j.LastProgress = now
 	cleared, cerr := s.launchOK(ctx, j.ID)
@@ -869,15 +924,42 @@ func (s *Supervisor) restart(ctx context.Context, j *job.Job, reason, kind strin
 	return errors.Join(cerr, s.move(ctx, j, job.Running, reason, events...))
 }
 
+// The reasons of a job that waits for an account with its agent stopped. Those
+// of a nudge say which prompt the launch after the wait gets; only the
+// supervisor writes the reason of a waiting job.
+const (
+	parked       = "no account free to resume the stopped agent"
+	parkedNudge  = "no account free to resume the nudged agent"
+	waitingNudge = "waiting for an account to resume the nudged agent"
+)
+
 // awaitAccount parks a job whose agent is stopped until an account is free: the
-// waiting states of a usage limit, without a reset time.
-func (s *Supervisor) awaitAccount(ctx context.Context, j *job.Job, e job.Event) error {
+// waiting states of a usage limit, without a reset time. e records what stopped
+// the agent and is saved even when the stop cannot be confirmed, with what the
+// caller counted on j.
+func (s *Supervisor) awaitAccount(ctx context.Context, j *job.Job, reason string, e job.Event) error {
 	j.ResetAt, j.ProbedAt = time.Time{}, time.Time{}
-	return s.move(ctx, j, job.SuspendedLimit, "no account free to resume the stopped agent", e)
+	err := s.move(ctx, j, job.SuspendedLimit, reason, e)
+	if isStopError(err) {
+		return errors.Join(err, s.store.Save(ctx, j, e))
+	}
+	return err
 }
 
-// move transitions j, saves it with its events and tells the parent.
+// move transitions j, saves it with its events and tells the parent. It is the
+// only way out of an active state: the process tree is stopped first (needsStop),
+// and while that cannot be confirmed the job keeps its state, nothing of j or
+// extra is saved, and the error is a stopError.
 func (s *Supervisor) move(ctx context.Context, j *job.Job, to job.State, reason string, extra ...job.Event) error {
+	if !job.CanTransition(j.State, to) {
+		_, err := j.Transition(to, reason, s.clock.Now()) // for its error
+		return err
+	}
+	if needsStop(j, to) {
+		if err := s.stop(ctx, j, to); err != nil {
+			return err
+		}
+	}
 	ev, err := j.Transition(to, reason, s.clock.Now())
 	if err != nil {
 		return err

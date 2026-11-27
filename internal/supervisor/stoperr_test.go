@@ -18,9 +18,9 @@ type failingStop struct {
 
 func (r *failingStop) Stop(context.Context, *job.Job) error { r.stops++; return r.err }
 
-// A job whose agent exited 0 is done even when Stop failed, but the failure is
-// returned by the tick (and so logged), not swallowed: something may still run
-// and the runtime's reaper has to keep looking at it.
+// A job whose agent exited 0 is not done while Stop cannot confirm that nothing
+// of it runs. The failure is returned by the tick (and so logged), recorded once,
+// and the stop is tried again.
 func TestDoneJobReportsAFailedStop(t *testing.T) {
 	e := newEnv(t)
 	e.submit(Spec{ID: "a"})
@@ -30,14 +30,35 @@ func TestDoneJobReportsAFailedStop(t *testing.T) {
 	o.ProcessAlive, o.ExitedOK = false, true
 
 	err := e.sup.Tick(e.ctx)
-	if err == nil || !strings.Contains(err.Error(), "stop finished job a") || !strings.Contains(err.Error(), "tool outlived the kill") {
+	if err == nil || !strings.Contains(err.Error(), "stop job a before it becomes done") || !strings.Contains(err.Error(), "tool outlived the kill") {
 		t.Fatalf("tick err = %v, want the Stop failure", err)
 	}
+	for range 3 {
+		_ = e.sup.Tick(e.ctx)
+	}
+	if st := e.state("a"); st != job.Running {
+		t.Fatalf("state = %s, want running until the stop works", st)
+	}
+	if rt.stops != 4 {
+		t.Fatalf("stops = %d", rt.stops)
+	}
+	events, err := e.store.Events(e.ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, ev := range events {
+		if ev.Kind == job.EvStopFailed {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d stop.failed events, want one", n)
+	}
+	rt.err = nil
+	e.tick()
 	if st := e.state("a"); st != job.Done {
 		t.Fatalf("state = %s, want done", st)
-	}
-	if rt.stops != 1 {
-		t.Fatalf("stops = %d", rt.stops)
 	}
 }
 

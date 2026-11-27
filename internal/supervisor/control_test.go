@@ -76,7 +76,7 @@ func TestPauseResume(t *testing.T) {
 	}
 }
 
-func TestPauseQueuedDoesNotStop(t *testing.T) {
+func TestPauseQueuedJob(t *testing.T) {
 	e := newEnv(t)
 	if _, err := e.sup.Submit(e.ctx, Spec{ID: "q"}); err != nil {
 		t.Fatal(err)
@@ -84,7 +84,7 @@ func TestPauseQueuedDoesNotStop(t *testing.T) {
 	if err := e.sup.Pause(e.ctx, "q", "hold"); err != nil {
 		t.Fatal(err)
 	}
-	if e.state("q") != job.Paused || e.rt.count("stop") != 0 {
+	if e.state("q") != job.Paused || e.rt.count("stop") != 1 {
 		t.Fatalf("state=%s stops=%d", e.state("q"), e.rt.count("stop"))
 	}
 	e.tick()
@@ -121,8 +121,8 @@ func TestCancelPausedAndRefuseFinished(t *testing.T) {
 	if err := e.sup.Cancel(e.ctx, "a", "kill"); err != nil {
 		t.Fatal(err)
 	}
-	if e.state("a") != job.Cancelled || e.rt.count("stop") != stops {
-		t.Fatalf("state=%s stops=%d (was %d): a paused job has no process", e.state("a"), e.rt.count("stop"), stops)
+	if e.state("a") != job.Cancelled || e.rt.count("stop") != stops+1 {
+		t.Fatalf("state=%s stops=%d (was %d): cancel must make sure nothing runs", e.state("a"), e.rt.count("stop"), stops)
 	}
 	if err := e.sup.Cancel(e.ctx, "a", "again"); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("cancel twice err = %v", err)
