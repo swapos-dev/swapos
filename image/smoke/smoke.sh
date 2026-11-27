@@ -458,9 +458,12 @@ persist_scenario() {
   p_wait_ssh "$seed_key" "$SSH_USER" || return 1
   p_ok "SSH login as '$SSH_USER' without a data volume"
 
+  # The wizard reads the whole 1 GiB disk before formatting it. That takes seconds
+  # with KVM and much longer without, so the limit grows with SSH_TIMEOUT (420
+  # with KVM, 900 without).
   rc=0
   out="$(printf '/dev/vdb\n%s\n%s\n\n' "$ADMIN_USER" "$(cat "$admin_key.pub")" |
-    timeout 300 "${SSH_BASE[@]}" -i "$seed_key" -o IdentitiesOnly=yes "$SSH_USER@127.0.0.1" \
+    timeout $((SSH_TIMEOUT + 300)) "${SSH_BASE[@]}" -i "$seed_key" -o IdentitiesOnly=yes "$SSH_USER@127.0.0.1" \
       doas -n /usr/bin/swapos init 2>&1)" || rc=$?
   echo "----- swapos init -----"
   printf '%s\n' "$out"
@@ -475,6 +478,11 @@ persist_scenario() {
     p_ok "only the blank disk was offered"
   else
     p_fail "want exactly /dev/vdb as a blank disk"
+  fi
+  if printf '%s\n' "$out" | grep -q 'all 1073741824 bytes read: the disk is blank'; then
+    p_ok "the whole disk was read before it was formatted"
+  else
+    p_fail "no line saying that all of /dev/vdb was read"
   fi
   # The disk of / and the seed.
   for dev in /dev/vda /dev/vdc; do
@@ -516,10 +524,12 @@ persist_scenario() {
   p_start_vm
   p_wait_ssh "$admin_key" "$ADMIN_USER" || return 1
   p_ok "after a reboot without the seed, '$ADMIN_USER' logs in with the saved key"
-  if grep -a -q "swapos-admin: ok user=$ADMIN_USER" "$PLOG"; then
-    p_ok "the boot service set up the admin"
+  local fp
+  fp="$(ssh-keygen -l -f "$admin_key.pub" | awk '{ print $2 }')"
+  if grep -a -q -F "swapos-admin: ok user=$ADMIN_USER keys=$fp" "$PLOG"; then
+    p_ok "the boot service set up the admin and printed the key fingerprint"
   else
-    p_fail "no 'swapos-admin: ok user=$ADMIN_USER' on the console"
+    p_fail "no 'swapos-admin: ok user=$ADMIN_USER keys=$fp' on the console"
     grep -a 'swapos-admin' "$PLOG" >&2 || true
   fi
   got="$(p_ssh "$admin_key" "$ADMIN_USER" doas -n id -u 2>/dev/null </dev/null || true)"
