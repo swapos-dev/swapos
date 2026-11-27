@@ -14,6 +14,7 @@ import (
 
 	"github.com/swapos-dev/swapos/internal/cgroup"
 	"github.com/swapos-dev/swapos/internal/job"
+	"github.com/swapos-dev/swapos/internal/supervisor"
 )
 
 // recorder logs ordered events from the fake cgroup and starter.
@@ -174,7 +175,7 @@ var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-
 
 func TestSlug(t *testing.T) {
 	for in, want := range map[string]string{
-		"/opt/wt/swapos-runtime": "-opt-wt-swapos-runtime",
+		"/srv/work/demo-runtime": "-srv-work-demo-runtime",
 		"/srv/proj.x/app":        "-srv-proj-x-app",
 		"/home/u/.config/a.b":    "-home-u--config-a-b",
 	} {
@@ -338,28 +339,145 @@ func TestWrongSymlinkIsReplaced(t *testing.T) {
 	assertLink(t, link, filepath.Join(f.store, "-srv-proj-x-app"))
 }
 
-func TestNudgeBusyWhileRunning(t *testing.T) {
+// finishOnKill ends p once the fake cgroup is killed, as cgroup.kill would.
+func finishOnKill(f *rtFixture, p *fakeProc) {
+	seen := len(f.rec.get())
+	go func() {
+		for !contains(f.rec.get()[seen:], "kill") {
+			time.Sleep(2 * time.Millisecond)
+		}
+		p.finish()
+	}()
+}
+
+func TestNudgeStopsTheRunningAgentThenResumes(t *testing.T) {
 	f := newFixture(t)
 	j := &job.Job{ID: "job5"}
 	if err := f.rt.Start(context.Background(), j); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.rt.Nudge(context.Background(), j); !errors.Is(err, ErrBusy) {
-		t.Fatalf("Nudge while running = %v, want ErrBusy", err)
+	sess := j.Session
+	_, p := f.starter.last()
+	finishOnKill(f, p)
+	if err := f.rt.Nudge(context.Background(), j); err != nil {
+		t.Fatalf("Nudge while running: %v", err)
+	}
+	var tail []string
+	for _, e := range f.rec.get() {
+		if e == "kill" || e == "waitempty" || e == "start" {
+			tail = append(tail, e)
+		}
+	}
+	if want := []string{"start", "kill", "waitempty", "start"}; !reflect.DeepEqual(tail, want) {
+		t.Fatalf("event order = %v, want %v", tail, want)
+	}
+	sp, p2 := f.starter.last()
+	if sp.Args[len(sp.Args)-1] != NudgePrompt || sp.Args[2] != "--resume" || sp.Args[3] != sess || j.Session != sess {
+		t.Errorf("nudge argv = %q", sp.Args)
+	}
+	if !f.rt.Alive(j) {
+		t.Error("the resumed agent must be tracked")
+	}
+	p2.finish()
+	waitExit(t, f.rt, j)
+}
+
+func TestNudgeNeverStartsBesideAProcessThatSurvivesTheKill(t *testing.T) {
+	f := newFixture(t)
+	f.rt.cfg.KillTimeout = 50 * time.Millisecond
+	j := &job.Job{ID: "job5"}
+	if err := f.rt.Start(context.Background(), j); err != nil {
+		t.Fatal(err)
+	}
+	_, p := f.starter.last() // ignores the kill
+	if err := f.rt.Nudge(context.Background(), j); err == nil {
+		t.Fatal("Nudge must fail")
 	}
 	if len(f.starter.specs) != 1 {
 		t.Fatal("second process started")
 	}
+	p.finish()
+	waitExit(t, f.rt, j)
+}
+
+func TestNudgeDoesNothingAfterShutdown(t *testing.T) {
+	f := newFixture(t)
+	j := &job.Job{ID: "job5"}
+	if err := f.rt.Start(context.Background(), j); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := f.rt.Nudge(ctx, j); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+	if contains(f.rec.get(), "kill") || len(f.starter.specs) != 1 || !f.rt.Alive(j) {
+		t.Fatalf("the agent was touched: %v", f.rec.get())
+	}
 	_, p := f.starter.last()
 	p.finish()
 	waitExit(t, f.rt, j)
+}
+
+// A shutdown that arrives while the tree is being killed starts nothing.
+func TestNudgeStartsNothingWhenShutdownArrivesDuringTheKill(t *testing.T) {
+	f, lr := leaseFixture(t)
+	j := &job.Job{ID: "job1"}
+	if err := f.rt.Start(context.Background(), j); err != nil {
+		t.Fatal(err)
+	}
+	_, p := f.starter.last()
+	ctx, cancel := context.WithCancel(context.Background())
+	lr.pf.groups["job1"].onKill = func() { p.finish(); cancel() }
+	if err := f.rt.Nudge(ctx, j); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(f.starter.specs) != 1 {
+		t.Fatal("started during shutdown")
+	}
+}
+
+func TestNudgeLeavesASessionHeldElsewhereAlone(t *testing.T) {
+	f := newFixture(t)
+	sess := "11111111-2222-4333-8444-555555555555"
+	other := NewRuntime(f.rt.cfg) // a second daemon on the same store
+	theirs := &job.Job{ID: "job5", Session: sess}
+	if err := other.Start(context.Background(), theirs); err != nil {
+		t.Fatal(err)
+	}
+	err := f.rt.Nudge(context.Background(), &job.Job{ID: "job5", Session: sess})
+	if !errors.Is(err, supervisor.ErrHeldElsewhere) {
+		t.Fatalf("err = %v", err)
+	}
+	if contains(f.rec.get(), "kill") || len(f.starter.specs) != 1 {
+		t.Fatalf("the other daemon's job was touched: %v", f.rec.get())
+	}
+	_, p := f.starter.last()
+	p.finish()
+	waitExit(t, other, theirs)
+}
+
+// Without cgroups the tree cannot be killed, but the agent itself must be, or a
+// quiet job could never be nudged or restarted.
+func TestNudgeWithoutCgroupsKillsTheAgent(t *testing.T) {
+	f := newFixture(t)
+	f.rt.cfg.Cgroups = NoopCgroups{}
+	f.starter.termEnd = true // the fake ends on any signal
+	j := &job.Job{ID: "job5"}
+	if err := f.rt.Start(context.Background(), j); err != nil {
+		t.Fatal(err)
+	}
+	_, p := f.starter.last()
 	if err := f.rt.Nudge(context.Background(), j); err != nil {
-		t.Fatalf("Nudge after exit: %v", err)
+		t.Fatal(err)
 	}
-	sp, p2 := f.starter.last()
-	if sp.Args[len(sp.Args)-1] != NudgePrompt || sp.Args[2] != "--resume" {
-		t.Errorf("nudge argv = %q", sp.Args)
+	p.mu.Lock()
+	signals := append([]os.Signal(nil), p.signals...)
+	p.mu.Unlock()
+	if !reflect.DeepEqual(signals, []os.Signal{sigkill}) || len(f.starter.specs) != 2 {
+		t.Fatalf("signals %v, starts %d", signals, len(f.starter.specs))
 	}
+	_, p2 := f.starter.last()
 	p2.finish()
 	waitExit(t, f.rt, j)
 }

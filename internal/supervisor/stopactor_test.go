@@ -49,53 +49,32 @@ func newStopEnv(t *testing.T) (*env, *stopHook) {
 	return e, rt
 }
 
-// The child's end is the parent's doing also when a Tick records it while the
-// parent's kill is still stopping the process.
-func TestEndRecordedDuringAKillIsSelfCaused(t *testing.T) {
+// A Tick that runs while a kill is stopping the process leaves the job to the
+// kill: it records no end of its own, and the one event is the cancellation,
+// self-caused only when the parent is the one who kills.
+func TestTickDuringAKillLeavesTheJobAlone(t *testing.T) {
 	for _, c := range []struct {
 		name  string
-		obs   Observation
-		final job.State
-		setup func(*job.Job)
+		ctxOf func(context.Context) context.Context
+		kind  string
 	}{
-		{"exit 0", Observation{ExitedOK: true}, job.Done, func(*job.Job) {}},
-		{"non-zero", Observation{}, job.Failed, func(j *job.Job) { j.Restarts = DefaultConfig().MaxRestarts }},
-	} {
-		e, rt := newStopEnv(t)
-		j, _ := e.store.Get(e.ctx, "a")
-		c.setup(j)
-		if err := e.store.Save(e.ctx, j); err != nil {
-			t.Fatal(err)
-		}
-		rt.during = func(context.Context) error {
-			e.probe.obs["a"] = &c.obs
-			return e.sup.Tick(context.Background()) // no actor in this context
-		}
-		if err := e.sup.Cancel(WithActor(e.ctx, "parent"), "a", "enough"); err != nil {
-			t.Fatal(err)
-		}
-		if got := childKinds(e, "parent", c.final); len(got) != 1 || got[0] != job.EvChildSelf {
-			t.Errorf("%s: the %s event is %v, want %s", c.name, c.final, got, job.EvChildSelf)
-		}
-	}
-}
-
-// Without the parent as actor, the same race stays news for the parent.
-func TestEndDuringAnotherKillIsReported(t *testing.T) {
-	for _, ctxOf := range []func(context.Context) context.Context{
-		func(c context.Context) context.Context { return c },                           // the user
-		func(c context.Context) context.Context { return WithActor(c, "grandparent") }, // an ancestor
+		{"the parent", func(c context.Context) context.Context { return WithActor(c, "parent") }, job.EvChildSelf},
+		{"the user", func(c context.Context) context.Context { return c }, job.EvChild},
+		{"an ancestor", func(c context.Context) context.Context { return WithActor(c, "grandparent") }, job.EvChild},
 	} {
 		e, rt := newStopEnv(t)
 		rt.during = func(context.Context) error {
 			e.probe.obs["a"] = &Observation{ExitedOK: true}
-			return e.sup.Tick(context.Background())
+			return e.sup.Tick(context.Background()) // no actor in this context
 		}
-		if err := e.sup.Cancel(ctxOf(e.ctx), "a", "x"); err != nil {
+		if err := e.sup.Cancel(c.ctxOf(e.ctx), "a", "enough"); err != nil {
 			t.Fatal(err)
 		}
-		if got := childKinds(e, "parent", job.Done); len(got) != 1 || got[0] != job.EvChild {
-			t.Errorf("done event is %v", got)
+		if got := childKinds(e, "parent", job.Done); len(got) != 0 {
+			t.Errorf("%s: a done event was recorded during the kill: %v", c.name, got)
+		}
+		if got := childKinds(e, "parent", job.Cancelled); len(got) != 1 || got[0] != c.kind {
+			t.Errorf("%s: the cancelled event is %v, want %s", c.name, got, c.kind)
 		}
 	}
 }

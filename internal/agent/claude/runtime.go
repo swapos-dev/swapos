@@ -28,7 +28,7 @@ var (
 	// ErrBusy means a process is already running for the job or its session.
 	ErrBusy = errors.New("claude: a process is already running for this job or session")
 	// ErrNoAccount means no eligible account is free (ADR-0005).
-	ErrNoAccount = errors.New("claude: no eligible account")
+	ErrNoAccount = fmt.Errorf("claude: %w", supervisor.ErrNoAccount)
 	// ErrWorkdirRefused marks an OnWorkdir error that fails the job for good.
 	ErrWorkdirRefused = errors.New("claude: working directory refused")
 	// ErrNoSession means the job has no session to resume yet.
@@ -41,7 +41,8 @@ var (
 const (
 	ResumePrompt = "continue. Before you go on: your previous run was interrupted (limit, restart or crash). " +
 		"If your last tool call shows '[Tool call interrupted…', check its effects before repeating it."
-	NudgePrompt = "Report your status in 3 lines, then continue."
+	NudgePrompt = "Report your status in 3 lines, then continue. " +
+		"If your last tool call shows '[Tool call interrupted…', check its effects before repeating it."
 )
 
 // RunSpec describes how to run one job.
@@ -266,11 +267,16 @@ func (r *Runtime) Start(ctx context.Context, j *job.Job) error {
 	return r.launch(ctx, j, r.resumePrompt(j.ID, reason))
 }
 
-// Nudge resumes the session asking for a status report. It never runs beside a
-// live process: two `claude -p` on one session fork its history.
+// Nudge stops the job's process tree and resumes the session asking for a status
+// report: `claude -p` takes no input while it runs, and two of them on one
+// session fork its history. The guards are Restart's. When the launch fails the
+// old tree is already gone and nothing runs.
 func (r *Runtime) Nudge(ctx context.Context, j *job.Job) error {
 	if j.Session == "" {
 		return ErrNoSession
+	}
+	if err := r.killForResume(ctx, j); err != nil {
+		return err
 	}
 	return r.launch(ctx, j, NudgePrompt)
 }
@@ -279,13 +285,22 @@ func (r *Runtime) Nudge(ctx context.Context, j *job.Job) error {
 // nothing when ctx has ended (running jobs survive a shutdown) or when another
 // process holds the job's session.
 func (r *Runtime) Restart(ctx context.Context, j *job.Job) error {
+	if err := r.killForResume(ctx, j); err != nil {
+		return err
+	}
+	return r.Start(ctx, j)
+}
+
+// killForResume kills the job's process tree ahead of a new run of its session.
+// A nil error means the tree is gone and ctx has not ended.
+func (r *Runtime) killForResume(ctx context.Context, j *job.Job) error {
 	if err := r.prepareKill(ctx, j); err != nil {
 		return err
 	}
 	if err := r.killAndWait(ctx, j.ID); err != nil {
 		return err
 	}
-	return r.Start(ctx, j)
+	return ctx.Err() // shutting down meanwhile: start nothing
 }
 
 // Handoff kills the job's process tree and starts a NEW session whose first
@@ -474,6 +489,11 @@ func (r *Runtime) killAndWait(ctx context.Context, jobID string) error {
 	e := r.jobs[jobID]
 	r.mu.Unlock()
 	if e.running() {
+		if _, noTree := cg.(noopGroup); noTree {
+			// Without cgroups Kill does nothing: kill the agent, and with it its
+			// process group (ProcSpec.KillGroup).
+			_ = e.proc.Signal(sigkill)
+		}
 		select {
 		case <-e.done:
 		case <-wctx.Done():
@@ -655,6 +675,8 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 		Stderr:    stderr,
 		CgroupDir: dir,
 	}
+	// Without cgroups the process group is all there is of the tree.
+	_, ps.KillGroup = cg.(noopGroup)
 	if vdir != nil {
 		ps.DirFile = vdir.File
 	}

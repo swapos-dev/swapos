@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -67,6 +68,41 @@ type block struct {
 	Text      string          `json:"text"`
 	Name      string          `json:"name"`
 	Input     json.RawMessage `json:"input"`
+	Content   json.RawMessage `json:"content"` // of a tool_result
+}
+
+// interruptedPrefixes start the text recorded in place of the result of a tool
+// call whose run was stopped; a resume writes it.
+var interruptedPrefixes = []string{"[Tool call interrupted", "[Request interrupted"}
+
+// interrupted reports whether a tool_result is such a placeholder.
+func (b *block) interrupted() bool {
+	text := rawString(b.Content)
+	if text == "" {
+		var parts []struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(b.Content, &parts) // partial results are fine
+		if len(parts) > 0 {
+			text = parts[0].Text
+		}
+	}
+	return slices.ContainsFunc(interruptedPrefixes, func(p string) bool { return strings.HasPrefix(text, p) })
+}
+
+// isAgentOutput reports whether a user or assistant entry shows the agent
+// working: an answer of a real model, or the result of a tool that ran. Prompts
+// (those sent on resume and nudge included), meta and synthetic messages, API
+// errors and interrupted-call placeholders do not: a mere launch writes them.
+func (e *entry) isAgentOutput() bool {
+	switch e.Type {
+	case "assistant":
+		return !e.IsAPIError && !e.isLimit() && (e.Message == nil || e.Message.Model != "<synthetic>")
+	case "user":
+		blocks, _ := e.content()
+		return slices.ContainsFunc(blocks, func(b block) bool { return b.Type == "tool_result" && !b.interrupted() })
+	}
+	return false
 }
 
 // parseEntry decodes one line. Type mismatches in single fields are tolerated;

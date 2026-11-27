@@ -234,8 +234,8 @@ func TestLeaseReusedByNudgeAndOtherAccountReleasesTheOld(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A second launch beside the live process is refused before anything is acquired.
-	if err := f.rt.Nudge(context.Background(), j); !errors.Is(err, ErrBusy) {
-		t.Fatalf("nudge while running: %v", err)
+	if err := f.rt.Start(context.Background(), j); !errors.Is(err, ErrBusy) {
+		t.Fatalf("start while running: %v", err)
 	}
 	if a, _ := lr.state(); a != 1 {
 		t.Fatalf("a busy launch must not acquire: %d", a)
@@ -245,7 +245,7 @@ func TestLeaseReusedByNudgeAndOtherAccountReleasesTheOld(t *testing.T) {
 	p.finish()
 	time.Sleep(30 * time.Millisecond)
 	// Resume of the same job on the same account reuses the lease.
-	if err := f.rt.Nudge(context.Background(), j); err != nil {
+	if err := f.rt.Start(context.Background(), j); err != nil {
 		t.Fatal(err)
 	}
 	if a, rel := lr.state(); a != 1 || rel[0] != 0 {
@@ -256,12 +256,59 @@ func TestLeaseReusedByNudgeAndOtherAccountReleasesTheOld(t *testing.T) {
 	p2.finish()
 	time.Sleep(30 * time.Millisecond)
 	f.rt.cfg.Accounts = StaticAccount{Name: "acct-b", Dir: f.cfgDir}
-	if err := f.rt.Nudge(context.Background(), j); err != nil {
+	if err := f.rt.Start(context.Background(), j); err != nil {
 		t.Fatal(err)
 	}
 	if a, rel := lr.state(); a != 2 || rel[0] != 1 || rel[1] != 0 {
 		t.Fatalf("account switch: acquired %d releases %v (%v)", a, rel, lr.accounts)
 	}
+}
+
+// A nudge of a live agent gives its run copy back with the killed tree and takes
+// one for the new run, also when the account changes meanwhile; a launch that
+// fails after the kill leaves nothing held and nothing running, and the restart
+// that follows starts exactly one agent.
+func TestLeaseAcrossNudge(t *testing.T) {
+	f, lr := leaseFixture(t)
+	ctx := context.Background()
+	j := &job.Job{ID: "job1"}
+	if err := f.rt.Start(ctx, j); err != nil {
+		t.Fatal(err)
+	}
+	_, p := f.starter.last()
+	finishOnKill(f, p)
+	f.rt.cfg.Accounts = StaticAccount{Name: "acct-b", Dir: f.cfgDir}
+	if err := f.rt.Nudge(ctx, j); err != nil {
+		t.Fatal(err)
+	}
+	if a, rel := lr.state(); a != 2 || rel[0] != 1 || rel[1] != 0 || j.Account != "acct-b" {
+		t.Fatalf("switch: acquired %d releases %v account %s", a, rel, j.Account)
+	}
+
+	_, p2 := f.starter.last()
+	finishOnKill(f, p2)
+	f.rt.cfg.Accounts = StaticAccount{} // no account free at the relaunch
+	if err := f.rt.Nudge(ctx, j); !errors.Is(err, ErrNoAccount) {
+		t.Fatalf("err = %v", err)
+	}
+	lr.waitReleased(t, 2)
+	if f.rt.Alive(j) || len(f.starter.specs) != 2 {
+		t.Fatalf("alive or started: %d", len(f.starter.specs))
+	}
+	if exited, err := f.rt.Exit(j); !exited {
+		t.Fatalf("exit %v %v", exited, err)
+	}
+
+	f.rt.cfg.Accounts = StaticAccount{Name: "acct-b", Dir: f.cfgDir}
+	if err := f.rt.Restart(ctx, j); err != nil {
+		t.Fatal(err)
+	}
+	if a, rel := lr.state(); a != 3 || rel[2] != 0 || len(f.starter.specs) != 3 {
+		t.Fatalf("restart: acquired %d releases %v starts %d", a, rel, len(f.starter.specs))
+	}
+	_, p3 := f.starter.last()
+	p3.finish()
+	lr.waitReleased(t, 3)
 }
 
 func TestLeaseNotHeldWhenLaunchFails(t *testing.T) {

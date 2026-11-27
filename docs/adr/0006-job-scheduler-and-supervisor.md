@@ -120,3 +120,74 @@ push channel. A parent can no longer "not notice" that a child finished hours ag
 - Agents need a little discipline: give an `expected_duration` when submitting;
   SwapOS falls back to estimates when they do not.
 - Replaces ad-hoc wrapper scripts ("sleep until reset, then resume") completely.
+
+## Addendum (2026-11-27, accepted): how a nudge reaches a running agent
+
+A `claude -p` process takes no further input, and a second one on the same
+session would fork its history (ADR-0004). So the nudge of §4 is **stop +
+resume**:
+
+1. The supervisor records on the job that the nudge is used, then the runtime
+   kills the job's process tree with the guards of a restart (nothing during a
+   shutdown, a session held by another process is left alone, the cgroup must be
+   empty, the account lease follows the new run).
+2. It resumes the same session with the prompt "Report your status in 3 lines,
+   then continue", plus the request to check the effects of an interrupted tool
+   call before repeating it.
+
+**One nudge per restart cycle.** Once nudged, a job is not nudged again before
+its next counted restart, even if it made progress in between: the next stall is
+a restart. A nudge does not count as a restart. Retrying or waking a job starts
+over; a limit wait, a pause or a daemon restart does not. A nudge that fails
+stays used (a dead agent is restarted at once, a live one after another
+`stall_after`), unless it left the job alone (shutdown, session held elsewhere).
+A job whose agent only ever hangs is therefore launched at most
+`1 + 2 × max_restarts + 1` times for stalls (8 with the defaults) before it
+fails.
+
+**Progress** in a transcript (§3) is narrowed to what shows the agent working:
+answers of a real model and results of tools that ran. Prompts (including the
+resume and nudge prompts), meta and synthetic messages, API errors and
+interrupted-call placeholders do not count, because a mere launch writes them.
+
+**Cost.** A running tool call is interrupted and its work may be lost or half
+done; sub-agents and background processes of the job die with the tree; and the
+resumed run reads the session again (tokens, and possibly an uncached context).
+A job that is quiet for a good reason pays this once per cycle, and after a
+nudge its next quiet period costs a restart.
+
+**When quiet is not a stall. This replaces, and narrows, rule 3 of §4.** Because
+a nudge now kills, a job with no progress for `stall_after` is nudged or
+restarted only if none of these hold:
+
+- It waits on a child job (rule 2).
+- A tool call is pending and younger than `tool_timeout`, **whatever the CPU and
+  I/O figures say**. A call that waits for the network, a timer or a remote
+  build uses neither. Rule 3 asked for CPU or I/O as well; that condition is
+  gone. A hung call is still caught at `tool_timeout`.
+- No call is pending, but the tree is measurably busy (background work), and the
+  last progress is younger than `tool_timeout`. The same applies while activity
+  is not known yet: the first sample after a daemon start has nothing to be
+  compared with, and unknown is not idle.
+
+Without cgroups nothing can be measured, so only the first two apply. Times in a
+transcript that lie in the future count as the moment they are read.
+
+**No free account.** If the supervisor has stopped an agent (nudge, restart,
+context handoff) and no account is free to resume it, the job waits in
+`suspended(limit)` → `waiting(reset)` without a reset time and is tried again
+every `probe_every`. A restart in that position is counted; the launch after the
+wait is that restart's (or that nudge's) launch. The job is not failed for it.
+As in any wait, `max_runtime` is checked only once it runs again.
+
+**One change at a time.** Control operations (cancel, pause, resume, retry,
+wake) run beside the timers, and a kill and launch take seconds. Each job has a
+lock that every change takes, and the job is read from the store only after that.
+A control operation waits for a running nudge or restart and then acts on its
+result; a tick skips a job that is locked. No operation holds two job locks. So a
+child's end cannot be recorded while its parent's kill is still stopping it.
+
+**Without cgroups** only the agent's process group can be killed. It is killed
+when the agent ends, for whatever reason, before the agent is reaped (so the
+pid cannot have been reused) and before the account lease is released. A tool
+that moved to a process group or session of its own survives.

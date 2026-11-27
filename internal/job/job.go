@@ -84,7 +84,7 @@ type Job struct {
 	// progress; they do not count toward Restarts or MaxRestarts.
 	ReconcileRestarts int
 	Nudges            int
-	NudgedAt          time.Time
+	NudgedAt          time.Time // zero = not nudged since the last counted restart
 	ResetAt           time.Time // when the account limit resets (waiting_reset)
 	ProbedAt          time.Time // last early-resume probe while waiting
 	ExpectedNotified  bool      // parent already told about 1.5× expected

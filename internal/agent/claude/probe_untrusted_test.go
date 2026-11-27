@@ -42,7 +42,7 @@ func TestProbeFIFOTranscriptDoesNotBlock(t *testing.T) {
 
 func TestProbeFIFOSubagentAndMetaDoNotBlock(t *testing.T) {
 	e := newEnv(t)
-	e.add("user1.jsonl")
+	e.add("assistant1.jsonl")
 	sub := e.subPath("fifo")
 	if err := os.MkdirAll(filepath.Dir(sub), 0o755); err != nil {
 		t.Fatal(err)
@@ -55,7 +55,7 @@ func TestProbeFIFOSubagentAndMetaDoNotBlock(t *testing.T) {
 		t.Skipf("mkfifo: %v", err)
 	}
 	within(t, 5*time.Second, func() {
-		if o := e.observe(); !o.LastProgress.Equal(ts(10, 0, 0)) {
+		if o := e.observe(); !o.LastProgress.Equal(ts(10, 1, 0)) {
 			t.Errorf("main transcript still read: %+v", o)
 		}
 		if got := e.p.readToolUseID(meta); got != "" {
@@ -113,14 +113,14 @@ func TestProbeHugeFileReadWithinWindow(t *testing.T) {
 	for b.Len() < 3<<20 {
 		b.WriteString(pad)
 	}
-	b.Write(fixture(t, "user1.jsonl"))
+	b.Write(fixture(t, "assistant1.jsonl"))
 	appendTo(t, e.main, b.Bytes())
 	start := time.Now()
 	o := e.observe()
 	if o.LimitHit {
 		t.Error("an entry outside the read window must not count")
 	}
-	if !o.LastProgress.Equal(ts(10, 0, 0)) {
+	if !o.LastProgress.Equal(ts(10, 1, 0)) {
 		t.Errorf("progress %v", o.LastProgress)
 	}
 	st := e.p.jobs["job-1"].files[e.main]

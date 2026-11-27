@@ -96,7 +96,7 @@ func (e *env) observe() supervisor.Observation {
 func TestIncrementalReadAcrossAppends(t *testing.T) {
 	e := newEnv(t)
 	e.add("user1.jsonl")
-	if o := e.observe(); !o.LastProgress.Equal(ts(10, 0, 0)) || !o.ProcessAlive {
+	if o := e.observe(); !o.LastProgress.IsZero() || !o.ProcessAlive { // a prompt alone
 		t.Fatalf("step1: %+v", o)
 	}
 	e.add("assistant1.jsonl")
@@ -119,7 +119,8 @@ func TestPartialLastLineNotConsumed(t *testing.T) {
 	e := newEnv(t)
 	line := fixture(t, "assistant1.jsonl")
 	appendTo(t, e.main, line[:40])
-	if o := e.observe(); !o.LastProgress.Equal(e.fileMtime()) {
+	want := e.fileMtime()
+	if o := e.observe(); !o.LastProgress.Equal(want) {
 		t.Fatalf("partial line must not give progress, got %v", o.LastProgress)
 	}
 	if off := e.p.jobs["job-1"].files[e.main].off; off != 0 {
@@ -131,7 +132,13 @@ func TestPartialLastLineNotConsumed(t *testing.T) {
 	}
 }
 
+// fileMtime returns the transcript's write time, which it first moves before the
+// fake clock's now (a later one would be clamped).
 func (e *env) fileMtime() time.Time {
+	past := ts(9, 0, 0)
+	if err := os.Chtimes(e.main, past, past); err != nil {
+		e.t.Fatal(err)
+	}
 	info, err := os.Stat(e.main)
 	if err != nil {
 		e.t.Fatal(err)
@@ -144,10 +151,10 @@ func TestTruncationAndRotationReset(t *testing.T) {
 	e.add("user1.jsonl", "assistant1.jsonl", "assistant2.jsonl")
 	e.observe()
 	// Truncate to a shorter file: size shrinks below the offset.
-	if err := os.WriteFile(e.main, fixture(t, "user1.jsonl"), 0o644); err != nil {
+	if err := os.WriteFile(e.main, fixture(t, "assistant1.jsonl"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if o := e.observe(); !o.LastProgress.Equal(ts(10, 0, 0)) {
+	if o := e.observe(); !o.LastProgress.Equal(ts(10, 1, 0)) {
 		t.Fatalf("after truncation: %v", o.LastProgress)
 	}
 	// Rotation: new inode with longer content than the old offset.
@@ -167,8 +174,8 @@ func TestTruncationAndRotationReset(t *testing.T) {
 
 func TestNoiseIgnoredForProgress(t *testing.T) {
 	e := newEnv(t)
-	e.add("user1.jsonl", "noise.jsonl")
-	if o := e.observe(); !o.LastProgress.Equal(ts(10, 0, 0)) {
+	e.add("assistant1.jsonl", "noise.jsonl")
+	if o := e.observe(); !o.LastProgress.Equal(ts(10, 1, 0)) {
 		t.Fatalf("noise counted as progress: %v", o.LastProgress)
 	}
 }
@@ -176,8 +183,9 @@ func TestNoiseIgnoredForProgress(t *testing.T) {
 func TestMtimeFallbackWithoutTimestamps(t *testing.T) {
 	e := newEnv(t)
 	e.add("noise.jsonl")
-	if o := e.observe(); !o.LastProgress.Equal(e.fileMtime()) {
-		t.Fatalf("got %v want mtime %v", o.LastProgress, e.fileMtime())
+	want := e.fileMtime()
+	if o := e.observe(); !o.LastProgress.Equal(want) {
+		t.Fatalf("got %v want mtime %v", o.LastProgress, want)
 	}
 }
 
@@ -368,7 +376,7 @@ func TestMissingTranscript(t *testing.T) {
 
 func TestWaitingOnChildAndForget(t *testing.T) {
 	e := newEnv(t)
-	e.add("user1.jsonl")
+	e.add("assistant1.jsonl")
 	waiting := true
 	e.p.cfg.WaitingOnChild = func(*job.Job) bool { return waiting }
 	if !e.observe().WaitingOnChild {
@@ -378,7 +386,7 @@ func TestWaitingOnChildAndForget(t *testing.T) {
 	if _, ok := e.p.jobs["job-1"]; ok {
 		t.Fatal("state not dropped")
 	}
-	if o := e.observe(); !o.LastProgress.Equal(ts(10, 0, 0)) { // re-reads from scratch
+	if o := e.observe(); !o.LastProgress.Equal(ts(10, 1, 0)) { // re-reads from scratch
 		t.Fatalf("%v", o.LastProgress)
 	}
 }

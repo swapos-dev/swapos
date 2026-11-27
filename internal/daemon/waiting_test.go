@@ -127,8 +127,8 @@ func TestQuietParentIsNotStalled(t *testing.T) {
 }
 
 // The daemon wires that input into its probe. A parent and a childless job run
-// quietly past stall_after: only the childless one is taken for stalled (the
-// daemon then tries to nudge it, which a live process refuses).
+// quietly past stall_after: only the childless one is taken for stalled and
+// nudged.
 func TestDaemonDoesNotStallAParent(t *testing.T) {
 	for _, withChild := range []bool{true, false} {
 		r := startWith(t, 0, func(cfg *Config, work string) {
@@ -150,7 +150,14 @@ func TestDaemonDoesNotStallAParent(t *testing.T) {
 			submit("child", "parent", "1h")
 		}
 		r.waitState(t, "parent", "running")
-		stalled := func() bool { return strings.Contains(r.logs.String(), "already running") }
+		// The nudge counter never goes back, whatever state the job is in by now.
+		stalled := func() bool {
+			v, err := r.client.Get(context.Background(), "parent")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return v.Nudges > 0
+		}
 		deadline := time.Now().Add(1500 * time.Millisecond)
 		if !withChild {
 			deadline = time.Now().Add(10 * time.Second)
@@ -166,7 +173,10 @@ func TestDaemonDoesNotStallAParent(t *testing.T) {
 				continue
 			}
 			if _, err := r.client.Kill(context.Background(), id, "test done"); err != nil {
-				t.Error(err)
+				// A childless job may have used up its restarts already.
+				if v, gerr := r.client.Get(context.Background(), id); gerr != nil || v.State != string(job.Failed) {
+					t.Error(err)
+				}
 			}
 		}
 		r.shutdown(t)

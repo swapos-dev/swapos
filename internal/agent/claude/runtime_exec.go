@@ -58,8 +58,12 @@ func (f ManagerCgroups) Lookup(name string) (Cgroup, bool, error) {
 	return g, true, nil
 }
 
+// ErrNoStats means a job's CPU and I/O use cannot be measured.
+var ErrNoStats = errors.New("claude: no CPU or I/O statistics without a cgroup")
+
 // NoopCgroups starts processes without any cgroup. For tests and hosts without a
-// delegated cgroup; Kill does nothing, so it gives no tree-kill guarantee.
+// delegated cgroup; Kill does nothing (the runtime then kills the agent, and with
+// it its process group), so it gives no tree-kill guarantee.
 type NoopCgroups struct{}
 
 // Create implements CgroupFactory.
@@ -76,7 +80,7 @@ func (noopGroup) Kill() error                     { return nil }
 func (noopGroup) WaitEmpty(context.Context) error { return nil }
 func (noopGroup) Populated() (bool, error)        { return false, nil }
 func (noopGroup) Procs() ([]int, error)           { return nil, nil }
-func (noopGroup) Stats() (uint64, uint64, error)  { return 0, 0, nil }
+func (noopGroup) Stats() (uint64, uint64, error)  { return 0, 0, ErrNoStats }
 func (noopGroup) Remove() error                   { return nil }
 
 // ProcSpec is one process to start.
@@ -87,6 +91,9 @@ type ProcSpec struct {
 	Stdout    *os.File
 	Stderr    *os.File
 	CgroupDir *os.File // start directly inside this cgroup when non-nil
+	// KillGroup makes Wait kill what is left of the process group when the process
+	// ends, before it is reaped (so its pid cannot belong to anyone else yet).
+	KillGroup bool
 	// DirFile, when non-nil, is the verified working directory, open. The process
 	// starts in that directory itself, not in whatever Dir now names: via
 	// /proc/self/fd/N, or with a job user through the helper's --chdir-fd.
@@ -130,14 +137,25 @@ type Starter interface {
 type ExecStarter struct{}
 
 type execProc struct {
-	cmd      *exec.Cmd
-	inCgroup bool
+	cmd       *exec.Cmd
+	inCgroup  bool
+	killGroup bool
 }
 
 func (p *execProc) PID() int                 { return p.cmd.Process.Pid }
-func (p *execProc) Wait() error              { return p.cmd.Wait() }
 func (p *execProc) Signal(s os.Signal) error { return p.cmd.Process.Signal(s) }
 func (p *execProc) InCgroup() bool           { return p.inCgroup }
+
+// Wait waits for the process and reaps it. It is the only place that does.
+func (p *execProc) Wait() error {
+	if p.killGroup {
+		// Setsid made the process the leader of its own group: pgid == pid.
+		if pid := p.cmd.Process.Pid; waitUnreaped(pid) == nil {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}
+	}
+	return p.cmd.Wait()
+}
 
 func newCmd(s ProcSpec, withCgroup bool) *exec.Cmd {
 	var cmd *exec.Cmd
@@ -202,7 +220,7 @@ func (ExecStarter) Start(s ProcSpec) (Process, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	return &execProc{cmd: cmd}, nil
+	return &execProc{cmd: cmd, killGroup: s.KillGroup}, nil
 }
 
 func cgroupFDUnsupported(err error) bool {

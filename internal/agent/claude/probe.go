@@ -124,6 +124,7 @@ type fileState struct {
 	skipFirst bool // started mid-file: drop the first (partial) line
 	mtime     time.Time
 	lastProg  time.Time
+	inert     bool // a conversation entry that is not progress was seen
 	limit     bool
 	resetAt   time.Time
 	pending   map[string]time.Time // tool_use id -> timestamp, no result yet
@@ -176,7 +177,7 @@ func (p *Probe) observe(j *job.Job) (supervisor.Observation, error) {
 	js.mu.Lock()
 	defer js.mu.Unlock()
 	now := p.cfg.Clock.Now()
-	obs.Busy = p.busy(js, j, now)
+	obs.Busy, obs.ActivityPending = p.busy(js, j, now)
 
 	path, err := p.cfg.Locate(j)
 	if err != nil {
@@ -208,7 +209,9 @@ func (p *Probe) observe(j *job.Job) (supervisor.Observation, error) {
 	}
 
 	var best, mtime time.Time
+	inert := false
 	for _, f := range js.files {
+		inert = inert || f.inert
 		if f.lastProg.After(best) {
 			best = f.lastProg
 		}
@@ -216,7 +219,9 @@ func (p *Probe) observe(j *job.Job) (supervisor.Observation, error) {
 			mtime = f.mtime
 		}
 	}
-	if best.IsZero() {
+	// The write time stands in only for a transcript without conversation entries:
+	// otherwise a launch that merely recorded its prompt would count.
+	if best.IsZero() && !inert {
 		best = mtime
 	}
 	obs.LastProgress = best
@@ -302,28 +307,29 @@ func (js *jobState) file(path string) *fileState {
 	return f
 }
 
-// busy compares the cgroup counters with the previous observation.
-func (p *Probe) busy(js *jobState, j *job.Job, now time.Time) bool {
+// busy compares the cgroup counters with the previous observation. pending means
+// there is none yet to compare with. Counters that cannot be read give neither.
+func (p *Probe) busy(js *jobState, j *job.Job, now time.Time) (busy, pending bool) {
 	if p.cfg.Stats == nil {
-		return false
+		return false, false
 	}
 	cpu, io, err := p.cfg.Stats(j)
 	if err != nil {
-		return false
+		return false, false
 	}
 	prev := js.stat
 	js.stat = statSample{cpu: cpu, io: io, at: now, ok: true}
 	if !prev.ok {
-		return false
+		return false, true
 	}
 	if io > prev.io {
-		return true
+		return true, false
 	}
 	dw := now.Sub(prev.at).Microseconds()
 	if cpu >= prev.cpu && dw > 0 {
-		return float64(cpu-prev.cpu)/float64(dw) >= p.cfg.BusyCPUFraction
+		return float64(cpu-prev.cpu)/float64(dw) >= p.cfg.BusyCPUFraction, false
 	}
-	return false
+	return false, false
 }
 
 // read consumes the bytes appended to path since the last call.
@@ -336,7 +342,14 @@ func (p *Probe) read(jobID string, fs_ *fileState, path string, isMain bool, now
 	if fs_.info != nil && (!os.SameFile(fs_.info, info) || info.Size() < fs_.off) {
 		*fs_ = *newFileState()
 	}
-	fs_.mtime = info.ModTime()
+	// A job can date its file ahead: such a time counts as the moment it was first
+	// seen, once.
+	if m := info.ModTime(); fs_.info == nil || !m.Equal(fs_.info.ModTime()) {
+		if m.After(now) {
+			m = now
+		}
+		fs_.mtime = m
+	}
 	maxTail := int64(p.cfg.MaxTail)
 	if fs_.info == nil && info.Size() > maxTail {
 		fs_.off, fs_.skipFirst = info.Size()-maxTail, true
@@ -389,12 +402,17 @@ func (p *Probe) read(jobID string, fs_ *fileState, path string, isMain bool, now
 // apply folds one transcript entry into the file state.
 func (f *fileState) apply(e *entry, isMain bool, now time.Time) {
 	ts, hasTS := e.time()
-	conv := e.Type == "user" || e.Type == "assistant"
-	if conv && hasTS && ts.After(f.lastProg) {
-		f.lastProg = ts
+	if ts.After(now) {
+		ts = now // the job writes the time: the future must not postpone a stall
 	}
+	conv := e.Type == "user" || e.Type == "assistant"
 	if !conv {
 		return
+	}
+	if !e.isAgentOutput() {
+		f.inert = true
+	} else if hasTS && ts.After(f.lastProg) {
+		f.lastProg = ts
 	}
 	if !hasTS {
 		ts = now

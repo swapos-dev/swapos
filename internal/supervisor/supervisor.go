@@ -27,6 +27,10 @@ type Observation struct {
 	ToolRunning    bool      // a tool call is in progress
 	ToolStartedAt  time.Time
 	Busy           bool // the process tree uses CPU or I/O
+	// ActivityPending says Busy cannot be told yet: the counters can be read, but
+	// there is no earlier sample to compare them with. Unknown is not idle. When
+	// they cannot be read at all, both are false.
+	ActivityPending bool
 	// ContextTokens and ContextWindow give the session's context size from the
 	// latest main-chain turn. ContextWindow == 0 means unknown (no check).
 	ContextTokens, ContextWindow int64
@@ -48,7 +52,10 @@ type Probe interface {
 type Runtime interface {
 	// Start launches a queued job or resumes a suspended one (ADR-0004 ledger).
 	Start(ctx context.Context, j *job.Job) error
-	// Nudge resumes the session with "report status and continue".
+	// Nudge stops the process tree of a quiet job and resumes the session with
+	// "report status and continue" (ADR-0006, addendum). Like Restart it does
+	// nothing once ctx has ended or when someone else holds the session. An error
+	// may mean the tree is already gone and nothing was started.
 	Nudge(ctx context.Context, j *job.Job) error
 	// Restart kills the process tree and resumes the session from the ledger.
 	Restart(ctx context.Context, j *job.Job) error
@@ -146,6 +153,7 @@ type Supervisor struct {
 	probe  Probe
 	rt     Runtime
 	notify Notifier
+	locks  jobLocks
 }
 
 // New returns a supervisor.
@@ -180,6 +188,11 @@ type Spec struct {
 
 // Submit queues a new job; the next Tick starts it.
 func (s *Supervisor) Submit(ctx context.Context, sp Spec) (*job.Job, error) {
+	unlock, err := s.locks.lock(ctx, sp.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	j, ev, err := s.newJob(ctx, sp)
 	if err != nil {
 		return nil, err
@@ -191,6 +204,11 @@ func (s *Supervisor) Submit(ctx context.Context, sp Spec) (*job.Job, error) {
 // example a job user that may only run inside a cgroup that is not available):
 // the supervisor fails the job with the reason instead of retrying every tick.
 var ErrPermanent = errors.New("permanent start failure")
+
+// ErrNoAccount is wrapped by a Runtime error when no account is free to run the
+// job. If it comes from a call that stops the agent first (Nudge, Restart,
+// Handoff), the agent is gone: the job waits for an account.
+var ErrNoAccount = errors.New("no eligible account")
 
 // ErrExists is returned when submitting an id that is already taken.
 var ErrExists = errors.New("job already exists")
@@ -214,22 +232,25 @@ func (s *Supervisor) newJob(ctx context.Context, sp Spec) (*job.Job, job.Event, 
 // Cancel stops a job and marks it cancelled. A job that is already finished
 // cannot be cancelled (ErrInvalidState).
 func (s *Supervisor) Cancel(ctx context.Context, id, reason string) error {
-	j, err := s.store.Get(ctx, id)
-	if err != nil {
-		return err
+	by := actor(ctx)
+	if by != "" {
+		// A caller that hangs up must not drop its kill, waiting or half done.
+		ctx = context.WithoutCancel(ctx)
 	}
+	return s.locked(ctx, id, func(j *job.Job) error { return s.cancel(ctx, j, by, reason) })
+}
+
+func (s *Supervisor) cancel(ctx context.Context, j *job.Job, by, reason string) error {
+	id := j.ID
 	if !job.CanTransition(j.State, job.Cancelled) || j.State.Terminal() {
 		return fmt.Errorf("%w: job %s is %s, cannot cancel", ErrInvalidState, id, j.State)
 	}
-	by := actor(ctx)
 	if by != "" {
-		// Recorded before the stop: a Tick that sees the process gone while Stop
-		// is still running must know who caused it.
+		// Recorded before the stop: should the daemon die during it, whoever sees
+		// the process gone must know who caused it.
 		if err := s.store.SetStopActor(ctx, id, by); err != nil {
 			return err
 		}
-		// A caller that hangs up must not leave the kill half done.
-		ctx = context.WithoutCancel(ctx)
 	}
 	if j.State.Active() {
 		if err := s.rt.Stop(ctx, j); err != nil {
@@ -279,18 +300,27 @@ func (s *Supervisor) Reconcile(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return interrupted()
 			}
-			killed, err := k.KillLeftover(ctx, j)
+			err := s.locked(ctx, j.ID, func(j *job.Job) error {
+				if j.State.Active() {
+					return nil // started meanwhile: not a leftover
+				}
+				killed, err := k.KillLeftover(ctx, j)
+				if ctx.Err() != nil {
+					return nil
+				}
+				return s.leftover(ctx, j, killed, err)
+			})
 			if ctx.Err() != nil {
 				return interrupted()
 			}
-			errs = append(errs, s.leftover(ctx, j, killed, err))
+			errs = append(errs, err)
 		}
 	}
 
 	// Adopt every job before any restart: a restart picks an account, and by then
 	// each live agent's run copy must be held.
 	type refused struct {
-		j    *job.Job
+		id   string
 		aerr error
 	}
 	var rest []refused
@@ -298,73 +328,88 @@ func (s *Supervisor) Reconcile(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return interrupted()
 		}
-		// Adopt comes before Observe: Observe feeds the account pool ("this job
-		// exited"), which must not run for an agent that is about to be taken over
-		// (the run copy of a job the pool does not know yet would be judged insecure).
-		var aerr error
-		if ad, ok := s.rt.(Adopter); ok {
-			var adopted bool
-			if adopted, aerr = ad.Adopt(ctx, j); adopted {
-				errs = append(errs, s.adopted(ctx, j))
-				continue
+		err := s.locked(ctx, j.ID, func(j *job.Job) error {
+			if !j.State.Active() {
+				return nil
 			}
-		}
+			// Adopt comes before Observe: Observe feeds the account pool ("this job
+			// exited"), which must not run for an agent that is about to be taken over
+			// (the run copy of a job the pool does not know yet would be judged insecure).
+			var aerr error
+			if ad, ok := s.rt.(Adopter); ok {
+				var adopted bool
+				if adopted, aerr = ad.Adopt(ctx, j); adopted {
+					return s.adopted(ctx, j)
+				}
+			}
+			if ctx.Err() != nil {
+				return nil // the refusal may only be the cancellation
+			}
+			if errors.Is(aerr, ErrHeldElsewhere) {
+				return fmt.Errorf("adopt job %s: %w", j.ID, aerr)
+			}
+			rest = append(rest, refused{j.ID, aerr})
+			return nil
+		})
 		if ctx.Err() != nil {
-			return interrupted() // the refusal may only be the cancellation
+			return interrupted()
 		}
-		if errors.Is(aerr, ErrHeldElsewhere) {
-			errs = append(errs, fmt.Errorf("adopt job %s: %w", j.ID, aerr))
-			continue
-		}
-		rest = append(rest, refused{j, aerr})
+		errs = append(errs, err)
 	}
 
 	for _, r := range rest {
 		if ctx.Err() != nil {
 			return interrupted()
 		}
-		j, aerr := r.j, r.aerr
-		// After a refusal, whatever is left of the job is untracked: it must not
-		// count as alive, and the restart (or stop) below kills it. With no
-		// refusal the probe runs first, so that a usage limit the agent hit before
-		// it ended reaches the account pool.
-		if aerr == nil || errors.Is(aerr, ErrTracked) {
-			obs, err := s.probe.Observe(ctx, j)
-			if err != nil {
-				errs = append(errs, err)
-				continue
+		errs = append(errs, s.locked(ctx, r.id, func(j *job.Job) error {
+			if !j.State.Active() {
+				return nil
 			}
-			if obs.ProcessAlive {
-				continue
-			}
-			aerr = nil
-		}
-		reason := "reconcile: process gone after daemon restart"
-		failure := ""
-		if aerr != nil {
-			failure = " (adopt failed: " + aerr.Error() + ")"
-			// Returned so the daemon logs it.
-			errs = append(errs, fmt.Errorf("adopt job %s: %w", j.ID, aerr))
-		}
-		if ctx.Err() != nil {
-			return interrupted()
-		}
-		if j.ReconcileRestarts >= s.cfg.MaxReconcileRestarts {
-			if err := s.rt.Stop(ctx, j); err != nil {
-				errs = append(errs, err)
-				continue
-			}
-			errs = append(errs, s.move(ctx, j, job.Failed,
-				fmt.Sprintf("crash loop: no progress across %d daemon restarts", j.ReconcileRestarts)+failure))
-			continue
-		}
-		errs = append(errs, s.restart(ctx, j, reason+failure, job.EvReconciled))
+			return s.reconcileRefused(ctx, j, r.aerr)
+		}))
 	}
 	if ctx.Err() != nil {
 		return interrupted()
 	}
 	resume()
 	return errors.Join(errs...)
+}
+
+// reconcileRefused handles an active job that was not adopted.
+func (s *Supervisor) reconcileRefused(ctx context.Context, j *job.Job, aerr error) error {
+	// After a refusal, whatever is left of the job is untracked: it must not
+	// count as alive, and the restart (or stop) below kills it. With no
+	// refusal the probe runs first, so that a usage limit the agent hit before
+	// it ended reaches the account pool.
+	if aerr == nil || errors.Is(aerr, ErrTracked) {
+		obs, err := s.probe.Observe(ctx, j)
+		if err != nil {
+			return err
+		}
+		if obs.ProcessAlive {
+			return nil
+		}
+		aerr = nil
+	}
+	reason := "reconcile: process gone after daemon restart"
+	failure := ""
+	var errs []error
+	if aerr != nil {
+		failure = " (adopt failed: " + aerr.Error() + ")"
+		// Returned so the daemon logs it.
+		errs = append(errs, fmt.Errorf("adopt job %s: %w", j.ID, aerr))
+	}
+	if ctx.Err() != nil {
+		return errors.Join(errs...)
+	}
+	if j.ReconcileRestarts >= s.cfg.MaxReconcileRestarts {
+		if err := s.rt.Stop(ctx, j); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		return errors.Join(append(errs, s.move(ctx, j, job.Failed,
+			fmt.Sprintf("crash loop: no progress across %d daemon restarts", j.ReconcileRestarts)+failure))...)
+	}
+	return errors.Join(append(errs, s.restart(ctx, j, reason+failure, job.EvReconciled))...)
 }
 
 // leftover records what KillLeftover did to a job that is not running.
@@ -411,29 +456,48 @@ func (s *Supervisor) Tick(ctx context.Context) error {
 	}
 	var errs []error
 	for _, j := range jobs {
-		switch j.State {
-		case job.Queued:
-			if s.cfg.MaxRunning > 0 && active >= s.cfg.MaxRunning {
-				continue
-			}
-			if err := s.start(ctx, j, "started"); err != nil {
-				errs = append(errs, err)
-				continue
-			}
-			active++
-		case job.SuspendedLimit, job.WaitingReset:
-			errs = append(errs, s.tickWaiting(ctx, j))
-		default:
-			errs = append(errs, s.tickActive(ctx, j))
-		}
+		errs = append(errs, s.tickJob(ctx, j.ID, &active))
 	}
 	return errors.Join(errs...)
+}
+
+// tickJob evaluates one job, read again under its lock: the list it came from may
+// be old by now. A job that a control operation holds is left for the next tick.
+func (s *Supervisor) tickJob(ctx context.Context, id string, active *int) error {
+	unlock, ok := s.locks.tryLock(id)
+	if !ok {
+		return nil
+	}
+	defer unlock()
+	j, err := s.store.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	switch j.State {
+	case job.Queued:
+		if s.cfg.MaxRunning > 0 && *active >= s.cfg.MaxRunning {
+			return nil
+		}
+		if err := s.start(ctx, j, "started"); err != nil {
+			return err
+		}
+		*active++
+	case job.SuspendedLimit, job.WaitingReset:
+		return s.tickWaiting(ctx, j)
+	case job.Running, job.Stalled, job.Overrun:
+		return s.tickActive(ctx, j)
+	}
+	return nil
 }
 
 func (s *Supervisor) tickWaiting(ctx context.Context, j *job.Job) error {
 	now := s.clock.Now()
 	if j.State == job.SuspendedLimit {
-		return s.move(ctx, j, job.WaitingReset, "waiting for limit reset at "+j.ResetAt.Format(time.RFC3339))
+		reason := "waiting for an account"
+		if !j.ResetAt.IsZero() {
+			reason = "waiting for limit reset at " + j.ResetAt.Format(time.RFC3339)
+		}
+		return s.move(ctx, j, job.WaitingReset, reason)
 	}
 	if !j.ResetAt.IsZero() && !now.Before(j.ResetAt.Add(s.cfg.ResetMargin)) {
 		return s.start(ctx, j, "limit reset")
@@ -469,7 +533,12 @@ func (s *Supervisor) tickActive(ctx context.Context, j *job.Job) error {
 			if err := s.rt.Stop(ctx, j); err != nil {
 				return err
 			}
-			return s.move(ctx, j, job.Failed, fmt.Sprintf("agent exited non-zero %d times", j.Restarts+1))
+			reason := fmt.Sprintf("agent exited non-zero %d times", j.Restarts+1)
+			if j.State == job.Stalled {
+				// The supervisor may have stopped it itself (a nudge whose launch failed).
+				reason = fmt.Sprintf("stalled and no agent running after %d restarts", j.Restarts)
+			}
+			return s.move(ctx, j, job.Failed, reason)
 		}
 		return s.restart(ctx, j, "process exited unexpectedly", job.EvRestart)
 	}
@@ -524,18 +593,21 @@ func (s *Supervisor) tickActive(ctx context.Context, j *job.Job) error {
 	if idle < stallAfter || obs.WaitingOnChild {
 		return s.store.Save(ctx, j)
 	}
-	if obs.ToolRunning && obs.Busy && now.Sub(obs.ToolStartedAt) < s.cfg.ToolTimeout {
-		return s.store.Save(ctx, j) // a long build or test, not a hang
+	// A pending tool call is not a hang before tool_timeout, however idle it looks:
+	// it may wait for the network, a timer or a remote build.
+	if obs.ToolRunning && now.Sub(obs.ToolStartedAt) < s.cfg.ToolTimeout {
+		return s.store.Save(ctx, j)
+	}
+	// Work without a pending call (in the background): while the tree is busy, or
+	// not yet known to be idle, wait up to tool_timeout since the last progress.
+	if (obs.Busy || obs.ActivityPending) && idle < s.cfg.ToolTimeout {
+		return s.store.Save(ctx, j)
 	}
 
-	if j.State != job.Stalled {
-		if err := s.rt.Nudge(ctx, j); err != nil {
-			return err
-		}
-		j.Nudges++
-		j.NudgedAt = now
-		return s.move(ctx, j, job.Stalled, fmt.Sprintf("no progress for %s", idle.Round(time.Minute)),
-			job.Event{JobID: j.ID, At: now, Kind: job.EvNudge, Detail: "asked to report status and continue"})
+	// NudgedAt is set from the nudge until the next counted restart: one nudge
+	// per restart cycle, whatever progress the job made in between.
+	if j.NudgedAt.IsZero() {
+		return s.nudge(ctx, j, idle)
 	}
 	if now.Sub(j.NudgedAt) < stallAfter {
 		return s.store.Save(ctx, j)
@@ -547,6 +619,48 @@ func (s *Supervisor) tickActive(ctx context.Context, j *job.Job) error {
 		return s.move(ctx, j, job.Failed, fmt.Sprintf("still stalled after %d restarts", j.Restarts))
 	}
 	return s.restart(ctx, j, "no progress after nudge", job.EvRestart)
+}
+
+// nudge uses the one nudge of the job's restart cycle.
+func (s *Supervisor) nudge(ctx context.Context, j *job.Job, idle time.Duration) error {
+	// Recorded before acting: a daemon that dies during the nudge must not leave
+	// the next one free to nudge again.
+	j.Nudges++
+	j.NudgedAt = s.clock.Now()
+	if err := s.store.Save(ctx, j); err != nil {
+		return err
+	}
+	nerr := s.rt.Nudge(ctx, j)
+	if nerr != nil && (ctx.Err() != nil || errors.Is(nerr, ErrHeldElsewhere)) {
+		// Shutting down, or not our job to touch: the nudge is not used up.
+		j.Nudges--
+		j.NudgedAt = time.Time{}
+		return errors.Join(nerr, s.store.Save(context.WithoutCancel(ctx), j))
+	}
+	if errors.Is(nerr, ErrPermanent) {
+		return errors.Join(nerr, s.move(ctx, j, job.Failed, "refused: "+nerr.Error()))
+	}
+	// Taken after the old process tree is gone: whatever it wrote while it was
+	// stopped is not an answer to the nudge.
+	now := s.clock.Now()
+	j.NudgedAt = now
+	detail := "stopped and resumed the agent, asking it to report status and continue"
+	if errors.Is(nerr, ErrNoAccount) {
+		// The agent is stopped; resuming it after the wait is the nudge's launch.
+		e := job.Event{JobID: j.ID, At: now, Kind: job.EvNudge, Detail: "nudge: stopped the agent, no account free to resume it"}
+		return errors.Join(nerr, s.awaitAccount(ctx, j, e))
+	}
+	if nerr != nil {
+		// The nudge stays used: the next tick restarts a dead agent, and one that
+		// is still alive is restarted after another stall_after.
+		detail = "nudge failed: " + nerr.Error()
+	}
+	e := job.Event{JobID: j.ID, At: now, Kind: job.EvNudge, Detail: detail}
+	if j.State == job.Stalled {
+		return errors.Join(nerr, s.store.Save(ctx, j, e))
+	}
+	reason := fmt.Sprintf("no progress for %s", idle.Round(time.Minute))
+	return errors.Join(nerr, s.move(ctx, j, job.Stalled, reason, e))
 }
 
 // checkContext applies the context guard (ARCHITECTURE §6.4). Soft and hard
@@ -605,6 +719,11 @@ func (s *Supervisor) checkContext(ctx context.Context, j *job.Job, obs Observati
 	}
 
 	if err := s.rt.Handoff(ctx, j); err != nil {
+		if errors.Is(err, ErrNoAccount) {
+			// The old agent is stopped; the handoff is tried again after the wait.
+			e := job.Event{JobID: j.ID, At: now, Kind: job.EvRestart, Detail: "context handoff: stopped the agent, no account free"}
+			return true, errors.Join(err, s.awaitAccount(ctx, j, e))
+		}
 		return false, err
 	}
 	j.LastProgress = now
@@ -650,8 +769,15 @@ func (s *Supervisor) start(ctx context.Context, j *job.Job, reason string) error
 }
 
 func (s *Supervisor) restart(ctx context.Context, j *job.Job, reason, kind string) error {
-	if err := s.rt.Restart(ctx, j); err != nil {
-		return err
+	rerr := s.rt.Restart(ctx, j)
+	if errors.Is(rerr, ErrPermanent) {
+		return errors.Join(rerr, s.move(ctx, j, job.Failed, "refused: "+rerr.Error()))
+	}
+	// Without a free account the agent is already stopped: the restart counts, and
+	// its launch happens when the wait ends.
+	noAccount := errors.Is(rerr, ErrNoAccount)
+	if rerr != nil && !noAccount {
+		return rerr
 	}
 	now := s.clock.Now()
 	var detail string
@@ -660,10 +786,14 @@ func (s *Supervisor) restart(ctx context.Context, j *job.Job, reason, kind strin
 		detail = fmt.Sprintf("reconcile restart %d: %s", j.ReconcileRestarts, reason)
 	} else {
 		j.Restarts++
+		j.NudgedAt = time.Time{} // a new restart cycle may be nudged once
 		detail = fmt.Sprintf("restart %d: %s", j.Restarts, reason)
 	}
-	j.LastProgress = now
 	e := job.Event{JobID: j.ID, At: now, Kind: kind, Detail: detail}
+	if noAccount {
+		return errors.Join(rerr, s.awaitAccount(ctx, j, e))
+	}
+	j.LastProgress = now
 	if j.State == job.Running {
 		if err := s.store.Save(ctx, j, e); err != nil {
 			return err
@@ -671,6 +801,13 @@ func (s *Supervisor) restart(ctx context.Context, j *job.Job, reason, kind strin
 		return s.toParent(ctx, j, e)
 	}
 	return s.move(ctx, j, job.Running, reason, e)
+}
+
+// awaitAccount parks a job whose agent is stopped until an account is free: the
+// waiting states of a usage limit, without a reset time.
+func (s *Supervisor) awaitAccount(ctx context.Context, j *job.Job, e job.Event) error {
+	j.ResetAt, j.ProbedAt = time.Time{}, time.Time{}
+	return s.move(ctx, j, job.SuspendedLimit, "no account free to resume the stopped agent", e)
 }
 
 // move transitions j, saves it with its events and tells the parent.
