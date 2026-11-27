@@ -26,10 +26,14 @@ them running, and enforces rules around them.
 - **Alpine VM image**: a CI job builds the image and boots it in QEMU as a smoke
   test. SSH login works with a key you pass as NoCloud user-data. See
   [image/README.md](image/README.md).
+- **First-boot wizard**, first version: `swapos init` formats a blank data disk and
+  saves an admin user with SSH keys that is set up again at every boot
+  ([first boot](docs/first-boot.md)).
 
 ## What does not exist yet
 
-- A first-boot wizard.
+- The rest of the first-boot wizard: agent account login and joining a private
+  network.
 - A secrets store. [ADR-0002](docs/adr/0002-openbao-for-secrets.md) chose OpenBao;
   it is not integrated yet.
 - Built-in apps such as a git forge, CI runner, metrics, logs or a private network.
