@@ -66,7 +66,7 @@ mkdir -p "$OUT"
 rm -f "$OUT/swapos-alpine.qcow2" "$OUT/swapos-alpine.raw"
 
 # Package choices are explained in image/README.md.
-PACKAGES="openrc openssh tiny-cloud tiny-cloud-nocloud doas busybox-openrc setpriv docker tailscale e2fsprogs util-linux-misc"
+PACKAGES="openrc openssh tiny-cloud tiny-cloud-nocloud doas busybox-openrc setpriv docker tailscale e2fsprogs util-linux-misc blkid"
 
 "$AMVI" \
   --branch "$ALPINE_BRANCH" \
