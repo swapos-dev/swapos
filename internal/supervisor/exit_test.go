@@ -45,14 +45,17 @@ func TestNonZeroExitFailsAfterMaxRestarts(t *testing.T) {
 	}
 }
 
-func TestLimitHitDeadProcessNotCapped(t *testing.T) {
-	e := newEnv(t)
-	e.submit(Spec{ID: "a"})
-	e.probe.obs["a"] = &Observation{ProcessAlive: false, LimitHit: true}
-	for i := 1; i <= e.sup.cfg.MaxRestarts+2; i++ {
+// A limit of an agent that already exited is a limit wait too: it uses no
+// restart, however the process ended.
+func TestLimitHitDeadProcessWaitsWithoutARestart(t *testing.T) {
+	for _, exitedOK := range []bool{false, true} {
+		e := newEnv(t)
+		e.submit(Spec{ID: "a"})
+		e.probe.obs["a"] = &Observation{ProcessAlive: false, ExitedOK: exitedOK, LimitHit: true}
 		e.tick()
-		if e.state("a") != job.Running {
-			t.Fatalf("round %d: state %s", i, e.state("a"))
+		j := e.job("a")
+		if j.State != job.SuspendedLimit || j.Restarts != 0 || e.rt.count("restart") != 0 || e.rt.count("stop") != 1 {
+			t.Fatalf("exitedOK=%v: %s, %d restarts, calls %v", exitedOK, j.State, j.Restarts, e.rt.calls)
 		}
 	}
 }

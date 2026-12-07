@@ -65,6 +65,14 @@ type AccountPicker interface {
 	ConfigDir(account string) string
 }
 
+// LimitViewer is an optional AccountPicker capability: a view of the accounts'
+// usage that does not come from the jobs' transcripts.
+type LimitViewer interface {
+	// LimitContradicted reports that, going by such a view, the account is not at
+	// a usage limit. Without a reading it reports false.
+	LimitContradicted(account string) bool
+}
+
 // StaticAccount is a fixed single-account picker.
 type StaticAccount struct {
 	Name string
@@ -189,6 +197,9 @@ type jobEntry struct {
 	started time.Time
 	done    chan struct{} // closed when proc has exited
 	exitErr error
+	// adopted: the process was started by an earlier daemon; started is when it
+	// was taken over, not when its run began.
+	adopted bool
 }
 
 func (e *jobEntry) running() bool {
@@ -217,6 +228,9 @@ type Runtime struct {
 	fresh map[string]freshSession
 	holds int           // HoldReleases calls not yet resumed
 	held  []heldRelease // releases queued while held
+	// claims holds, per job and account, until when a limit that suspended the
+	// job on that account was said to last (see CanResume). In memory only.
+	claims map[string]map[string]time.Time
 }
 
 // freshSession is a new session that no launch has succeeded with yet.
@@ -263,7 +277,8 @@ func NewRuntime(cfg RuntimeConfig) *Runtime {
 		cfg.KillTimeout = 30 * time.Second
 	}
 	return &Runtime{cfg: cfg, jobs: map[string]*jobEntry{}, sessions: map[string]string{},
-		leases: map[string]*lease{}, fresh: map[string]freshSession{}}
+		leases: map[string]*lease{}, fresh: map[string]freshSession{},
+		claims: map[string]map[string]time.Time{}}
 }
 
 // Start launches a new session (j.Session empty) or resumes j.Session.
@@ -350,7 +365,12 @@ func (r *Runtime) Handoff(ctx context.Context, j *job.Job) error {
 
 // Stop sends SIGTERM to the agent, then kills the cgroup after StopGrace, and
 // removes it. It does nothing when another process holds the job's session.
+// A nil error means nothing of the job runs. It is safe to call when nothing
+// does, also for a job that was never launched.
 func (r *Runtime) Stop(ctx context.Context, j *job.Job) error {
+	if none, err := r.neverRan(ctx, j); err != nil || none {
+		return err
+	}
 	if err := r.prepareKill(ctx, j); err != nil {
 		return err
 	}
@@ -383,10 +403,75 @@ func (r *Runtime) Stop(ctx context.Context, j *job.Job) error {
 	return nil
 }
 
-// CanResume reports whether an eligible account is free now.
+// neverRan handles a Stop of a job this runtime has no record of and that has no
+// cgroup: there is nothing to kill, and no cgroup is created just to find that
+// out (a job whose limits cannot be applied could otherwise not be cancelled).
+// A session held elsewhere is still refused.
+func (r *Runtime) neverRan(ctx context.Context, j *job.Job) (bool, error) {
+	r.mu.Lock()
+	e := r.jobs[j.ID]
+	r.mu.Unlock()
+	if e != nil || r.cfg.Cgroups == nil {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if _, exists, err := r.cfg.Cgroups.Lookup(j.ID); err != nil || exists {
+		return false, err
+	}
+	if err := r.checkSessionFree(j); err != nil {
+		return false, err
+	}
+	r.forceRelease(j.ID)
+	r.mu.Lock()
+	delete(r.fresh, j.ID)
+	r.mu.Unlock()
+	return true, nil
+}
+
+// CanResume reports whether an eligible account is free now. The supervisor asks
+// while a job waits, also before the reset time of its limit. Until that time, an
+// account the job was suspended on counts as free only when the picker has its
+// own view that says so (LimitViewer): a pick alone does not, because a picker
+// without usage readings forgets a limit long before its reset, and the job
+// would run into a real limit again and again until the supervisor fails it.
+// Any other account is free as soon as it is picked.
 func (r *Runtime) CanResume(ctx context.Context, j *job.Job) bool {
-	_, ok := r.cfg.Accounts.Pick(ctx, j)
-	return ok
+	account, ok := r.cfg.Accounts.Pick(ctx, j)
+	if !ok {
+		return false
+	}
+	if !r.claimStands(j, account) {
+		return true
+	}
+	v, ok := r.cfg.Accounts.(LimitViewer)
+	return ok && v.LimitContradicted(account)
+}
+
+// claimStands notes the limit j waits for and reports whether one noted for the
+// account has not reached its reset time yet.
+func (r *Runtime) claimStands(j *job.Job, account string) bool {
+	now := r.cfg.Clock.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id, byAccount := range r.claims {
+		for a, until := range byAccount {
+			if !until.After(now) {
+				delete(byAccount, a)
+			}
+		}
+		if len(byAccount) == 0 {
+			delete(r.claims, id)
+		}
+	}
+	if j.Account != "" && j.ResetAt.After(now) {
+		if r.claims[j.ID] == nil {
+			r.claims[j.ID] = map[string]time.Time{}
+		}
+		r.claims[j.ID][j.Account] = j.ResetAt
+	}
+	return r.claims[j.ID][account].After(now)
 }
 
 // Alive reports whether the job has a running agent process, or had one this
@@ -430,6 +515,17 @@ func (r *Runtime) Exit(j *job.Job) (exited bool, err error) {
 		return false, nil
 	}
 	return true, e.exitErr
+}
+
+// RunStartedAt returns when the job's current run began, or zero when that is
+// not known: no process record, or a process adopted from an earlier daemon.
+func (r *Runtime) RunStartedAt(j *job.Job) time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if e := r.jobs[j.ID]; e != nil && !e.adopted {
+		return e.started
+	}
+	return time.Time{}
 }
 
 // StartedAt returns when the job's last process was started.

@@ -191,3 +191,78 @@ child's end cannot be recorded while its parent's kill is still stopping it.
 when the agent ends, for whatever reason, before the agent is reaped (so the
 pid cannot have been reused) and before the account lease is released. A tool
 that moved to a process group or session of its own survives.
+
+## Addendum (2026-11-27, accepted): an agent job cannot escape supervision
+
+Agent jobs are untrusted and write their own transcript (ADR-0014), so anything
+the supervisor reads from it, a usage limit included, can be made up by the job.
+
+### No process outside the active states
+
+**A job that is not in an active state (`running`, `stalled`, `overrun`) has no
+running process.** Every way out of an active state (limit wait, wait for an
+account, `done`, `failed`, `paused`, `cancelled`) first has the runtime stop the
+process tree and confirm that it is gone. Cancel and Pause do the same for a job
+that is queued, waiting or paused. While that cannot be confirmed (an error, a
+session held by another process, a process that cannot be killed), the job keeps
+its state, a `stop.failed` event is recorded (once until the state changes), the
+timers try again, and a cancel or pause returns the error. This also holds for a
+job that failed to launch too often, whatever its state. Without cgroups the
+guarantee is only as good as the process-group kill described above.
+
+The table of §1 gains `suspended_limit → paused`, `waiting_reset → paused` and
+`stalled → done` (a nudged agent that finishes before the next look at it).
+
+A limit suspends the job whether its agent still runs or has exited, with any
+exit status, and uses no restart. A limit entry or an unanswered tool call from
+before the current run is ignored: until the resumed agent answers, the
+transcript still ends with it. For an adopted agent the start of the run is not
+known, and everything counts.
+
+### Bounded limit resumes
+
+Two counters, separate from the failed launches, both kept in the timeline
+(`limit.count`) and started over only when the job is queued again (retry, wake,
+resume by the user):
+
+- **In a row.** Every limit suspension adds one; only agent output of the current
+  run (the narrowed definition of §3, above) sets it back to zero. After the n-th
+  the resume waits at least: nothing for the first, then 1 minute doubling to 30.
+  This also holds back the early resume when an account looks free, so a limit
+  that the account pool contradicts is slowed at once. At the 8th the job fails.
+- **In total.** The job can forge agent output, so nothing in the transcript
+  resets this one: at 100 limit suspensions the job fails.
+
+A reset time from a transcript is at most 7 days ahead (ADR-0014 §5). A missing
+or past one keeps the probe every `probe_every`; the bounds above still apply.
+
+**Early resume needs a view.** Before the reset time, the account a job was
+suspended on counts as free for that job only when a usage source has a reading
+of the account taken after the limit event and no limit hold stands. The static
+account has no such view, and neither has a pool without a usage source: it
+forgets the hold after a few minutes whether or not the limit is over, and the
+job would hit a real, hours-long limit until it failed. Such a job waits for the
+reset time. Another account is used as soon as it is picked. What a job was
+suspended on is kept in memory; after a daemon restart a few early resumes may be
+spent finding it out again, within the bounds above.
+
+### What `max_runtime` measures
+
+`max_runtime` bounds **active time**: the sum of the time the job has spent in
+active states since it was last queued, read from the state events of the
+timeline (no schema change; a job of an older store is measured from the events
+it already has, and one without any from `started_at`). Time waiting for a limit
+reset or an account, paused or queued does not count. Time during which the
+daemon was down while the job was active does. Retry, wake and a resume by the
+user start it over. It is checked before the transcript is read and before a
+context handoff, so neither an unreadable transcript nor a handoff that keeps
+failing can switch it off. Waiting jobs have no process, so nothing has to fail
+them. `expected_duration` is unchanged: time since the job first ran.
+
+### Smaller changes
+
+A job can be paused while it waits. When a nudge stopped the agent and no account
+was free, the launch after the wait is a nudge, with its prompt. A kill over the
+job socket still runs to its end when the caller hangs up, but waits at most one
+minute for the job to be free.
+
