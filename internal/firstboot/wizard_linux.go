@@ -21,6 +21,8 @@ type wizard struct {
 	out io.Writer
 	// formatted: this run made the data volume.
 	formatted bool
+	// echoOff switches terminal echo off for secrets; nil if the input is no file.
+	echoOff echoOffFunc
 }
 
 // errStop ends the wizard without failing: later steps cannot run.
@@ -38,6 +40,8 @@ func (w *wizard) steps() []step {
 		{"Data volume", w.dataVolumeStep},
 		{"Admin user and SSH keys", w.adminStep},
 		{"Apply to this boot", w.applyStep},
+		{"Agent account login (optional)", w.agentStep},
+		{"Private network (optional)", w.tailnetStep},
 	}
 }
 

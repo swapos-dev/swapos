@@ -31,14 +31,17 @@ says what is built.
 - **Alpine VM image**: a CI job builds the image and boots it in QEMU as a smoke
   test. SSH login works with a key you pass as NoCloud user-data. See
   [image/README.md](image/README.md).
-- **First-boot wizard**, first version: `swapos init` formats a blank data disk and
-  saves an admin user with SSH keys that is set up again at every boot
-  ([first boot](docs/first-boot.md)).
+- **First-boot wizard**: `swapos init` formats a blank data disk, saves an admin user
+  with SSH keys that is set up again at every boot, and can store an existing Claude
+  Code login for an agent account and join a Tailscale or headscale network
+  ([first boot](docs/first-boot.md)). A persistent `accounts.yaml` is missing, so
+  the account pool still needs that file written again after each reboot.
 
 ## What does not exist yet
 
-- The rest of the first-boot wizard: agent account login and joining a private
-  network.
+- A persistent `accounts.yaml`: `/etc` is rebuilt at every boot and the daemon reads
+  the file only from there. Also missing from the wizard: a headscale server and
+  GitHub login.
 - A secrets store. [ADR-0002](docs/adr/0002-openbao-for-secrets.md) chose OpenBao;
   it is not integrated yet.
 - Built-in apps such as a git forge, CI runner, metrics, logs or a private network.
