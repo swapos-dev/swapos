@@ -59,8 +59,11 @@ tiny-cloud creates the user `alpine` and installs the key: `ssh alpine@<vm>`. `d
 is installed for administration.
 
 `/etc`, `/root` and `/home` are **volatile** (ADR-0016): every boot starts from the
-image and applies user-data again, so keep the seed attached. Nothing changed there
-by hand survives a reboot. If the layers cannot be mounted, the console says
+image and applies user-data again. Nothing changed there by hand survives a reboot.
+Keep the seed attached, or run the first-boot wizard (`doas swapos init`,
+[docs/first-boot.md](../docs/first-boot.md)): it saves an admin and its SSH keys on
+the data volume, and the service `swapos-admin` sets them up at every boot, with or
+without a seed (ADR-0017). If the layers cannot be mounted, the console says
 `swapos-overlay: FAILED …`, the directories stay read-only and there is no SSH login.
 
 ## Disk layout
@@ -77,8 +80,18 @@ by hand survives a reboot. If the layers cannot be mounted, the console says
 
 Logs in `/var/log` are volatile in this version. `swaposd` also writes to the
 console, so the serial log of a VM keeps them. Persistent logs are a later task.
-A blank data disk is not formatted automatically yet; label it
-`mkfs.ext4 -L swapos-data <dev>` until the first-boot wizard does it.
+A blank data disk is never formatted automatically: `swapos init` does it after you
+type the device path, and only after reading the whole disk to prove that it is
+blank, which takes long on a large disk
+([docs/first-boot.md](../docs/first-boot.md)).
+
+`swapos-admin` (default runlevel) runs `swapos init apply` after tiny-cloud's main
+stage and before `sshd` and `swaposd`. It reports in `swapos-admin: …` lines on the
+console (on success with the key fingerprints) and never blocks the boot or `sshd`,
+also when the saved configuration is broken. It sets up no admin unless exactly one
+disk carries the label `swapos-data` and that disk is the mounted one. The wizard runs `blkid` (the util-linux package, not busybox's),
+`mkfs.ext4`, `mount`, `adduser`, `chpasswd` and `doas`; the build fails if one is
+missing.
 
 `/etc/claude-code/managed-settings.json` (0644, root, directory 0755) carries the agent
 hooks and `allowManagedHooksOnly`, `/etc/swapos/swaposd.yaml` sets
@@ -183,6 +196,21 @@ TCG with longer timeouts), serial to a log file, and checks:
 - ACPI power-down through the QEMU monitor: QEMU exits by itself within
   `SMOKE_POWEROFF_TIMEOUT` (90 s with KVM), `swaposd` logs `"msg":"stopped"` and the
   data volume was unmounted cleanly.
+
+With `SMOKE_PERSIST=1` (set by the Alpine workflow) a second scenario follows, with
+two more boots of a fresh overlay:
+
+1. with the seed and one blank 1 GiB disk, no data volume: over SSH, as the
+   user-data user, `doas swapos init` gets its answers on standard input, reads the
+   whole disk, formats it and saves an admin with a second throw-away key. Only that disk may be
+   offered (not the root disk or the seed), the files must be private to root, a
+   second run must keep everything, and the volume must be unmounted cleanly at
+   power-off;
+2. the same disks **without the seed**: the admin logs in with the saved key and can
+   use `doas`, the volume is mounted from the formatted disk and `swaposd` serves;
+   the first boot's key is refused for the admin, and so is password login.
+
+Its serial logs are `<SMOKE_LOG>.init1` and `.init2`.
 
 It needs `genisoimage` (or `xorriso`), `ssh`, `socat` and `dumpe2fs` besides QEMU. It
 kills a VM that is still running on exit. It does **not** cover yet: job start/kill

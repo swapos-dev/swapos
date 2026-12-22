@@ -21,7 +21,7 @@ depend() {
 	before dmesg mdev hwdrivers modules fsck root localmount mtab sysctl
 	before hostname bootmisc networking
 	before tiny-cloud-boot tiny-cloud-early tiny-cloud-main tiny-cloud-final
-	before swapos-hostkeys sshd swaposd
+	before swapos-hostkeys swapos-admin sshd swaposd
 }
 
 say() {

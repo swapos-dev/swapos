@@ -14,7 +14,22 @@ install -m 0755 "$SRC/files/swaposd-run" /usr/libexec/swaposd-run
 install -m 0755 "$SRC/files/swapos-bootinfo.initd" /etc/init.d/swapos-bootinfo
 install -m 0755 "$SRC/files/swapos-hostkeys.initd" /etc/init.d/swapos-hostkeys
 install -m 0755 "$SRC/files/swapos-jobprobe.initd" /etc/init.d/swapos-jobprobe
+install -m 0755 "$SRC/files/swapos-admin.initd" /etc/init.d/swapos-admin
 mkdir -p /var/lib/swapos
+
+# --- First-boot wizard (ADR-0017) ---------------------------------------------
+# "swapos init" runs these tools by absolute path. Fail the build, not the boot,
+# if one is missing. blkid must be util-linux's: busybox's cannot probe a device.
+for tool in /sbin/blkid /sbin/mkfs.ext4 /bin/mount /usr/sbin/adduser \
+  /usr/sbin/chpasswd /usr/bin/doas; do
+  [ -x "$tool" ] || { echo "configure.sh: missing $tool" >&2; exit 1; }
+done
+/sbin/blkid -V 2>&1 | grep -q util-linux || {
+  echo "configure.sh: /sbin/blkid is not the util-linux one" >&2
+  exit 1
+}
+# doas reads /etc/doas.d; apply puts the admin's rule there.
+[ -d /etc/doas.d ] || { echo "configure.sh: missing /etc/doas.d" >&2; exit 1; }
 
 # --- Volatile /etc, /root and /home (ADR-0016) ------------------------------
 # Mounted in the sysinit runlevel, before anything writes there. The directories
@@ -106,6 +121,7 @@ rc-update add networking boot
 # Applies /etc/sysctl.d; swaposd needs it (job isolation sysctls). Usually already on.
 rc-update add sysctl boot 2> /dev/null || true
 rc-update add swapos-hostkeys default
+rc-update add swapos-admin default
 rc-update add sshd default
 rc-update add docker default
 rc-update add tailscale default

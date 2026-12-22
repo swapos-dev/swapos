@@ -5,11 +5,15 @@
 #
 # Usage: image/smoke/smoke.sh <image.qcow2>
 # Env:   SMOKE_TIMEOUT           seconds to wait for swaposd (180; 600 without KVM)
-#        SMOKE_SSH_TIMEOUT       then seconds to wait for an SSH login (120; 600)
+#        SMOKE_SSH_TIMEOUT       then seconds to wait for an SSH login (120; 600);
+#                                "swapos init" gets this plus 300
 #        SMOKE_POWEROFF_TIMEOUT  seconds for the ACPI power-down (90; 300)
 #        SMOKE_LOG               serial log path (default out/smoke-serial.log)
 #        SMOKE_MEM               guest RAM in MiB (default 1024)
 #        SMOKE_SSH_USER          user that tiny-cloud creates (default alpine)
+#        SMOKE_PERSIST           1: also run the "swapos init" scenario (two more
+#                                boots), for images that ship the wizard. Its
+#                                serial logs are <SMOKE_LOG>.init1 and .init2.
 # Needs: qemu-system-x86_64, qemu-img, mkfs.ext4, dumpe2fs, genisoimage (or
 #        xorriso), ssh, ssh-keygen, socat.
 # Exit:  0 pass, 1 assertion failed, 2 timeout / usage error.
@@ -354,6 +358,210 @@ else
       *) echo "smoke: ok - data volume was unmounted cleanly" ;;
     esac
   fi
+fi
+
+# --- Scenario 2: "swapos init" and what survives a reboot (ADR-0017) --------
+# Boot 1 has the seed and one blank disk, no data volume: over SSH, as the
+# user-data user, the wizard formats the disk and saves an admin with a second
+# throw-away key. Boot 2 uses the same disks without the seed: the admin must be
+# back, from the data volume alone.
+ADMIN_USER=smokeadmin
+PLOG=""
+
+p_ok() { echo "smoke: ok - init: $*"; }
+p_fail() { echo "smoke: FAIL - init: $*" >&2; fail=1; }
+
+p_start_vm() { # extra qemu arguments
+  : > "$PLOG"
+  rm -f "$MON"
+  qemu-system-x86_64 \
+    "${ACCEL[@]}" -m "$MEM" -smp 2 \
+    -display none -serial "file:$PLOG" \
+    -monitor "unix:$MON,server,nowait" \
+    -drive "file=$WORK/init-root.qcow2,if=virtio,format=qcow2" \
+    -drive "file=$WORK/blank.raw,if=virtio,format=raw" \
+    "$@" \
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22" \
+    -device virtio-net-pci,netdev=n0 \
+    -no-reboot &
+  QPID=$!
+}
+
+# p_ssh <key> <user> <command...>; the caller gives stdin.
+p_ssh() {
+  local key="$1" user="$2"
+  shift 2
+  timeout 60 "${SSH_BASE[@]}" -i "$key" -o IdentitiesOnly=yes "$user@127.0.0.1" "$@"
+}
+
+p_wait_ssh() { # key user
+  local deadline=$((SECONDS + TIMEOUT + SSH_TIMEOUT)) who
+  while [ "$SECONDS" -lt "$deadline" ] && kill -0 "$QPID" 2>/dev/null; do
+    who="$(p_ssh "$1" "$2" id -un 2>"$WORK/ssh.err" </dev/null || true)"
+    [ "$who" = "$2" ] && return 0
+    sleep 3
+  done
+  p_fail "no SSH login as '$2'"
+  tail -n 5 "$WORK/ssh.err" >&2 2>/dev/null || true
+  echo "----- serial log (tail) -----" >&2
+  tail -n 80 "$PLOG" >&2 || true
+  return 1
+}
+
+# The login must be refused by sshd; a connection problem is not a pass.
+p_refused() { # what ssh-arguments...
+  local what="$1" out
+  shift
+  out="$(timeout 60 "${SSH_BASE[@]}" "$@" true 2>&1 </dev/null || true)"
+  if printf '%s\n' "$out" | grep -q 'Permission denied (publickey)\.'; then
+    p_ok "$what is refused"
+  else
+    p_fail "$what: expected 'Permission denied (publickey).', got: ${out:-<nothing>}"
+  fi
+}
+
+p_power_off() {
+  if ! printf 'system_powerdown\n' | socat -t 2 - "UNIX-CONNECT:$MON" >/dev/null; then
+    p_fail "cannot reach the QEMU monitor"
+    return 1
+  fi
+  local deadline=$((SECONDS + POWEROFF_TIMEOUT)) qrc=0 features
+  while [ "$SECONDS" -lt "$deadline" ] && kill -0 "$QPID" 2>/dev/null; do
+    sleep 1
+  done
+  if kill -0 "$QPID" 2>/dev/null; then
+    p_fail "qemu still running ${POWEROFF_TIMEOUT}s after system_powerdown"
+    tail -n 60 "$PLOG" >&2 || true
+    return 1
+  fi
+  wait "$QPID" || qrc=$?
+  QPID=""
+  [ "$qrc" -eq 0 ] || { p_fail "qemu exited with status $qrc"; return 1; }
+  features="$(dumpe2fs -h "$WORK/blank.raw" 2>/dev/null | grep '^Filesystem features:' || true)"
+  case "$features" in
+    "") p_fail "no ext4 file system on the formatted disk"; return 1 ;;
+    *needs_recovery*) p_fail "data volume was not unmounted cleanly"; return 1 ;;
+    *) p_ok "power-down; the data volume was unmounted cleanly" ;;
+  esac
+}
+
+persist_scenario() {
+  echo "smoke: scenario 2: swapos init, then a boot without the seed"
+  qemu-img create -q -f qcow2 -F qcow2 -b "$IMG_ABS" "$WORK/init-root.qcow2"
+  # All zeros, and at least the 1 GiB the wizard asks for. It is the second disk.
+  truncate -s 1G "$WORK/blank.raw"
+  ssh-keygen -q -t ed25519 -N "" -C swapos-smoke-admin -f "$WORK/id_admin"
+  local seed_key="$WORK/id_ed25519" admin_key="$WORK/id_admin" out rc got
+
+  # --- boot 1: seed and blank disk ---
+  PLOG="$LOG.init1"
+  p_start_vm -drive "file=$WORK/seed.iso,if=virtio,format=raw,readonly=on"
+  p_wait_ssh "$seed_key" "$SSH_USER" || return 1
+  p_ok "SSH login as '$SSH_USER' without a data volume"
+
+  # The wizard reads the whole 1 GiB disk before formatting it. That takes seconds
+  # with KVM and much longer without, so the limit grows with SSH_TIMEOUT (420
+  # with KVM, 900 without).
+  rc=0
+  out="$(printf '/dev/vdb\n%s\n%s\n\n' "$ADMIN_USER" "$(cat "$admin_key.pub")" |
+    timeout $((SSH_TIMEOUT + 300)) "${SSH_BASE[@]}" -i "$seed_key" -o IdentitiesOnly=yes "$SSH_USER@127.0.0.1" \
+      doas -n /usr/bin/swapos init 2>&1)" || rc=$?
+  echo "----- swapos init -----"
+  printf '%s\n' "$out"
+  echo "-----------------------"
+  if [ "$rc" -ne 0 ]; then
+    p_fail "swapos init exited with status $rc"
+    return 1
+  fi
+  p_ok "swapos init succeeded with piped answers"
+  got="$(printf '%s\n' "$out" | grep -c 'blank disk:' || true)"
+  if [ "$got" = 1 ] && printf '%s\n' "$out" | grep -q 'blank disk:  /dev/vdb, 1\.0 GiB'; then
+    p_ok "only the blank disk was offered"
+  else
+    p_fail "want exactly /dev/vdb as a blank disk"
+  fi
+  if printf '%s\n' "$out" | grep -q 'all 1073741824 bytes read: the disk is blank'; then
+    p_ok "the whole disk was read before it was formatted"
+  else
+    p_fail "no line saying that all of /dev/vdb was read"
+  fi
+  # The disk of / and the seed.
+  for dev in /dev/vda /dev/vdc; do
+    if printf '%s\n' "$out" | grep -q "not offered: $dev "; then
+      p_ok "$dev was not offered"
+    else
+      p_fail "no 'not offered' line for $dev"
+    fi
+  done
+
+  got="$(p_ssh "$seed_key" "$SSH_USER" doas -n /sbin/blkid -p -s LABEL -o value /dev/vdb 2>/dev/null </dev/null || true)"
+  if [ "$got" = swapos-data ]; then p_ok "/dev/vdb is labelled swapos-data"; else p_fail "label is '$got'"; fi
+  got="$(p_ssh "$seed_key" "$SSH_USER" "doas -n stat -c '%a %u:%g' /var/lib/swapos /var/lib/swapos/config /var/lib/swapos/config/admin.json" 2>/dev/null </dev/null | tr '\n' ',' || true)"
+  if [ "$got" = "700 0:0,700 0:0,600 0:0," ]; then
+    p_ok "data volume, config directory and admin.json are private to root"
+  else
+    p_fail "modes are '$got', want '700 0:0,700 0:0,600 0:0,'"
+  fi
+
+  # Running it again changes nothing.
+  rc=0
+  out="$(printf '\n' | timeout 120 "${SSH_BASE[@]}" -i "$seed_key" -o IdentitiesOnly=yes \
+    "$SSH_USER@127.0.0.1" doas -n /usr/bin/swapos init 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q 'Already mounted: /dev/vdb' &&
+    printf '%s\n' "$out" | grep -q "Configured: admin \"$ADMIN_USER\""; then
+    p_ok "a second run reports what is configured and keeps it"
+  else
+    p_fail "second run (status $rc): $out"
+  fi
+  if [ "$(p_ssh "$admin_key" "$ADMIN_USER" id -un 2>/dev/null </dev/null || true)" = "$ADMIN_USER" ]; then
+    p_ok "the new admin can log in right away"
+  else
+    p_fail "the new admin cannot log in on the first boot"
+  fi
+  p_power_off || return 1
+
+  # --- boot 2: the same disks, no seed ---
+  PLOG="$LOG.init2"
+  p_start_vm
+  p_wait_ssh "$admin_key" "$ADMIN_USER" || return 1
+  p_ok "after a reboot without the seed, '$ADMIN_USER' logs in with the saved key"
+  local fp
+  fp="$(ssh-keygen -l -f "$admin_key.pub" | awk '{ print $2 }')"
+  if grep -a -q -F "swapos-admin: ok user=$ADMIN_USER keys=$fp" "$PLOG"; then
+    p_ok "the boot service set up the admin and printed the key fingerprint"
+  else
+    p_fail "no 'swapos-admin: ok user=$ADMIN_USER keys=$fp' on the console"
+    grep -a 'swapos-admin' "$PLOG" >&2 || true
+  fi
+  got="$(p_ssh "$admin_key" "$ADMIN_USER" doas -n id -u 2>/dev/null </dev/null || true)"
+  if [ "$got" = 0 ]; then p_ok "the admin can use doas"; else p_fail "doas does not work (got '$got')"; fi
+  got="$(p_ssh "$admin_key" "$ADMIN_USER" "stat -c %a /home/$ADMIN_USER /home/$ADMIN_USER/.ssh /home/$ADMIN_USER/.ssh/authorized_keys" 2>/dev/null </dev/null | tr '\n' ' ' || true)"
+  if [ "$got" = "700 700 600 " ]; then p_ok "home and key file modes"; else p_fail "modes are '$got', want '700 700 600 '"; fi
+  got="$(p_ssh "$admin_key" "$ADMIN_USER" "awk '\$2 == \"/var/lib/swapos\" { print \$1 }' /proc/mounts" 2>/dev/null </dev/null || true)"
+  if [ "$got" = /dev/vdb ]; then p_ok "the formatted disk is mounted at boot"; else p_fail "data volume source is '$got'"; fi
+  for _ in $(seq 1 30); do
+    grep -a -q '"msg":"serving"' "$PLOG" && break
+    sleep 2
+  done
+  if grep -a -q '"msg":"serving"' "$PLOG"; then
+    p_ok "swaposd is serving on the new data volume"
+  else
+    p_fail "swaposd did not log 'serving' after the reboot"
+  fi
+  # The same command line just worked with the admin's key, so these are refusals.
+  p_refused "the first boot's key for '$ADMIN_USER'" -i "$seed_key" -o IdentitiesOnly=yes "$ADMIN_USER@127.0.0.1"
+  p_refused "a password login as '$ADMIN_USER'" -o PubkeyAuthentication=no \
+    -o PreferredAuthentications=password,keyboard-interactive "$ADMIN_USER@127.0.0.1"
+  p_power_off || return 1
+}
+
+if [ "${SMOKE_PERSIST:-0}" = 1 ]; then
+  if [ -n "$QPID" ] && kill -0 "$QPID" 2>/dev/null; then
+    kill -9 "$QPID" 2>/dev/null || true
+    wait "$QPID" 2>/dev/null || true
+    QPID=""
+  fi
+  persist_scenario || fail=1
 fi
 
 # TODO(job API): start a job, kill it, assert state via the swaposd API.

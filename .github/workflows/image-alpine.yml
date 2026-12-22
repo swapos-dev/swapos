@@ -28,7 +28,7 @@ concurrency:
 jobs:
   image:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -55,6 +55,9 @@ jobs:
           sudo bash image/alpine/build.sh bin/swaposd
           sudo chown -R "$(id -u):$(id -g)" out
       - name: Smoke test
+        # SMOKE_PERSIST adds the "swapos init" and reboot scenario.
+        env:
+          SMOKE_PERSIST: "1"
         run: bash image/smoke/smoke.sh out/swapos-alpine.qcow2
       # Artifacts count against a small storage quota, so a full quota must not
       # fail a build that passed, and the image (hundreds of MB) is kept only
@@ -65,7 +68,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: swapos-alpine-serial-log
-          path: out/smoke-serial.log
+          path: out/smoke-serial.log*
           if-no-files-found: ignore
           retention-days: 3
       - name: Upload image

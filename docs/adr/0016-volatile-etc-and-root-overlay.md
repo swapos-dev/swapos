@@ -77,8 +77,10 @@ creates is the administrator and uses `doas`; jobs run with `no_new_privs`
   or external homes.
 - Writes use RAM, bounded by the two caps. The files of `/etc` and `/root` share one
   of them, so filling it from `/root` also stops writes to `/etc`.
-- Persistent admin settings are a later task (the first-boot wizard). They should be
-  explicit settings applied onto the fresh `/etc`, not a saved copy of it.
+- Persistent admin settings come from the first-boot wizard: explicit settings
+  applied onto the fresh `/etc`, not a saved copy of it
+  ([ADR-0017](0017-first-boot-configuration.md)). With a saved admin the seed is
+  no longer needed to log in.
 
 ## Alternatives
 
