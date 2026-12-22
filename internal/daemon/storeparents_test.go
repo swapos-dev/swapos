@@ -71,6 +71,15 @@ func TestCheckStoreParents(t *testing.T) {
 	if err := checkStoreParents(store, fakeUID, fakeGID); err != nil {
 		t.Errorf("sticky parent: %v", err)
 	}
+	// ... unless the store itself is job-owned: its owner may rename it even there
+	// (SWAPOS-83 L5)
+	if err := checkStoreParents(store, me, fakeGID); err == nil || !strings.Contains(err.Error(), "sticky") {
+		t.Errorf("job-owned store in a sticky world-writable directory: %v", err)
+	}
+	chmod(parent, 0o755|os.ModeSticky) // sticky but not world-writable: the first check is not the one to fire
+	if err := checkStickyParent(store, me); err != nil {
+		t.Errorf("sticky, not world-writable parent: %v", err)
+	}
 	chmod(parent, 0o755)
 
 	// a symlink in the way is checked through its target

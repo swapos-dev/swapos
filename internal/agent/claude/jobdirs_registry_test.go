@@ -80,6 +80,77 @@ func TestJobDirsRecordTheHomeInTheRegistry(t *testing.T) {
 	}
 }
 
+// SWAPOS-83 L3: a root written with a trailing slash still gives a clean HOME, so
+// the policy hook (which accepts only clean paths) does not drop the record.
+func TestJobDirsHomeIsCleanWhateverTheRoot(t *testing.T) {
+	d := newDirs(t)
+	d.HomeRoot += "/"
+	d.StateRoot += "//"
+	d.Registry = filepath.Join(t.TempDir(), "job-home")
+	if err := os.Mkdir(d.Registry, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	home, state, err := d.Ensure("job-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if home != filepath.Clean(home) || state != filepath.Clean(state) {
+		t.Fatalf("paths not clean: %q %q", home, state)
+	}
+	b, err := os.ReadFile(filepath.Join(d.Registry, "job-1"))
+	if err != nil || strings.TrimSpace(string(b)) != filepath.Clean(strings.TrimSpace(string(b))) {
+		t.Fatalf("record %q is not clean: %v", b, err)
+	}
+}
+
+// SWAPOS-83 L6: Sweep removes the temp files a cut-short register left behind, only
+// regular files, and not while the job is kept.
+func TestSweepRemovesStaleRegistryTempFiles(t *testing.T) {
+	d := newDirs(t)
+	d.Registry = filepath.Join(t.TempDir(), "job-home")
+	if err := os.Mkdir(d.Registry, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(d.Registry, name), []byte("/x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".tmp-job-stale")
+	write(".tmp-job-kept")
+	write(".tmp-")            // no id
+	write(".other-job-stale") // not ours
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(d.Registry, ".tmp-job-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(d.Registry, ".tmp-job-dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Sweep(func(id string) bool { return id == "job-kept" }); err != nil {
+		t.Fatal(err)
+	}
+	gone := func(name string) bool {
+		_, err := os.Lstat(filepath.Join(d.Registry, name))
+		return os.IsNotExist(err)
+	}
+	if !gone(".tmp-job-stale") {
+		t.Error("a stale temp file was kept")
+	}
+	for _, n := range []string{".tmp-job-kept", ".tmp-", ".other-job-stale", ".tmp-job-link", ".tmp-job-dir"} {
+		if gone(n) {
+			t.Errorf("%s was removed", n)
+		}
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "keep" {
+		t.Errorf("the link was followed: %q", b)
+	}
+}
+
 func TestJobDirsWithoutRegistryWriteNothing(t *testing.T) {
 	d := newDirs(t)
 	if _, _, err := d.Ensure("job-1"); err != nil {

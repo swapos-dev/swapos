@@ -261,6 +261,13 @@ func (c *Config) resolve() error {
 	if c.JobHomeRegistry == "" {
 		c.JobHomeRegistry = policy.JobHomeDir
 	}
+	// A trailing slash or a "." must not change the HOME recorded for the policy
+	// hook (it accepts only a clean path, SWAPOS-83 L3).
+	for _, p := range []*string{&c.JobHomeRoot, &c.JobStateDir, &c.JobHomeRegistry} {
+		if *p != "" {
+			*p = filepath.Clean(*p)
+		}
+	}
 	return nil
 }
 

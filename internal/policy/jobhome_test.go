@@ -5,6 +5,7 @@ package policy
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -95,6 +96,38 @@ func TestJobHomeIgnoresTheJobsEnvironment(t *testing.T) {
 	}
 	if expands(t, "/somewhere/else/.ssh/k") {
 		t.Error("the environment's job id was followed")
+	}
+}
+
+// SWAPOS-83 L3: a job id from the cgroup but no record is logged, once; the
+// fallback stays as documented.
+func TestMissingJobHomeRecordIsReportedOnce(t *testing.T) {
+	e := newJobHomeEnv(t)
+	var got []string
+	oldWarn := warnNoJobHome
+	warnNoJobHome = func(id string) { got = append(got, id) }
+	noRecordOnce = sync.Once{}
+	t.Cleanup(func() { warnNoJobHome = oldWarn; noRecordOnce = sync.Once{} })
+
+	expands(t, "/x") // a record exists: silent
+	if len(got) != 0 {
+		t.Fatalf("reported with a record: %v", got)
+	}
+	e.setCgroup(t, "0::/swapos/job-none\n")
+	if !expands(t, "/home/swapos-job/.ssh/k") { // the passwd home, as documented
+		t.Error("no fallback to the passwd home")
+	}
+	expands(t, "/x")
+	if len(got) != 1 || got[0] != "job-none" {
+		t.Fatalf("reports = %v, want one for job-none", got)
+	}
+	// not a job's cgroup at all: nothing to report
+	noRecordOnce = sync.Once{}
+	got = nil
+	e.setCgroup(t, "0::/\n")
+	expands(t, "/x")
+	if len(got) != 0 {
+		t.Fatalf("reported without a job id: %v", got)
 	}
 }
 

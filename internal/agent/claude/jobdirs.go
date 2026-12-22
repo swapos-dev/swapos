@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 )
 
@@ -43,11 +45,13 @@ func (d *JobDirs) Ensure(jobID string) (home, state string, err error) {
 	if err := d.ensureIn(d.StateRoot, jobID); err != nil {
 		return "", "", fmt.Errorf("claude: job state dir: %w", err)
 	}
-	home = d.HomeRoot + "/" + jobID
+	// Clean paths: a trailing slash in a root must not make the recorded HOME one the
+	// policy hook refuses.
+	home = filepath.Join(d.HomeRoot, jobID)
 	if err := d.register(jobID, home); err != nil {
 		return "", "", fmt.Errorf("claude: record the job home: %w", err)
 	}
-	return home, d.StateRoot + "/" + jobID, nil
+	return home, filepath.Join(d.StateRoot, jobID), nil
 }
 
 const registryTmpPrefix = ".tmp-"
@@ -240,5 +244,48 @@ func (d *JobDirs) Sweep(keep func(jobID string) bool, hooks ...SweepHooks) ([]st
 		}
 		removed = append(removed, id)
 	}
+	if err := d.sweepRegistryTmp(keep); err != nil {
+		errs = append(errs, err)
+	}
 	return removed, errors.Join(errs...)
+}
+
+// sweepRegistryTmp removes the temp files a register that was cut short left in the
+// registry (.tmp-<job-id>) for jobs that are not kept. Only regular files are
+// removed: a link or a directory by that name is not ours and is left alone.
+func (d *JobDirs) sweepRegistryTmp(keep func(jobID string) bool) error {
+	if d.Registry == "" {
+		return nil
+	}
+	root, err := os.OpenRoot(d.Registry)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	dir, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	ents, err := dir.ReadDir(-1)
+	dir.Close()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, e := range ents {
+		id, ok := strings.CutPrefix(e.Name(), registryTmpPrefix)
+		if !ok || checkID("job id", id) != nil || keep(id) {
+			continue
+		}
+		if fi, err := root.Lstat(e.Name()); err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		if err := root.Remove(e.Name()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }

@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"go.yaml.in/yaml/v3"
 
@@ -498,6 +499,15 @@ func jobIDFromCgroup() string {
 	return ""
 }
 
+// noRecordOnce and warnNoJobHome report, once per process, that a job's HOME has no
+// trusted record; warnNoJobHome is a variable for tests.
+var (
+	noRecordOnce  sync.Once
+	warnNoJobHome = func(id string) {
+		fmt.Fprintf(os.Stderr, "swapos: no trusted job-home record for job %s: \"~\" in policy rules is the passwd home\n", id)
+	}
+)
+
 // homeDir is the home directory `~` in path patterns stands for. In job mode it
 // is the job's HOME as the daemon recorded it (registeredJobHome), else the passwd
 // home of the euid: $HOME is job-controlled (a project settings `env` key can set
@@ -510,6 +520,11 @@ func homeDir() string {
 		// environment, which the job controls.
 		if h, ok := registeredJobHome(); ok {
 			return h
+		}
+		if id := jobIDFromCgroup(); id != "" {
+			// A job's cgroup but no trusted record of its HOME: a misconfigured
+			// registry (SWAPOS-83 L3). Fall back as documented, but say so once.
+			noRecordOnce.Do(func() { warnNoJobHome(id) })
 		}
 		h, err := lookupHome(geteuid())
 		if err != nil {
