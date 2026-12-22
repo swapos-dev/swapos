@@ -66,18 +66,23 @@ func TestCheckStoreParents(t *testing.T) {
 	if err := checkStoreParents(missing, fakeUID, fakeGID); err != nil {
 		t.Errorf("closed ancestors: %v", err)
 	}
-	// a sticky directory (like /tmp) does not count
-	chmod(parent, 0o777|os.ModeSticky)
+	// a sticky directory (like /tmp) higher up does not count
+	chmod(base, 0o777|os.ModeSticky)
 	if err := checkStoreParents(store, fakeUID, fakeGID); err != nil {
-		t.Errorf("sticky parent: %v", err)
+		t.Errorf("sticky ancestor: %v", err)
 	}
-	// ... unless the store itself is job-owned: its owner may rename it even there
-	// (SWAPOS-83 L5)
-	if err := checkStoreParents(store, me, fakeGID); err == nil || !strings.Contains(err.Error(), "sticky") {
-		t.Errorf("job-owned store in a sticky world-writable directory: %v", err)
+	chmod(base, 0o755)
+	// ... but the store's own parent may not be sticky and world-writable: the store
+	// is handed to the job user, whose owner may rename it even there (SWAPOS-83 L5,
+	// N5), whether the store exists yet or not
+	chmod(parent, 0o777|os.ModeSticky)
+	for _, s := range []string{store, filepath.Join(parent, "not-yet")} {
+		if err := checkStoreParents(s, fakeUID, fakeGID); err == nil || !strings.Contains(err.Error(), "sticky") {
+			t.Errorf("%s in a sticky world-writable directory: %v", s, err)
+		}
 	}
-	chmod(parent, 0o755|os.ModeSticky) // sticky but not world-writable: the first check is not the one to fire
-	if err := checkStickyParent(store, me); err != nil {
+	chmod(parent, 0o755|os.ModeSticky) // sticky but not world-writable: nothing to refuse
+	if err := checkStickyParent(store); err != nil {
 		t.Errorf("sticky, not world-writable parent: %v", err)
 	}
 	chmod(parent, 0o755)

@@ -188,9 +188,9 @@ open through `os.Root` still follows links that stay inside the root), with `O_N
 checked on the open descriptor; the same rule covers the run copy, the session store links and the
 small git files read from a job workdir (size capped). The daemon refuses to start when a parent
 directory of `session_store` is writable by the job user or by group or others (sticky
-directories excepted), because the job could then replace the store. A job-owned store whose
-parent is sticky and world-writable (like `/tmp`) is refused too: the owner of an entry may
-rename it there. The registry's `.tmp-<job-id>` files are removed by the job-directory sweep when
+directories excepted), because the job could then replace the store. A store whose
+parent is sticky and world-writable (like `/tmp`) is refused too, also before the store exists:
+it is handed to the job user, and the owner of an entry may rename it there. The registry's `.tmp-<job-id>` files are removed by the job-directory sweep when
 their job is gone. The transcript probe is
 bounded: at most 1024 pending tool-use ids per job and 128 bytes per id (beyond that it keeps a
 bounded set, logs once that the probe is degraded and the job carries on), and each tick reads at
@@ -200,7 +200,8 @@ saved offset on the next tick. Sub-agent files are matched to their `Task` tool 
 with many agent files does not hide the one that matters. At most 256 agent files are followed:
 those of a pending `Task` call first, then the most recently written ones. A file whose `Task`
 call is answered, or that did not change for 6 ticks (unless it ended on a usage limit), is let go
-and followed again only when it is written, so a long job that starts hundreds of sub-agents, or a
+(its offset and progress are kept) and followed again only when it is written, at most 4 files
+count as the agents of one `Task` call, the state of files that are deleted is forgotten, so a long job that starts hundreds of sub-agents, or a
 job that pre-fills the directory, does not use up the slots. A backlog left after the tick budget
 and bytes skipped by the read window also mark the probe degraded (logged once). `job logs` returns at most the last 4 MiB. `job_user` needs the
 account pool: a static
