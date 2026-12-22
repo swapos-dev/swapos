@@ -58,6 +58,30 @@ func restrictedNote(k PublicKey) string {
 
 // bootApply is "swapos init apply". Its lines go to the console.
 func (s *system) bootApply(ctx context.Context, out io.Writer) int {
+	rc := s.bootApplyAdmin(ctx, out)
+	// The saved account policy is installed whatever happened to the admin, and
+	// a failure here does not undo it.
+	if s.bootApplyPolicy(ctx, out) != 0 {
+		rc = 1
+	}
+	return rc
+}
+
+func (s *system) bootApplyPolicy(ctx context.Context, out io.Writer) int {
+	res, n, err := s.installSavedPolicy(ctx)
+	switch {
+	case err != nil:
+		fmt.Fprintf(out, "swapos-admin: FAILED: %q\n", err.Error())
+		return 1
+	case res == policyInstalled:
+		fmt.Fprintf(out, "swapos-admin: account policy installed from the data volume (accounts: %d)\n", n)
+	case res == policyKept:
+		fmt.Fprintf(out, "swapos-admin: the saved account policy was not installed: %s was provided at boot and is used\n", s.accountsFile)
+	}
+	return 0
+}
+
+func (s *system) bootApplyAdmin(ctx context.Context, out io.Writer) int {
 	res, err := s.apply(ctx)
 	switch {
 	case errors.Is(err, errNoDataVolume):

@@ -210,6 +210,11 @@ two more boots of a fresh overlay:
    use `doas`, the volume is mounted from the formatted disk and `swaposd` serves;
    the first boot's key is refused for the admin, and so is password login.
 
+With `SMOKE_PERSIST_ACCOUNTS=1` as well, boot 1 leaves a saved
+`config/accounts.yaml` and a placeholder login (no real token) on the data volume,
+and boot 2 checks that `swapos init apply` installed the policy (root-owned 0644)
+and that `swaposd` logged `account pool enabled`. It is off by default.
+
 Its serial logs are `<SMOKE_LOG>.init1` and `.init2`.
 
 It needs `genisoimage` (or `xorriso`), `ssh`, `socat` and `dumpe2fs` besides QEMU. It

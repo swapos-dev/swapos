@@ -1,7 +1,9 @@
 #!/sbin/openrc-run
 # /etc and /home are volatile (ADR-0016), so the admin that "swapos init" saved on
 # the data volume is recreated at every boot (ADR-0017). Without a data volume or
-# a saved admin there is nothing to do.
+# a saved admin there is nothing to do. The saved account policy
+# (config/accounts.yaml) is installed into /etc/swapos by the same command, before
+# swaposd starts.
 #
 # It runs after tiny-cloud's main stage, which may create the same user and
 # overwrites its authorized_keys, and before sshd. A failure never blocks the
@@ -20,8 +22,8 @@ start() {
 	rc=$?
 	[ -z "$out" ] || printf '%s\n' "$out" > /dev/console
 	if [ "$rc" -ne 0 ]; then
-		echo "swapos-admin: FAILED (status $rc); the saved admin is not set up" > /dev/console
-		ewarn "the saved admin is not set up; see the console"
+		echo "swapos-admin: FAILED (status $rc); the saved admin or account policy is not set up" > /dev/console
+		ewarn "the saved admin or account policy is not set up; see the console"
 	fi
 	eend 0
 	return 0

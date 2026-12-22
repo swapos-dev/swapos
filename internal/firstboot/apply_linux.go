@@ -23,14 +23,10 @@ var errNoDataVolume = errors.New("the data volume is not mounted")
 // savedAdmin loads the configured admin from the mounted data volume, if that
 // volume is the only one it can be (checkDataDevice).
 func (s *system) savedAdmin(ctx context.Context) (adminConfig, error) {
-	m, mounted, err := s.dataVolume()
-	if err != nil {
-		return adminConfig{}, err
-	}
-	if !mounted {
-		return adminConfig{}, errNoDataVolume
-	}
-	if err := s.checkDataDevice(ctx, m); err != nil {
+	if err := s.checkedDataVolume(ctx); err != nil {
+		if errors.Is(err, errNoDataVolume) {
+			return adminConfig{}, err
+		}
 		return adminConfig{}, fmt.Errorf("no admin is set up: %w", err)
 	}
 	return s.loadAdminConfig()

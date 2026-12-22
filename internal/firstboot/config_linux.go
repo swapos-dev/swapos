@@ -128,35 +128,79 @@ func (s *system) openRootOnlyDir(path string) (*os.File, error) {
 	return d, nil
 }
 
+// readConfigFile reads one file of <data volume>/config with the strict checks:
+// root-only directories, no symlink, a regular file with a single link, owned by
+// root and closed to group and others, at most limit bytes. A missing config
+// directory or file is errNotConfigured. The caller must have checked that the
+// data volume is mounted.
+func (s *system) readConfigFile(name string, limit int64) ([]byte, error) {
+	data, err := s.openRootOnlyDir(s.dataDir)
+	if err != nil {
+		return nil, err
+	}
+	defer data.Close()
+	dir, err := openDirAt(data, configDirName)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, errNotConfigured
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w (it must be a directory, not a symlink)", err)
+	}
+	defer dir.Close()
+	fi, err := dir.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkRootOnly(dir.Name(), fi); err != nil {
+		return nil, err
+	}
+	raw, err := readRegular(dir, name, limit, s.checkRootOnly)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, errNotConfigured
+	}
+	return raw, err
+}
+
+// openConfigDirForWrite opens <data volume>/config, creating it 0700; the
+// caller closes it.
+func (s *system) openConfigDirForWrite() (*os.File, error) {
+	data, err := s.openRootOnlyDir(s.dataDir)
+	if err != nil {
+		return nil, err
+	}
+	defer data.Close()
+	if _, err := mkdirAt(data, configDirName, 0o700); err != nil {
+		return nil, err
+	}
+	dir, err := openDirAt(data, configDirName)
+	if err != nil {
+		return nil, fmt.Errorf("%w (it must be a directory, not a symlink)", err)
+	}
+	fi, err := dir.Stat()
+	if err == nil {
+		if uid, ok := s.fileOwner(fi); !ok || uid != s.ownerUID {
+			err = fmt.Errorf("%s is not owned by uid %d", dir.Name(), s.ownerUID)
+		}
+	}
+	if err == nil {
+		err = dir.Chmod(0o700)
+	}
+	if err == nil {
+		err = data.Sync()
+	}
+	if err != nil {
+		_ = dir.Close()
+		return nil, err
+	}
+	return dir, nil
+}
+
 // loadAdminConfig reads the saved admin. It fails closed: any doubt about who
 // could have written the file, or about its content, is an error. The caller must
 // have checked that the data volume is mounted.
 func (s *system) loadAdminConfig() (adminConfig, error) {
 	var none adminConfig
-	data, err := s.openRootOnlyDir(s.dataDir)
-	if err != nil {
-		return none, err
-	}
-	defer data.Close()
-	dir, err := openDirAt(data, configDirName)
-	if errors.Is(err, fs.ErrNotExist) {
-		return none, errNotConfigured
-	}
-	if err != nil {
-		return none, fmt.Errorf("%w (it must be a directory, not a symlink)", err)
-	}
-	defer dir.Close()
-	fi, err := dir.Stat()
-	if err != nil {
-		return none, err
-	}
-	if err := s.checkRootOnly(dir.Name(), fi); err != nil {
-		return none, err
-	}
-	raw, err := readRegular(dir, adminFileName, maxConfigBytes, s.checkRootOnly)
-	if errors.Is(err, fs.ErrNotExist) {
-		return none, errNotConfigured
-	}
+	raw, err := s.readConfigFile(adminFileName, maxConfigBytes)
 	if err != nil {
 		return none, err
 	}
@@ -176,31 +220,10 @@ func (s *system) saveAdminConfig(c adminConfig) error {
 	if err != nil {
 		return err
 	}
-	data, err := s.openRootOnlyDir(s.dataDir)
+	dir, err := s.openConfigDirForWrite()
 	if err != nil {
 		return err
-	}
-	defer data.Close()
-	if _, err := mkdirAt(data, configDirName, 0o700); err != nil {
-		return err
-	}
-	dir, err := openDirAt(data, configDirName)
-	if err != nil {
-		return fmt.Errorf("%w (it must be a directory, not a symlink)", err)
 	}
 	defer dir.Close()
-	fi, err := dir.Stat()
-	if err != nil {
-		return err
-	}
-	if uid, ok := s.fileOwner(fi); !ok || uid != s.ownerUID {
-		return fmt.Errorf("%s is not owned by uid %d", dir.Name(), s.ownerUID)
-	}
-	if err := dir.Chmod(0o700); err != nil {
-		return err
-	}
-	if err := data.Sync(); err != nil {
-		return err
-	}
 	return s.writeAtomic(dir, adminFileName, append(raw, '\n'), s.ownerUID, s.ownerGID, 0o600, nil)
 }
