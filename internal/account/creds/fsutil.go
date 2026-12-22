@@ -162,10 +162,13 @@ func openChildOpt(parent *os.Root, parentPath, name string, create bool, job int
 	if testHookAfterLstat != nil {
 		testHookAfterLstat(display)
 	}
-	r, err := parent.OpenRoot(name)
+	// "name/." opens name as an intermediate component, which must be a directory:
+	// a FIFO swapped in after the Lstat fails at once instead of blocking the caller
+	// (who holds the account's lock).
+	r, err := parent.OpenRoot(name + "/.")
 	if err != nil {
-		if escapesRoot(err) {
-			return nil, fmt.Errorf("%w: %s was swapped for a link", ErrInsecure, display)
+		if escapesRoot(err) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("%w: %s was swapped for a link or another type", ErrInsecure, display)
 		}
 		return nil, err
 	}
@@ -185,6 +188,33 @@ func openChildOpt(parent *os.Root, parentPath, name string, create bool, job int
 // testHookAfterLstat runs between the Lstat and the open of a directory; tests
 // use it to swap the directory for a symlink, as a racing job could.
 var testHookAfterLstat func(display string)
+
+// testHookAfterLstatFile is the same between the Lstat and the open of a file.
+var testHookAfterLstatFile func(display string)
+
+// openRO opens the entry name of r read-only for a daemon walk through a job-owned
+// tree: O_NONBLOCK so a FIFO swapped in after the Lstat cannot block the caller
+// (who holds the account's lock), O_NOFOLLOW and O_NOCTTY. os.Root follows a
+// symlink that stays inside the root even with O_NOFOLLOW, so the caller compares
+// the descriptor with the Lstat it took (sameFileAs).
+func openRO(r *os.Root, name string) (*os.File, error) {
+	return r.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
+}
+
+// sameFileAs returns the descriptor's FileInfo, or errUnlinked unless the open
+// file is the very file before describes (same device and inode): a name swapped
+// between the Lstat and the open (a rename, or a symlink that Root followed inside
+// itself) is refused.
+func sameFileAs(f *os.File, before fs.FileInfo) (fs.FileInfo, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(before, fi) {
+		return nil, errUnlinked
+	}
+	return fi, nil
+}
 
 func escapesRoot(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "path escapes from parent")
@@ -249,7 +279,7 @@ func (m *Materializer) ReadConfigFile(account, name string) ([]byte, error) {
 		return nil, err
 	}
 	defer rr.Close()
-	job := m.jobUIDOf(account)
+	job := m.ownerRule(rr, account)
 	ac, cfg, err := m.openAccount(rr, account, false, job)
 	if err != nil {
 		m.noteInsecure(account, []error{err})
@@ -299,15 +329,21 @@ func readInJobOnce(r *os.Root, display, name string, job int) ([]byte, error) {
 	if fi.Mode()&fs.ModeSymlink != 0 {
 		return nil, fmt.Errorf("%w: %s is a symlink", ErrInsecure, path)
 	}
-	f, err := r.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	if !fi.Mode().IsRegular() { // a FIFO or device is never opened
+		return nil, fmt.Errorf("%w: %s is not a regular file", ErrInsecure, path)
+	}
+	if testHookAfterLstatFile != nil {
+		testHookAfterLstatFile(path)
+	}
+	f, err := openRO(r, name)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
+		if errors.Is(err, syscall.ELOOP) || escapesRoot(err) {
 			return nil, fmt.Errorf("%w: %s is a symlink", ErrInsecure, path)
 		}
 		return nil, err
 	}
 	defer f.Close()
-	fi, err = f.Stat()
+	fi, err = sameFileAs(f, fi)
 	if err != nil {
 		return nil, err
 	}
@@ -472,9 +508,9 @@ func handOverDir(r *os.Root, display string, uid, gid, depth int, total *int) er
 		case fi.Mode()&fs.ModeSymlink != 0:
 			// left as it is
 		case fi.IsDir():
-			sub, err := r.OpenRoot(n)
+			sub, err := r.OpenRoot(n + "/.") // as an intermediate component: a FIFO fails at once
 			if err != nil {
-				if escapesRoot(err) {
+				if escapesRoot(err) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
 					return fmt.Errorf("%w: %s changed while it was walked", ErrInsecure, filepath.Join(display, n))
 				}
 				return err
@@ -489,11 +525,17 @@ func handOverDir(r *os.Root, display string, uid, gid, depth int, total *int) er
 				return err
 			}
 		case fi.Mode().IsRegular():
-			f, err := r.OpenFile(n, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+			if testHookAfterLstatFile != nil {
+				testHookAfterLstatFile(filepath.Join(display, n))
+			}
+			f, err := openRO(r, n)
 			if err != nil {
 				return fmt.Errorf("%w: %s: %v", ErrInsecure, filepath.Join(display, n), unwrapPath(err))
 			}
-			ffi, err := f.Stat()
+			ffi, err := sameFileAs(f, fi)
+			if errors.Is(err, errUnlinked) {
+				err = fmt.Errorf("%w: %s changed while it was walked", ErrInsecure, filepath.Join(display, n))
+			}
 			if err == nil {
 				if !ffi.Mode().IsRegular() {
 					err = fmt.Errorf("%w: %s is not a regular file", ErrInsecure, filepath.Join(display, n))

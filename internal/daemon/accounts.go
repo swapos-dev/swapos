@@ -67,6 +67,12 @@ func newAccountPool(ctx context.Context, cfg *Config, store *job.Store, log *slo
 		Source:       &creds.FileSource{Dir: cfg.CredentialsDir},
 		RequireTmpfs: cfg.RequireTmpfs,
 	}
+	// A copy left while its job's cgroup is still populated stays job-owned until
+	// Reconcile restarts that job; the pick before the restart prepares the account
+	// and must adopt it, not refuse it as insecure.
+	if uid := cfgJobUID(cfg); uid >= 0 {
+		mat.OrphanUID = &uid
+	}
 	// A run copy left by an earlier daemon (crash, kill, a release that failed) may
 	// still belong to the job user, which the new daemon's Prepare would refuse as
 	// insecure: adopt and remove such copies before the pool starts.

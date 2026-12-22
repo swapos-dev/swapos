@@ -51,9 +51,14 @@ marker that does not list the uid, and euid 0, are not job mode. A machine witho
 `/etc/swapos` (the non-root dev harness) keeps today's behaviour. The daemon
 refuses to start with `job_user` unless the marker lists its uid.
 
-In job mode, `~` in a rule's `match.path` means the passwd home of the euid, not
-`$HOME` (a job can set `HOME` for its hooks; a rule on `~/.ssh/**` must not move
-with it). Outside job mode `~` is `$HOME` as before.
+In job mode, `~` in a rule's `match.path` means the job's own HOME, as swaposd set
+it (`<job_home_root>/<job-id>`), not `$HOME` (a job can set `HOME` for its hooks; a
+rule on `~/.ssh/**` must not move with it). The hook finds it without the job's
+environment: swaposd records it in `/run/swapos/job-home/<job-id>` (root-owned,
+closed to the job user; the directory and the file are checked like the system
+policy layer), and the hook takes the job id from its own cgroup, which a job
+cannot leave, not from `$SWAPOS_JOB_ID`. When there is no trusted record, `~` is
+the passwd home of the euid. Outside job mode `~` is `$HOME` as before.
 
 - `SWAPOS_POLICY_PATH` is **ignored**.
 - The system layer `/etc/swapos/policies.d/` is the only trusted layer. It is read

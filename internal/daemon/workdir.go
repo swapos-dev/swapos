@@ -3,13 +3,14 @@ package daemon
 import (
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/swapos-dev/swapos/internal/safeopen"
 )
 
 const maxGitFile = 4096 // bytes read from a `.git` file or `commondir`
@@ -122,17 +123,17 @@ func relTo(base, p string) string {
 	return filepath.Join(base, p)
 }
 
-// readSmall reads a small regular file the job may have written.
+// readSmall reads a small regular file the job may have written. The directory
+// holding it is opened as a root and the file through safeopen: no symlink (also
+// not one that stays inside the directory), no FIFO wait, and a file over
+// maxGitFile bytes is an error rather than a silent truncation.
 func readSmall(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|noFollow|noBlock, 0)
+	r, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", path)
-	}
-	return io.ReadAll(io.LimitReader(f, maxGitFile))
+	defer r.Close()
+	return safeopen.ReadFile(r, filepath.Base(path), maxGitFile)
 }
 
 // ErrWorkdirNotJobOwned is the only thing a caller learns about a refused working

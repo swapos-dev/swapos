@@ -136,6 +136,9 @@ const (
 	// EvStopFailed: the job's process tree could not be confirmed gone, so the job
 	// did not leave its state. Recorded once until the state changes.
 	EvStopFailed = "stop.failed"
+	// EvReapRetry: a kill of the job's process tree failed and the reaper retries it
+	// on later ticks, or gave up (the detail says which). At most two per failure.
+	EvReapRetry = "reap.retry"
 
 	// EvChildSelf is a child's event that its parent caused itself (it killed the
 	// child). It is on the parent's timeline like EvChild, but is never delivered

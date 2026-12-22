@@ -22,10 +22,30 @@ const (
 	maxMetaBytes = 64 << 10
 	// maxSubagentFiles bounds how many sub-agent transcripts one job's probe follows.
 	maxSubagentFiles = 256
-	// maxSubagentScan bounds how many directory entries are examined per tick.
-	maxSubagentScan = 1024
-	// maxPending bounds the open tool calls kept per transcript.
-	maxPending = 4096
+	// idleDropTicks is how many ticks a followed agent file may stay unchanged (size
+	// and mtime) before the probe lets it go to make room for others.
+	idleDropTicks = 6
+	// maxAgentsPerTask bounds how many agent files are followed for one Task call.
+	maxAgentsPerTask = 4
+	// maxParkedFiles bounds the parked agent files whose offset and progress are kept.
+	maxParkedFiles = 128
+	// maxSubagentScan bounds how many directory entries are examined per tick, and
+	// maxSubagentIndex how many agent files are remembered (their meta mapping).
+	maxSubagentScan  = 4096
+	maxSubagentIndex = 2048
+	// maxMetaReads bounds the meta files opened per tick, maxMetaTries how often one
+	// that fails to give a tool_use id is tried again.
+	maxMetaReads = 32
+	maxMetaTries = 3
+	// maxPending bounds the open tool calls kept per job (the main transcript's: a
+	// healthy job has a handful), maxTasks its Task calls, and maxToolUseIDLen the
+	// length of a tool_use id (Claude Code's are about 30 bytes). Past a bound the
+	// probe records that it is degraded for the job (Probe.Degraded).
+	maxPending      = 1024
+	maxTasks        = 2048
+	maxToolUseIDLen = 128
+	// DefaultTickBudget is the transcript bytes read per job and tick by default.
+	DefaultTickBudget int64 = 8 << 20
 	// maxLine is the longest transcript line parsed; longer lines are skipped.
 	maxLine = 1 << 20
 )

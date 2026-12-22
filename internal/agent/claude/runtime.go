@@ -187,6 +187,26 @@ type RuntimeConfig struct {
 
 	StopGrace   time.Duration // SIGTERM → cgroup kill; default 10s
 	KillTimeout time.Duration // wait for an empty cgroup; default 30s
+
+	// OnReapEvent is told about the reaper's retries of a kill that failed
+	// (SWAPOS-75): once when it starts retrying and once when it gives up (the run
+	// copy is then kept until the processes die by themselves). It is not called
+	// per try, so a process that cannot be killed does not flood the log.
+	OnReapEvent func(jobID, account, detail string)
+	// ReapKillGap is the wait before the first retry (it doubles per try up to
+	// reapKillGapMax); ReapKillTries bounds the retries per failure. Defaults 2s, 12.
+	ReapKillGap   time.Duration
+	ReapKillTries int
+}
+
+const reapKillGapMax = time.Minute
+
+// killRetry is the reaper's state for a job whose kill failed: the tree may still
+// have processes, and nothing else will ask again once the job has moved on.
+type killRetry struct {
+	tries  int
+	next   time.Time
+	gaveUp bool
 }
 
 type jobEntry struct {
@@ -231,6 +251,12 @@ type Runtime struct {
 	// claims holds, per job and account, until when a limit that suspended the
 	// job on that account was said to last (see CanResume). In memory only.
 	claims map[string]map[string]time.Time
+	// killRetries holds the jobs whose kill failed (killAndWait): Reap retries the
+	// kill for them, bounded, until the cgroup is empty.
+	killRetries map[string]*killRetry
+	// starting counts the launches in progress per job (from the session claim, before
+	// any lease): a kill retry never runs while one is.
+	starting map[string]int
 }
 
 // freshSession is a new session that no launch has succeeded with yet.
@@ -276,9 +302,15 @@ func NewRuntime(cfg RuntimeConfig) *Runtime {
 	if cfg.KillTimeout == 0 {
 		cfg.KillTimeout = 30 * time.Second
 	}
+	if cfg.ReapKillGap <= 0 {
+		cfg.ReapKillGap = 2 * time.Second
+	}
+	if cfg.ReapKillTries <= 0 {
+		cfg.ReapKillTries = 12
+	}
 	return &Runtime{cfg: cfg, jobs: map[string]*jobEntry{}, sessions: map[string]string{},
 		leases: map[string]*lease{}, fresh: map[string]freshSession{},
-		claims: map[string]map[string]time.Time{}}
+		claims: map[string]map[string]time.Time{}, killRetries: map[string]*killRetry{}, starting: map[string]int{}}
 }
 
 // Start launches a new session (j.Session empty) or resumes j.Session.
@@ -583,7 +615,20 @@ func (r *Runtime) group(jobID string) (Cgroup, error) {
 }
 
 // killAndWait kills the whole cgroup and waits for it and the agent process to go.
-func (r *Runtime) killAndWait(ctx context.Context, jobID string) error {
+// A failure is remembered for the reaper, which retries the kill on later ticks
+// (a Stop that failed leaves nobody else to ask again once the job has moved on).
+func (r *Runtime) killAndWait(ctx context.Context, jobID string) (err error) {
+	defer func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		switch {
+		case err == nil:
+			delete(r.killRetries, jobID)
+		case ctx.Err() == nil && (r.killRetries[jobID] == nil || r.killRetries[jobID].gaveUp):
+			// A new failed Stop starts the retries afresh, also after the reaper gave up.
+			r.killRetries[jobID] = &killRetry{next: r.cfg.Clock.Now().Add(r.cfg.ReapKillGap)}
+		}
+	}()
 	cg, err := r.group(jobID)
 	if err != nil {
 		return err
@@ -657,7 +702,16 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 		return ErrBusy
 	}
 	r.sessions[session] = j.ID
+	// Marked before the lease exists, so a kill retry never runs beside a start.
+	r.starting[j.ID]++
 	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		if r.starting[j.ID]--; r.starting[j.ID] <= 0 {
+			delete(r.starting, j.ID)
+		}
+		r.mu.Unlock()
+	}()
 	lockDir, owner, err := r.lockSetup()
 	if err != nil {
 		r.unregister(session)
@@ -834,6 +888,7 @@ func (r *Runtime) launchWith(ctx context.Context, j *job.Job, prompt string, fre
 	e := &jobEntry{cg: cg, proc: p, session: session, flock: fl, started: c.Clock.Now(), done: make(chan struct{})}
 	r.mu.Lock()
 	r.jobs[j.ID] = e
+	delete(r.killRetries, j.ID) // a new run: a retried kill must never hit it
 	if newSession {
 		delete(r.fresh, j.ID)
 	}
@@ -1138,6 +1193,7 @@ func (r *Runtime) maybeRelease(jobID string, own *jobEntry) {
 		return
 	}
 	delete(r.leases, jobID)
+	delete(r.killRetries, jobID) // the tree is gone: nothing left to kill
 	r.mu.Unlock()
 	r.releaseLease(jobID, l)
 }
@@ -1156,6 +1212,94 @@ func (r *Runtime) Reap() {
 	r.mu.Unlock()
 	for _, id := range ids {
 		r.maybeRelease(id, nil)
+	}
+	r.retryKills()
+}
+
+// retryKills kills again the cgroup of every job whose kill failed and whose
+// processes still run, so a lease is released once they die (SWAPOS-75). Bounded:
+// the wait between tries doubles up to reapKillGapMax and after ReapKillTries the
+// reaper gives up. OnReapEvent hears of the first retry and of giving up only.
+func (r *Runtime) retryKills() {
+	now := r.cfg.Clock.Now()
+	r.mu.Lock()
+	var due []string
+	for id, k := range r.killRetries {
+		if !k.gaveUp && !now.Before(k.next) {
+			due = append(due, id)
+		}
+	}
+	r.mu.Unlock()
+	for _, id := range due {
+		r.retryKill(id, now)
+	}
+}
+
+func (r *Runtime) retryKill(id string, now time.Time) {
+	r.mu.Lock()
+	k, l, e := r.killRetries[id], r.leases[id], r.jobs[id]
+	if k == nil || k.gaveUp || r.starting[id] > 0 || (l != nil && l.launching) {
+		r.mu.Unlock()
+		return
+	}
+	k.tries++
+	gap := r.cfg.ReapKillGap << min(k.tries, 16)
+	k.next = now.Add(min(gap, reapKillGapMax))
+	tries, exhausted := k.tries, k.tries > r.cfg.ReapKillTries
+	if exhausted {
+		k.gaveUp = true
+	}
+	account := ""
+	if l != nil {
+		account = l.account
+	}
+	var cg Cgroup
+	if e != nil {
+		cg = e.cg
+	}
+	r.mu.Unlock()
+
+	event := func(detail string) {
+		if r.cfg.OnReapEvent != nil {
+			r.cfg.OnReapEvent(id, account, detail)
+		}
+	}
+	if cg == nil {
+		// Look the group up: creating one would resurrect the cgroup of a job
+		// that is long finished.
+		g, exists, err := r.cfg.Cgroups.Lookup(id)
+		switch {
+		case err != nil:
+			if exhausted {
+				event("giving up killing the job's leftover processes: " + err.Error())
+			}
+			return
+		case !exists:
+			r.mu.Lock()
+			delete(r.killRetries, id) // no group, nothing left to kill
+			r.mu.Unlock()
+			return
+		}
+		cg = g
+	}
+	if populated, err := cg.Populated(); err == nil && !populated && !e.running() {
+		r.mu.Lock()
+		delete(r.killRetries, id) // they died; maybeRelease takes the lease on its own
+		r.mu.Unlock()
+		return
+	}
+	if exhausted {
+		event(fmt.Sprintf("giving up after %d kill retries: processes of the job still run; "+
+			"its account run copy is kept until they exit", tries-1))
+		return
+	}
+	err := cg.Kill()
+	if tries == 1 {
+		detail := "a kill of the job's processes failed; retrying on later ticks"
+		if err != nil {
+			detail += ": " + err.Error()
+		}
+		event(detail)
 	}
 }
 

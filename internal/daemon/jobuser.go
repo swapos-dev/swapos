@@ -184,16 +184,26 @@ func (c *Config) prepareJobIsolation() (*jobIsolation, error) {
 			return nil, fmt.Errorf("%s: %w", b.name, err)
 		}
 	}
-	for _, r := range []struct{ name, path string }{{"job_home_root", c.JobHomeRoot}, {"job_state_dir", c.JobStateDir}} {
+	roots := []struct{ name, path string }{{"job_home_root", c.JobHomeRoot}, {"job_state_dir", c.JobStateDir}}
+	if c.JobHomeRegistry != "" {
+		roots = append(roots, struct{ name, path string }{"job home registry", c.JobHomeRegistry})
+	}
+	for _, r := range roots {
 		// Also refuses a root (or ancestor) the job could rename or replace.
 		if err := ensureJobRoot(r.path, uint32(geteuid()), u.UID, u.GID); err != nil {
 			return nil, fmt.Errorf("%s: %w", r.name, err)
 		}
 	}
+	if c.SessionStore != "" { // empty only in a config that was not finished by Load
+		if err := checkStoreParents(c.SessionStore, u.UID, u.GID); err != nil {
+			return nil, fmt.Errorf("session_store: %w", err)
+		}
+	}
 	if err := checkJobUIDsFile(u.UID, u.GID); err != nil {
 		return nil, err
 	}
-	iso.Dirs = &claude.JobDirs{HomeRoot: c.JobHomeRoot, StateRoot: c.JobStateDir, UID: int(u.UID), GID: int(u.GID)}
+	iso.Dirs = &claude.JobDirs{HomeRoot: c.JobHomeRoot, StateRoot: c.JobStateDir, UID: int(u.UID), GID: int(u.GID),
+		Registry: c.JobHomeRegistry}
 	return iso, nil
 }
 
@@ -258,6 +268,108 @@ func walkNotJobWritable(p string, uid, gid uint32) error {
 		if jobCanWrite(fi, uid, gid) {
 			return fmt.Errorf("%s is writable by the job user (uid %d, gid %d); a job could replace it. "+
 				"Install it root-owned and not group/world-writable", q, uid, gid)
+		}
+	}
+	return nil
+}
+
+// checkStoreParents refuses a session store whose parent directories (up to the
+// root, as given and with symlinks resolved) the job user could modify, or that
+// any group or other could (SWAPOS-83). The store itself is job-owned by design
+// (ADR-0014 §2), so a job that could also write above it could rename or replace
+// the whole store: swap in a tree of its own, a link to another place, or the
+// transcripts the probe reads. A sticky directory such as /tmp does not count
+// (an entry of someone else cannot be replaced there). A store that does not
+// exist yet is checked through its deepest existing ancestor.
+func checkStoreParents(store string, uid, gid uint32) error {
+	store = filepath.Clean(store)
+	if !filepath.IsAbs(store) {
+		return fmt.Errorf("%s is not an absolute path", store)
+	}
+	if err := checkStickyParent(store, uid, gid); err != nil {
+		return err
+	}
+	existing := filepath.Dir(store)
+	for {
+		_, err := os.Lstat(existing)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		existing = filepath.Dir(existing)
+	}
+	if err := checkNotJobWritable(existing, uid, gid); err != nil {
+		return fmt.Errorf("a directory above it: %w", err)
+	}
+	real, err := filepath.EvalSymlinks(existing)
+	if err != nil {
+		return err
+	}
+	for _, p := range []string{existing, real} {
+		if err := walkNoGroupOtherWrite(p); err != nil {
+			return fmt.Errorf("a directory above it: %w", err)
+		}
+	}
+	return nil
+}
+
+// checkStickyParent refuses a store whose parent is a sticky, world-writable
+// directory (like /tmp). The sticky bit protects the entries
+// of others, but the owner of an entry may rename or replace it: the job could
+// swap the whole store (SWAPOS-83).
+//
+// The store is job-owned from the moment the daemon hands it over, so the check does
+// not depend on who owns it now, or on whether it exists yet.
+//
+// A sticky parent that the job user itself can write (it owns it, or it is
+// group-writable for the job's group) is refused as well.
+func checkStickyParent(store string, uid, gid uint32) error {
+	parent := filepath.Dir(store)
+	pi, err := os.Stat(parent)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // the daemon creates it, root-owned and not sticky
+	}
+	if err != nil {
+		return err
+	}
+	if !pi.IsDir() || pi.Mode()&fs.ModeSticky == 0 {
+		return nil
+	}
+	perm := pi.Mode().Perm()
+	st, ok := pi.Sys().(*syscall.Stat_t)
+	jobWrites := !ok || st.Uid == uid || (perm&0o020 != 0 && st.Gid == gid)
+	if perm&0o002 != 0 || jobWrites {
+		return fmt.Errorf("%s will be owned by the job user and its parent %s is sticky and writable by the job user "+
+			"(world-writable, or owned by or group-writable for the job user): the job could rename or replace the store. "+
+			"Put it in a directory that only root can write", store, parent)
+	}
+	return nil
+}
+
+// walkNoGroupOtherWrite refuses p, or a directory above it, with a group or other
+// write bit and no sticky bit.
+func walkNoGroupOtherWrite(p string) error {
+	cur := ""
+	for _, part := range append([]string{""}, strings.Split(strings.TrimPrefix(filepath.Clean(p), "/"), "/")...) {
+		if part != "" {
+			cur += "/" + part
+		}
+		q := cur
+		if q == "" {
+			q = "/"
+		}
+		fi, err := os.Lstat(q)
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 || !fi.IsDir() || fi.Mode()&fs.ModeSticky != 0 {
+			continue // a link is checked through its resolved path
+		}
+		if fi.Mode().Perm()&0o022 != 0 {
+			return fmt.Errorf("%s is writable by group or others (mode %04o); a job could replace what is below it. "+
+				"Use mode 0755 or tighter", q, fi.Mode().Perm())
 		}
 	}
 	return nil

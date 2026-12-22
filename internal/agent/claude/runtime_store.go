@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/swapos-dev/swapos/internal/job"
+	"github.com/swapos-dev/swapos/internal/safeopen"
 )
 
 // ErrNotSymlink means a path that must be a symlink into the shared store is a
@@ -155,11 +156,30 @@ func ensureLinksRoot(cr *os.Root, store, workDir, session string, owner int) err
 		if err := mkdirPrivateIn(cr, p.linkDir, owner); err != nil {
 			return err
 		}
-		if err := linkTo(cr, filepath.Join(p.linkDir, p.link), filepath.Join(store, p.storeRel)); err != nil {
+		// The link goes into linkDir opened as a root of its own: a name in the
+		// job-owned config dir swapped for a link between the steps is refused.
+		ld, err := subRoot(cr, p.linkDir)
+		if err != nil {
+			return err
+		}
+		err = linkTo(ld, p.link, filepath.Join(store, p.storeRel))
+		_ = ld.Close()
+		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// subRoot opens the directory name (one element) of r as a root of its own, never
+// through a symlink, also not one that stays inside r (safeopen.SubRoot). A
+// refusal is ErrUnsafeStore.
+func subRoot(r *os.Root, name string) (*os.Root, error) {
+	sub, err := safeopen.SubRoot(r, name)
+	if errors.Is(err, safeopen.ErrUnsafe) {
+		return nil, fmt.Errorf("%w: %v", ErrUnsafeStore, err)
+	}
+	return sub, err
 }
 
 // openPrivateRoot opens dir (made if missing, with its parents) as an os.Root and
@@ -206,18 +226,33 @@ func escapes(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "path escapes from parent")
 }
 
-// fixDir sets mode 0700 (and the owner, when set) on directory name of r through
-// a descriptor opened with O_NOFOLLOW|O_DIRECTORY: a symlink or a file there is
-// ErrUnsafeStore, never followed.
+// fixDir sets mode 0700 (and the owner, when set) on directory name (one element,
+// or ".") of r through a descriptor opened with O_NOFOLLOW|O_DIRECTORY|O_NONBLOCK:
+// a symlink or a file there is ErrUnsafeStore, never followed. os.Root follows a
+// symlink that stays inside the root even with O_NOFOLLOW, so the descriptor must
+// also be the very directory the Lstat saw.
 func fixDir(r *os.Root, name string, owner int) error {
-	f, err := r.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	display := filepath.Join(r.Name(), name)
+	li, err := r.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !li.IsDir() {
+		return fmt.Errorf("%w: %s is not a directory", ErrUnsafeStore, display)
+	}
+	f, err := r.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY|syscall.O_NONBLOCK|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) || escapes(err) {
-			return fmt.Errorf("%w: %s is not a directory", ErrUnsafeStore, filepath.Join(r.Name(), name))
+			return fmt.Errorf("%w: %s is not a directory", ErrUnsafeStore, display)
 		}
 		return err
 	}
 	defer f.Close()
+	if fi, err := f.Stat(); err != nil {
+		return err
+	} else if !os.SameFile(li, fi) {
+		return fmt.Errorf("%w: %s changed while it was opened", ErrUnsafeStore, display)
+	}
 	if err := f.Chmod(0o700); err != nil {
 		return err
 	}
@@ -232,15 +267,27 @@ func fixDir(r *os.Root, name string, owner int) error {
 // transcripts with account details (ADR-0004). A component that is a symlink or
 // not a directory is ErrUnsafeStore.
 func mkdirPrivateIn(r *os.Root, rel string, owner int) error {
-	cur := ""
+	// One component at a time, each opened as a root of its own, so a component
+	// swapped for a link inside the tree is never walked through.
+	cur := r
 	for _, c := range strings.Split(filepath.ToSlash(rel), "/") {
-		cur = filepath.Join(cur, c)
-		if err := r.Mkdir(cur, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		if err := cur.Mkdir(c, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
 		}
-		if err := fixDir(r, cur, owner); err != nil {
+		if err := fixDir(cur, c, owner); err != nil {
 			return err
 		}
+		next, err := subRoot(cur, c)
+		if err != nil {
+			return err
+		}
+		if cur != r {
+			_ = cur.Close()
+		}
+		cur = next
+	}
+	if cur != r {
+		_ = cur.Close()
 	}
 	return nil
 }

@@ -11,6 +11,8 @@ func checkTrustedDir(dir string) error {
 
 func markerState(path string, uid int) (listed, trusted bool) { return false, false }
 
+func registeredJobHome() (string, bool) { return "", false }
+
 func checkTrustedFile(path string) error {
 	return errors.New("policy: job mode is not supported on this platform")
 }
