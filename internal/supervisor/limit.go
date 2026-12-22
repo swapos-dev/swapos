@@ -24,6 +24,41 @@ import (
 //
 // They are separate from the count of failed launches.
 
+const (
+	// DefaultLimitHorizon is how long a limit without a usable reset time (none
+	// stated, or one that cannot be read) is assumed to last, from the limit event.
+	// It matches the shortest real window; a usage reading that contradicts the
+	// limit releases the job earlier.
+	DefaultLimitHorizon = 5 * time.Hour
+	// PastResetHorizon is the assumed length of a limit whose stated reset time has
+	// already passed: the server still limits, but probably not for long.
+	PastResetHorizon = 15 * time.Minute
+)
+
+// limitReset is the reset time a limit suspension waits for. A limit always has
+// one, so that the runtime records a claim on the account: without a stated
+// reset time the limit is assumed to last DefaultLimitHorizon, and with one that
+// is not in the future PastResetHorizon, both from now. The bound on a time read
+// from a transcript is MaxTranscriptReset, applied by the probe.
+//
+// A past reset time that keeps coming back means the server limits for longer
+// than it says, so its horizon doubles with every suspension in a row, up to
+// DefaultLimitHorizon: otherwise the 8 suspensions in a row would use up a real
+// limit of a few hours.
+func limitReset(stated, now time.Time, streak int) time.Time {
+	switch {
+	case stated.IsZero():
+		return now.Add(DefaultLimitHorizon)
+	case !stated.After(now):
+		d := PastResetHorizon
+		for n := streak; n > 1 && d < DefaultLimitHorizon; n-- {
+			d *= 2
+		}
+		return now.Add(min(d, DefaultLimitHorizon))
+	}
+	return stated
+}
+
 type limitCount struct {
 	streak, total int
 	at            time.Time // of the newest record
@@ -98,7 +133,7 @@ func (s *Supervisor) limitHit(ctx context.Context, j *job.Job, resetAt time.Time
 	}
 	c.streak++
 	c.total++
-	j.ResetAt = resetAt
+	j.ResetAt = limitReset(resetAt, s.clock.Now(), c.streak)
 	to, reason := job.SuspendedLimit, "usage limit"
 	switch {
 	case c.streak >= s.cfg.MaxLimitStreak:

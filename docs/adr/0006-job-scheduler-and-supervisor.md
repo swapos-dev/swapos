@@ -233,8 +233,14 @@ resume by the user):
 - **In total.** The job can forge agent output, so nothing in the transcript
   resets this one: at 100 limit suspensions the job fails.
 
-A reset time from a transcript is at most 7 days ahead (ADR-0014 §5). A missing
-or past one keeps the probe every `probe_every`; the bounds above still apply.
+A reset time from a transcript is at most 7 days ahead (ADR-0014 §5). A limit
+always waits for a reset time, so that the account stays claimed (see below):
+a missing or unreadable one is replaced by 5 hours from the limit event
+(`DefaultLimitHorizon`), a past one by 15 minutes (`PastResetHorizon`), doubling
+with each suspension in a row up to 5 hours, so a real limit of a few hours does
+not use up the 8 in a row. Without this the job would be relaunched every
+`probe_every` into the same limit and fail within about an hour. The early
+resume below can still end such a wait; the bounds above still apply.
 
 **Early resume needs a view.** Before the reset time, the account a job was
 suspended on counts as free for that job only when a usage source has a reading

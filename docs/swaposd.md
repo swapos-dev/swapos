@@ -507,8 +507,10 @@ Rules of ADR-0006 (last addendum). Jobs are untrusted and write their own transc
   `reset_margin`), or earlier when another account is free, or when a usage reading
   (`usage.endpoint` or `usage.header_probe`) taken after the limit says the account is free. With
   the static account, or without any usage reading, the same account is not tried before the
-  reset time. A reset time read from a transcript is at most 7 days ahead; without one, or with
-  one in the past, the job is probed every 5 minutes.
+  reset time. A reset time read from a transcript is at most 7 days ahead. Without a reset time
+  (none stated, or unreadable) the limit is assumed to last 5 hours from the limit event; with one
+  already in the past, 15 minutes, doubling with each limit in a row up to 5 hours. A usage reading
+  that says the account is free ends that wait early.
 - **Limit caps.** From the second limit in a row without any agent output, the resume waits at
   least 1 minute, doubling to 30 minutes. At 8 in a row the job fails. At 100 limit suspensions
   since it was queued it fails too, whatever it did in between. Both counts are in the
