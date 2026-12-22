@@ -102,6 +102,7 @@ func startWith(t *testing.T, exit int, mut func(cfg *Config, work string)) *rig 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if _, err := r.client.Health(ctx); err == nil {
+			waitJobSocketServing(t, logs, r.done)
 			return r
 		}
 		select {
@@ -113,6 +114,49 @@ func startWith(t *testing.T, exit int, mut func(cfg *Config, work string)) *rig 
 			t.Fatalf("daemon never answered\n%s", logs)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// The rig is returned only when the daemon is fully up (see waitJobSocketServing):
+// a test body that creates directories or files must not run beside the umask change
+// of the job socket's creation.
+func TestRigReturnsOnlyWhenTheJobSocketIsServing(t *testing.T) {
+	for i := 0; i < 15; i++ {
+		r := startWith(t, 0, func(*Config, string) {})
+		if !strings.Contains(r.logs.String(), `"serving job socket"`) {
+			t.Fatalf("round %d: the daemon is still opening its job socket\n%s", i, r.logs)
+		}
+		// what a test creates now has the mode it asks for
+		d, err := os.MkdirTemp(t.TempDir(), "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi, err := os.Stat(d); err != nil || fi.Mode().Perm() != 0o700 {
+			t.Fatalf("round %d: new directory has mode %v (%v): the umask was changed under the test", i, fi, err)
+		}
+		r.shutdown(t)
+	}
+}
+
+// waitJobSocketServing waits until the daemon has opened its job socket. The admin
+// socket answers first, and api.ListenWith changes the umask of the whole process
+// while it creates a socket: a test that made a directory or a file in that moment
+// (the job's working dir, a script) would get it without the owner's execute bit,
+// and the job would fail to start with "fork/exec ...: permission denied". The log
+// line is written after ListenWith has restored the umask.
+func waitJobSocketServing(t *testing.T, logs *syncBuf, done <-chan error) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(logs.String(), `"serving job socket"`) {
+		select {
+		case err := <-done:
+			t.Fatalf("daemon exited early: %v\n%s", err, logs)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the job socket never came up\n%s", logs)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
