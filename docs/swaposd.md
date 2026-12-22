@@ -183,7 +183,18 @@ a restart takes a new lease. With `job_user` the daemon also opens the config di
 and hands the session store to the job uid. Transcripts are read through `os.Root` below
 `session_store`, with or without `job_user` (probe, limit scan, handoff brief and the logs route):
 a symlink in any component below the store, a FIFO or anything but a regular file is refused,
-never followed or waited on. `job logs` returns at most the last 4 MiB. `job_user` needs the
+never followed or waited on. Untrusted paths are opened one component at a time (an `O_NOFOLLOW`
+open through `os.Root` still follows links that stay inside the root), with `O_NONBLOCK`, the type
+checked on the open descriptor; the same rule covers the run copy, the session store links and the
+small git files read from a job workdir (size capped). The daemon refuses to start when a parent
+directory of `session_store` is writable by the job user or by group or others (sticky
+directories excepted), because the job could then replace the store. The transcript probe is
+bounded: at most 1024 pending tool-use ids per job and 128 bytes per id (beyond that it keeps a
+bounded set, logs once that the probe is degraded and the job carries on), and each tick reads at
+most 8 MiB in total, the main transcript first and sub-agent files with the rest, continuing at the
+saved offset on the next tick. Sub-agent files are matched to their `Task` tool use through the
+`toolUseId` in `agent-<id>.meta.json` (a bounded number of meta files per tick), so a directory
+with many agent files does not hide the one that matters. `job logs` returns at most the last 4 MiB. `job_user` needs the
 account pool: a static
 `account:` is refused at start. The daemon also refuses to start with `job_user` unless
 `fs.protected_hardlinks` is 1 (`sysctl fs.protected_hardlinks=1`). When a job made its run copy
@@ -192,7 +203,11 @@ kept, the daemon logs an `ALERT` at error level, once per change, naming the acc
 
 **Releasing the run copy.** A reaper (every `tick`) releases the lease of any job whose agent has
 exited and whose cgroup is empty, whatever state the job is in, so a `Stop` that failed (a tool
-outlived the kill) does not pin the copy; a failed `Stop` is logged by the tick. When
+outlived the kill) does not pin the copy; a failed `Stop` is logged by the tick. When a kill of
+a job's cgroup failed, the reaper also kills it again on later ticks, with a wait that doubles from
+2 s up to 1 min and at most 12 retries. It records a `reap.retry` event on the job (and a log line)
+when it starts retrying and once more when it gives up, and nothing per try; a new run of the job
+cancels the retries. After it gave up the copy is kept until the processes exit. When
 a job resumes on another account the old copy is released only after the job's cgroup has been
 killed and is empty; if that fails the start fails and is retried. **At start**, before the pool
 starts, every run copy found in `accounts_run_dir` is a leftover from an earlier daemon (leases are
@@ -200,7 +215,11 @@ in memory): unless a job cgroup still has processes, each is taken with `Acquire
 once, which syncs a refreshed token back and deletes the copy (it is materialized afresh on next
 use), and the daemon logs what it did. A copy that was tampered with is kept and reported as an
 `ALERT`. A sweep skipped because a job cgroup has processes is retried every `tick` until all
-job cgroups are empty (a copy swept then is materialized again at once).
+job cgroups are empty (a copy swept then is materialized again at once). A copy kept for that
+reason is still job-owned when `Reconcile` restarts its job: the account pick before the restart
+(`Prepare`) adopts a run copy that is owned by the job uid even though no job of this daemon holds
+it. The copy is still read as untrusted input (only the owner rule widens, not the checks on file
+type, links, mode, size and content), and what the job refreshed in it is synced back as usual.
 
 **Audit fallback.** When a job is finished, its hooks' `policy-fallback.jsonl` is imported into the
 daemon audit log (as records marked unverified, with the job id set by the daemon) before the job's

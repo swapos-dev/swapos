@@ -159,3 +159,18 @@ change its limits. The image sets `kernel.yama.ptrace_scope=1`.
   Rejected.
 - **Per-account job users:** stops cross-account token reads; more users and file
   juggling. Deferred.
+
+## Addendum (2026-12-22, accepted): hardening follow-ups
+
+- **Start refusal.** `swaposd` with `job_user` refuses to start when a parent directory of
+  `session_store` is writable by the job user, or by group or others (sticky directories
+  excepted). Before, only the store itself was fixed up.
+- **`~` in policy job mode** (amends §4). It is the job's own HOME as the daemon set it, not the
+  passwd home of the job user. The daemon writes it to `/run/swapos/job-home/<job-id>` (root-owned,
+  closed to the job user); the hook finds the job id from its own cgroup and never reads the job's
+  environment. Without a trusted record `~` is the passwd home, as before.
+- **Opening untrusted paths** (refines §2). `os.Root` with `O_NOFOLLOW` still follows links that
+  stay inside the root, so paths in job-writable places are opened one component at a time, without
+  blocking, with the file type checked on the descriptor.
+- **Run copy left by a job.** A job-owned run copy that no lease holds is adopted by the next
+  account pick for that job (it is still read as untrusted input) instead of failing as insecure.
