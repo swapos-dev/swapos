@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -313,6 +314,135 @@ func TestListenRefusesUnsafeDir(t *testing.T) {
 	}
 }
 
+// TestListenDoesNotTouchProcessUmask: ListenWith used to set a process-wide
+// umask around net.Listen, so a directory created concurrently lost mode bits.
+func TestListenDoesNotTouchProcessUmask(t *testing.T) {
+	base := shortDir(t)
+	work := filepath.Join(base, "w")
+	if err := os.Mkdir(work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := syscall.Umask(0o022)
+	defer syscall.Umask(old)
+	stop := make(chan struct{})
+	bad := make(chan string, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			d := filepath.Join(work, fmt.Sprintf("d%d", i))
+			if err := os.Mkdir(d, 0o700); err != nil {
+				continue
+			}
+			if fi, err := os.Stat(d); err == nil && fi.Mode().Perm() != 0o700 {
+				select {
+				case bad <- fmt.Sprintf("%s has mode %o, want 700", d, fi.Mode().Perm()):
+				default:
+				}
+				return
+			}
+			os.Remove(d)
+		}
+	}()
+	for i := 0; i < 400; i++ {
+		for _, mode := range []os.FileMode{0o660, 0o600} {
+			l, err := ListenWith(filepath.Join(base, "s", "x.sock"), ListenOptions{SocketMode: mode})
+			if err != nil {
+				t.Fatal(err)
+			}
+			l.Close()
+		}
+		select {
+		case m := <-bad:
+			close(stop)
+			wg.Wait()
+			t.Fatal(m)
+		default:
+		}
+	}
+	close(stop)
+	wg.Wait()
+	select {
+	case m := <-bad:
+		t.Fatal(m)
+	default:
+	}
+}
+
+func noPrivDirs(t *testing.T, dir string) {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), ".sock-") {
+			t.Errorf("leftover private dir %s", e.Name())
+		}
+	}
+}
+
+func TestListenCloseRemovesFinalPath(t *testing.T) {
+	dir := shortDir(t)
+	sock := filepath.Join(dir, "d.sock")
+	l, err := ListenWith(sock, ListenOptions{SocketMode: 0o660})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(sock)
+	if err != nil || fi.Mode().Perm() != 0o660 || fi.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("socket = %v %v", fi, err)
+	}
+	noPrivDirs(t, dir)
+	l.Close()
+	if _, err := os.Lstat(sock); err == nil {
+		t.Fatal("Close must remove the socket path")
+	}
+	noPrivDirs(t, dir)
+}
+
+func TestListenCloseKeepsReplacedPath(t *testing.T) {
+	dir := shortDir(t)
+	sock := filepath.Join(dir, "d.sock")
+	l, err := Listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(sock); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sock, []byte("other"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	if b, err := os.ReadFile(sock); err != nil || string(b) != "other" {
+		t.Fatalf("replacement file was removed or changed: %q %v", b, err)
+	}
+}
+
+func TestListenErrorLeavesNoPrivateDir(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can chown to any group")
+	}
+	dir := shortDir(t)
+	sock := filepath.Join(dir, "d.sock")
+	// A group the daemon is not in makes Lchown fail for a non-root user.
+	gid := uint32(os.Getgid()) + 4242
+	if _, err := ListenWith(sock, ListenOptions{SocketMode: 0o660, DirGID: &gid}); err == nil {
+		t.Fatal("expected a chgrp error")
+	}
+	if _, err := os.Lstat(sock); err == nil {
+		t.Fatal("final path must stay untouched on error")
+	}
+	noPrivDirs(t, dir)
+}
+
 func TestIDRejectsDotNames(t *testing.T) {
 	for _, id := range []string{".", "..", ".hidden", "-x"} {
 		if idRe.MatchString(id) {
@@ -323,5 +453,31 @@ func TestIDRejectsDotNames(t *testing.T) {
 		if !idRe.MatchString(id) {
 			t.Errorf("id %q rejected", id)
 		}
+	}
+}
+
+func TestListenSweepsALeftoverPrivateDir(t *testing.T) {
+	dir := shortDir(t)
+	left := filepath.Join(dir, privPrefix+"123")
+	if err := os.MkdirAll(filepath.Join(left, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, privPrefix+"link")
+	if err := os.Symlink(t.TempDir(), other); err != nil {
+		t.Fatal(err)
+	}
+	l, err := ListenWith(filepath.Join(dir, "s.sock"), ListenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if _, err := os.Lstat(left); !os.IsNotExist(err) {
+		t.Fatalf("leftover private dir still there: %v", err)
+	}
+	if _, err := os.Lstat(other); err != nil {
+		t.Fatalf("a link with the prefix must be left alone: %v", err)
+	}
+	if !IsPrivateSocketDir(filepath.Base(left)) || IsPrivateSocketDir("s.sock") {
+		t.Fatal("IsPrivateSocketDir")
 	}
 }

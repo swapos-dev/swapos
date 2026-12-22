@@ -249,7 +249,7 @@ process is in (pidfd + `/proc/<pid>/cgroup`, resolved once per connection), neve
 something the caller sends. `cgroup_root` therefore matters twice: with `job_user` it is required
 to start jobs, and without cgroups the job socket serves health and audit only (the daemon logs
 that at start). The socket directory is created and fixed through an open handle (a symlink is
-refused); `/run/swapos` is set to `0711` when the job socket directory lies directly below the
+refused). Sockets are bound in a private `0700` directory beside the final path, given their mode and group there and renamed into place, so the process umask is never changed; `/run/swapos` is set to `0711` when the job socket directory lies directly below the
 directory of the admin socket. The daemon refuses to start when the directory of `job_socket` is
 `/`, `/run`, `/tmp`, `/var`, `/var/run`, `/etc`, `/usr` or a direct child of one of them
 (`/run/swapos` is fine), or already exists and holds anything but the socket itself, because with

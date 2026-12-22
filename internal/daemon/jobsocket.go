@@ -173,7 +173,7 @@ func checkJobSocketDir(path, adminSocket string, jobUser bool) error {
 	}
 	for _, e := range ents {
 		name := e.Name()
-		if name == filepath.Base(path) || (dir == filepath.Clean(admin) && name == filepath.Base(adminSocket)) {
+		if name == filepath.Base(path) || api.IsPrivateSocketDir(name) || (dir == filepath.Clean(admin) && name == filepath.Base(adminSocket)) {
 			continue
 		}
 		return fmt.Errorf("job_socket %s: directory %s already holds %q; the job socket needs a directory of its own", path, dir, name)

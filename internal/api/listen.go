@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sync"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -31,9 +31,6 @@ func DefaultSocket() string {
 	}
 	return filepath.Join(os.TempDir(), fmt.Sprintf("swapos-%d", os.Getuid()), "swaposd.sock")
 }
-
-// umaskMu serializes the temporary umask change in Listen (umask is per process).
-var umaskMu sync.Mutex
 
 // Listen creates the unix socket at path with mode 0600 and returns a listener
 // that only accepts peers running as the daemon's own uid or root (SO_PEERCRED).
@@ -102,42 +99,102 @@ func ListenWith(path string, opt ListenOptions) (net.Listener, error) {
 		return nil, err
 	}
 
-	umaskMu.Lock()
-	old := syscall.Umask(int(0o777 &^ mode)) // the socket is created with its final mode from the start
-	l, err := net.Listen("unix", path)
-	syscall.Umask(old)
-	umaskMu.Unlock()
+	l, err := listenPrivate(path, dir, mode, opt)
 	if err != nil {
-		return nil, fmt.Errorf("api: listen %s: %w", path, err)
-	}
-	groupMode := opt.DirGID != nil && mode&0o070 != 0
-	if groupMode {
-		// path lies in a directory only the daemon can write to.
-		if err := os.Lchown(path, -1, int(*opt.DirGID)); err != nil {
-			l.Close()
-			return nil, fmt.Errorf("api: chgrp socket: %w", err)
-		}
-	}
-	if err := os.Chmod(path, mode); err != nil {
-		l.Close()
-		return nil, fmt.Errorf("api: chmod socket: %w", err)
-	}
-	fi, err := os.Lstat(path)
-	if err != nil || fi.Mode()&fs.ModeSocket == 0 || fi.Mode().Perm() != mode {
-		l.Close()
-		return nil, fmt.Errorf("api: socket %s is not a %04o socket after creation", path, mode)
-	}
-	if groupMode {
-		if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Gid != *opt.DirGID {
-			l.Close()
-			return nil, fmt.Errorf("api: socket %s does not have group %d after creation", path, *opt.DirGID)
-		}
+		return nil, err
 	}
 	allow := opt.Allow
 	if allow == nil {
 		allow = allowed
 	}
 	return PeerCheckedFunc(l, log.Default(), allow), nil
+}
+
+// listenPrivate binds the socket inside a private 0700 directory next to path,
+// fixes its mode and group there, then links it onto path. No process-wide
+// state (umask) is touched: nobody else can reach the socket until it is final.
+func listenPrivate(path, dir string, mode os.FileMode, opt ListenOptions) (net.Listener, error) {
+	sweepPrivate(dir)
+	priv, err := os.MkdirTemp(dir, privPrefix+"*")
+	if err != nil {
+		return nil, fmt.Errorf("api: create private socket dir: %w", err)
+	}
+	defer os.RemoveAll(priv) // after a successful rename it is empty
+	if err := os.Chmod(priv, 0o700); err != nil {
+		return nil, fmt.Errorf("api: chmod private socket dir: %w", err)
+	}
+	tmp := filepath.Join(priv, "s")
+	nl, err := net.Listen("unix", tmp)
+	if err != nil {
+		return nil, fmt.Errorf("api: listen %s (bound first at %s): %w", path, tmp, err)
+	}
+	ul := nl.(*net.UnixListener)
+	ul.SetUnlinkOnClose(false)
+	fail := func(format string, args ...any) (net.Listener, error) {
+		ul.Close()
+		return nil, fmt.Errorf(format, args...)
+	}
+	groupMode := opt.DirGID != nil && mode&0o070 != 0
+	if groupMode {
+		if err := os.Lchown(tmp, -1, int(*opt.DirGID)); err != nil {
+			return fail("api: chgrp socket: %w", err)
+		}
+	}
+	if err := os.Chmod(tmp, mode); err != nil {
+		return fail("api: chmod socket: %w", err)
+	}
+	check := func(p string) (os.FileInfo, error) {
+		fi, err := os.Lstat(p)
+		if err != nil || fi.Mode()&fs.ModeSocket == 0 || fi.Mode().Perm() != mode {
+			return nil, fmt.Errorf("api: socket %s is not a %04o socket after creation", path, mode)
+		}
+		if groupMode {
+			if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Gid != *opt.DirGID {
+				return nil, fmt.Errorf("api: socket %s does not have group %d after creation", path, *opt.DirGID)
+			}
+		}
+		return fi, nil
+	}
+	pfi, err := check(tmp)
+	if err != nil {
+		return fail("%w", err)
+	}
+	// A hard link, unlike a rename, fails when the path exists, so a second
+	// daemon that started at the same moment cannot take over the path.
+	if err := os.Link(tmp, path); err != nil {
+		return fail("api: install socket %s: %w", path, err)
+	}
+	fi, err := check(path)
+	if err == nil && !os.SameFile(pfi, fi) {
+		err = fmt.Errorf("api: socket %s is not the one just created", path)
+	}
+	if err != nil {
+		// Remove the path only if it is still our socket.
+		if cur, e := os.Lstat(path); e == nil && os.SameFile(pfi, cur) {
+			os.Remove(path)
+		}
+		return fail("%w", err)
+	}
+	return &pathListener{UnixListener: ul, path: path, fi: fi}, nil
+}
+
+// pathListener removes the final socket path on Close, like a plain unix
+// listener would, but only while the path is still the socket it created.
+type pathListener struct {
+	*net.UnixListener
+	path string
+	fi   os.FileInfo
+}
+
+// Addr reports the final path, not the private one the socket was bound at.
+func (l *pathListener) Addr() net.Addr { return &net.UnixAddr{Name: l.path, Net: "unix"} }
+
+func (l *pathListener) Close() error {
+	err := l.UnixListener.Close()
+	if cur, e := os.Lstat(l.path); e == nil && os.SameFile(l.fi, cur) {
+		os.Remove(l.path)
+	}
+	return err
 }
 
 // fixDir sets the mode (and group) of a directory the daemon owns, through an
@@ -273,3 +330,35 @@ func ServeWith(ctx context.Context, l net.Listener, h http.Handler, connContext 
 	srv.Close()
 	return err
 }
+
+// privPrefix names the private directories listenPrivate binds sockets in.
+const privPrefix = ".sock-"
+
+// sweepPrivate removes private socket directories left by a daemon that was
+// killed while it created a socket. dir is writable by the daemon only (checked
+// before), so only this uid can have made them; links and other owners are left
+// alone.
+func sweepPrivate(dir string) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if !strings.HasPrefix(e.Name(), privPrefix) {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		fi, err := os.Lstat(p)
+		if err != nil || !fi.IsDir() {
+			continue
+		}
+		if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Uid != uint32(os.Geteuid()) {
+			continue
+		}
+		os.RemoveAll(p)
+	}
+}
+
+// IsPrivateSocketDir reports whether name is a private directory ListenWith
+// uses while it creates a socket.
+func IsPrivateSocketDir(name string) bool { return strings.HasPrefix(name, privPrefix) }
