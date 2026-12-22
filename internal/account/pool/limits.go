@@ -128,6 +128,7 @@ func (p *Pool) Limited(name string, ev claude.LimitEvent) error {
 		}
 		p.eventAt[name] = ev.At
 	}
+	p.limitSeen[name] = now
 	until := minTime(ev.ResetsAt, now.Add(maxLimitHorizon))
 	windows := usage.LimitWindows(ev.RateLimitType)
 	sources := p.o.Poller != nil && p.o.Poller.HasSources()
@@ -167,6 +168,22 @@ func (p *Pool) Limited(name string, ev claude.LimitEvent) error {
 		})
 	}
 	return err
+}
+
+// LimitContradicted implements claude.LimitViewer: a usage source has a reading
+// of the account, taken after the last limit event the pool took for it, and no
+// limit hold stands. Without a usage source it is always false: the pool then
+// only forgets a limit, which is not a view of it.
+func (p *Pool) LimitContradicted(name string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.clk.Now()
+	p.reconcileLocked(now)
+	if p.o.Poller == nil || !p.o.Poller.HasSources() || p.holdUntilLocked(name).After(now) {
+		return false
+	}
+	base := p.o.Poller.Base(name)
+	return len(base.Windows) > 0 && base.FetchedAt.After(p.limitSeen[name])
 }
 
 // Unlimit drops the limit hold of an account and the poller's limit events for

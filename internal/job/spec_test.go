@@ -117,12 +117,12 @@ func TestOpenOldDBWithoutSpecsTable(t *testing.T) {
 }
 
 func TestPausedTransitions(t *testing.T) {
-	for _, from := range []State{Queued, Running, Stalled, Overrun} {
+	for _, from := range []State{Queued, Running, Stalled, Overrun, SuspendedLimit, WaitingReset} {
 		if !CanTransition(from, Paused) {
 			t.Errorf("%s → paused must be allowed", from)
 		}
 	}
-	for _, from := range []State{SuspendedLimit, WaitingReset, Done, Failed, Cancelled} {
+	for _, from := range []State{Done, Failed, Cancelled} {
 		if CanTransition(from, Paused) {
 			t.Errorf("%s → paused must be refused", from)
 		}

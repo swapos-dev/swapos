@@ -145,6 +145,11 @@ func TestChildSubmitRefusedBelowAStoppedAncestor(t *testing.T) {
 	}
 }
 
+// idleRuntime runs nothing: the jobs here are only queued, and a kill stops them.
+type idleRuntime struct{ supervisor.Runtime }
+
+func (idleRuntime) Stop(context.Context, *job.Job) error { return nil }
+
 type quietNotifier struct{}
 
 func (quietNotifier) Notify(context.Context, string, job.Event) error { return nil }
@@ -164,7 +169,7 @@ func TestJobKillIsNotReportedToTheKiller(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	sup := supervisor.New(supervisor.DefaultConfig(), st, clock.Real{}, nil, nil, quietNotifier{})
+	sup := supervisor.New(supervisor.DefaultConfig(), st, clock.Real{}, nil, idleRuntime{}, quietNotifier{})
 	jobs := NewJobHandler(Combine(sup, st), "v", JobSocketConfig{Cgroups: true})
 	for _, id := range []string{"a", "leaf"} {
 		if r := callAs(jobs, "p", "POST", "/v1/jobs/"+id+"/kill", `{"reason":"enough"}`); r.code != 200 {

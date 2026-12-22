@@ -109,7 +109,12 @@ func TestNoAccountAfterAKillWaitsForOne(t *testing.T) {
 			if op == "reconcile" {
 				op = "restart"
 			}
-			rt.errs[op], rt.errs["start"] = noAccount, noAccount
+			// The launch after a nudge's wait is a nudge, with its prompt.
+			launch := "start"
+			if c.op == "nudge" {
+				launch = "nudge"
+			}
+			rt.errs[op], rt.errs[launch] = noAccount, noAccount
 			e.clk.Advance(10 * time.Minute)
 			var err error
 			if c.op == "reconcile" {
@@ -132,14 +137,17 @@ func TestNoAccountAfterAKillWaitsForOne(t *testing.T) {
 					t.Fatalf("state %s (%s)", st, e.get("a").Reason)
 				}
 			}
-			if n := e.rt.count("start"); n < 4 {
+			if n := e.rt.count(launch); n < 4 {
 				t.Fatalf("not retried: %v", e.rt.calls)
 			}
-			delete(rt.errs, "start")
+			delete(rt.errs, launch)
 			e.probe.obs["a"] = &Observation{ProcessAlive: true}
 			e.step(5 * time.Minute)
 			if st := e.state("a"); st != job.Running {
 				t.Fatalf("state %s", st)
+			}
+			if c.op == "nudge" && e.rt.count("start") != 1 {
+				t.Fatalf("a nudge's wait must end in a nudge: %v", e.rt.calls)
 			}
 		})
 	}

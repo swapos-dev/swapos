@@ -176,7 +176,7 @@ func (r *Runtime) Adopt(ctx context.Context, j *job.Job) (adopted bool, err erro
 		return false, err
 	}
 
-	e := &jobEntry{cg: cg, proc: proc, session: session, flock: fl, started: c.Clock.Now(), done: make(chan struct{})}
+	e := &jobEntry{cg: cg, proc: proc, session: session, flock: fl, started: c.Clock.Now(), done: make(chan struct{}), adopted: true}
 	r.mu.Lock()
 	r.jobs[j.ID] = e
 	r.mu.Unlock()

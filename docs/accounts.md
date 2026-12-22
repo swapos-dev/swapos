@@ -484,7 +484,9 @@ for everyone only as follows (ADR-0014 §5):
 - With **no usage source** enabled nothing can confirm the event: other jobs see
   the account limited for the 10 minutes only, never to the event's reset, and
   swaposd logs that. The job that wrote the entry is suspended by its own
-  supervisor until the reset it read (capped at 7 days). The same transcript
+  supervisor until the reset it read (capped at 7 days): its agent is stopped, and
+  before that time it is resumed on another account only, never on this one
+  (`docs/swaposd.md`, "Stopping, limits and runtime"). The same transcript
   entry, handed over again on later ticks, does not renew the hold.
 - An event whose reset is more than 6 hours away while the account's latest
   reading for that window is below 50 % is logged as a warning.

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -282,30 +283,83 @@ func (s *Store) query(ctx context.Context, q string, a ...any) ([]*Job, error) {
 }
 
 // LastLaunchEvent returns the newest event of a job that says how its launches
-// stand: EvLaunchFailed, EvLaunchOK, or a transition to queued (a new run). It
-// reads from the end of the timeline and returns at the first such event; child
-// events and other kinds are not loaded. Without one (a job that never failed a
-// launch nor was queued again) the index is walked over the whole timeline.
+// stand: EvLaunchFailed, EvLaunchOK, or a transition to queued (a new run). See
+// LastRunEvent.
 func (s *Store) LastLaunchEvent(ctx context.Context, jobID string) (Event, bool, error) {
+	return s.LastRunEvent(ctx, jobID, EvLaunchFailed, EvLaunchOK)
+}
+
+// LastRunEvent returns the newest event of a job that is of one of the kinds, or
+// is a transition to queued (a new run, which ends whatever the kinds counted).
+// It reads from the end of the timeline and returns at the first such event;
+// child events and other kinds are not loaded. Without one (a job that has none
+// of the kinds and was never queued again) the index is walked over the whole
+// timeline.
+func (s *Store) LastRunEvent(ctx context.Context, jobID string, kinds ...string) (Event, bool, error) {
+	var found Event
+	ok := false
+	err := s.scanBack(ctx, jobID, append(kinds, EvState), func(e Event) bool {
+		// A state event is judged by its parsed target: a reason may quote anything.
+		if to, parsed := TransitionTarget(e.Detail); e.Kind != EvState || (parsed && to == Queued) {
+			found, ok = e, true
+			return false
+		}
+		return true
+	})
+	return found, ok, err
+}
+
+// LastEventOf returns the newest event of a job that is of one of the kinds.
+func (s *Store) LastEventOf(ctx context.Context, jobID string, kinds ...string) (Event, bool, error) {
+	var found Event
+	ok := false
+	err := s.scanBack(ctx, jobID, kinds, func(e Event) bool {
+		found, ok = e, true
+		return false
+	})
+	return found, ok, err
+}
+
+// RunStateEvents returns the state events of a job since it was last queued
+// (that transition excluded), oldest first.
+func (s *Store) RunStateEvents(ctx context.Context, jobID string) ([]Event, error) {
+	var out []Event
+	err := s.scanBack(ctx, jobID, []string{EvState}, func(e Event) bool {
+		if to, ok := TransitionTarget(e.Detail); ok && to == Queued {
+			return false
+		}
+		out = append(out, e)
+		return true
+	})
+	slices.Reverse(out)
+	return out, err
+}
+
+// scanBack calls fn on the job's events of the given kinds, newest first, until
+// it returns false. fn must not use the store: the connection is busy.
+func (s *Store) scanBack(ctx context.Context, jobID string, kinds []string, fn func(Event) bool) error {
+	a := []any{jobID}
+	for _, k := range kinds {
+		a = append(a, k)
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT id, job_id, at, kind, detail FROM events
-		WHERE job_id = ? AND kind IN (?, ?, ?) ORDER BY id DESC`, jobID, EvLaunchFailed, EvLaunchOK, EvState)
+		WHERE job_id = ? AND kind IN (`+strings.TrimSuffix(strings.Repeat("?,", len(kinds)), ",")+`) ORDER BY id DESC`, a...)
 	if err != nil {
-		return Event{}, false, err
+		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var e Event
 		var at int64
 		if err := rows.Scan(&e.ID, &e.JobID, &at, &e.Kind, &e.Detail); err != nil {
-			return Event{}, false, err
+			return err
 		}
-		// A state event is judged by its parsed target: a reason may quote anything.
-		if to, ok := TransitionTarget(e.Detail); e.Kind != EvState || (ok && to == Queued) {
-			e.At = tm(at)
-			return e, true, nil
+		e.At = tm(at)
+		if !fn(e) {
+			return nil
 		}
 	}
-	return Event{}, false, rows.Err()
+	return rows.Err()
 }
 
 // Events returns a job's timeline, oldest first.

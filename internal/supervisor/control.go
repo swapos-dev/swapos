@@ -31,8 +31,8 @@ func (s *Supervisor) SubmitWithSpec(ctx context.Context, sp Spec, rs job.RunSpec
 	return j, nil
 }
 
-// Pause stops an active job (its session stays resumable) and holds it in the
-// paused state. Tick ignores paused jobs until Resume.
+// Pause stops a job (its session stays resumable) and holds it in the paused
+// state, whether it runs, is queued or waits for a limit reset or an account. Tick ignores paused jobs until Resume.
 func (s *Supervisor) Pause(ctx context.Context, id, reason string) error {
 	return s.locked(ctx, id, func(j *job.Job) error { return s.pause(ctx, j, reason) })
 }
@@ -41,11 +41,6 @@ func (s *Supervisor) pause(ctx context.Context, j *job.Job, reason string) error
 	id := j.ID
 	if !job.CanTransition(j.State, job.Paused) {
 		return fmt.Errorf("%w: job %s is %s, cannot pause", ErrInvalidState, id, j.State)
-	}
-	if j.State.Active() {
-		if err := s.rt.Stop(ctx, j); err != nil {
-			return err
-		}
 	}
 	return s.move(ctx, j, job.Paused, orDefault(reason, "paused by user"))
 }

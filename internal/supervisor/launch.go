@@ -72,18 +72,23 @@ func (s *Supervisor) launchFailed(ctx context.Context, j *job.Job, lerr error) e
 	if n < s.cfg.MaxLaunchFailures {
 		return errors.Join(lerr, s.store.AddEvents(ctx, e))
 	}
-	// Whatever the attempts left behind goes first. A job whose agent may still
-	// run, or one that is someone else's, is not declared failed: the stop is
-	// tried again after the next attempt.
-	serr := s.rt.Stop(ctx, j)
-	if serr != nil && (j.State.Active() || errors.Is(serr, ErrHeldElsewhere)) {
-		return errors.Join(lerr, serr, s.store.AddEvents(ctx, e))
+	// Whatever the attempts left behind goes first, also for a job that is not
+	// active. A job whose agent may still run, or one that is someone else's, is
+	// not declared failed: the stop is tried again after the next attempt.
+	if !j.State.Active() { // move stops an active one itself
+		if serr := s.stop(ctx, j, job.Failed); serr != nil {
+			return errors.Join(lerr, serr, s.store.AddEvents(ctx, e))
+		}
 	}
 	// The error stays in the launch.failed event, which is not forwarded: the
 	// reason reaches the parent job and its wake prompt, and the error may name
 	// accounts or the daemon's paths.
 	reason := fmt.Sprintf("launch failed %d times in a row (see the timeline's %s events)", n, job.EvLaunchFailed)
-	return errors.Join(lerr, serr, s.move(ctx, j, job.Failed, reason, e))
+	err = s.move(ctx, j, job.Failed, reason, e)
+	if isStopError(err) {
+		err = errors.Join(err, s.store.AddEvents(ctx, e))
+	}
+	return errors.Join(lerr, err)
 }
 
 // launchOK returns the event that ends a run of failed launches, if there is one.

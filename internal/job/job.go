@@ -4,6 +4,7 @@ package job
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -30,9 +31,9 @@ const (
 var transitions = map[State][]State{
 	Queued:         {Running, Failed, Cancelled, Paused}, // Failed: refused at start for a permanent reason
 	Running:        {SuspendedLimit, Stalled, Overrun, Done, Failed, Cancelled, Paused},
-	SuspendedLimit: {WaitingReset, Running, Cancelled},
-	WaitingReset:   {Running, Failed, Cancelled},
-	Stalled:        {Running, SuspendedLimit, Failed, Cancelled, Paused},
+	SuspendedLimit: {WaitingReset, Running, Cancelled, Paused},
+	WaitingReset:   {Running, Failed, Cancelled, Paused},
+	Stalled:        {Running, SuspendedLimit, Done, Failed, Cancelled, Paused},
 	Overrun:        {Running, SuspendedLimit, Stalled, Done, Failed, Cancelled, Paused},
 	Paused:         {Queued, Cancelled},
 	// Failed → Queued and Cancelled → Queued exist only for an explicit retry
@@ -43,10 +44,20 @@ var transitions = map[State][]State{
 	Cancelled: {Queued},
 }
 
+// Transitions returns a copy of the table of allowed transitions.
+func Transitions() map[State][]State {
+	out := make(map[State][]State, len(transitions))
+	for from, to := range transitions {
+		out[from] = slices.Clone(to)
+	}
+	return out
+}
+
 // Terminal reports whether no further transition is possible.
 func (s State) Terminal() bool { return s == Done || s == Failed || s == Cancelled }
 
-// Active reports whether the job has a live agent process.
+// Active reports whether the job may have a live agent process. A job in any
+// other state has none (ADR-0006, addendum).
 func (s State) Active() bool { return s == Running || s == Stalled || s == Overrun }
 
 // CanTransition reports whether from → to is allowed.
@@ -118,6 +129,13 @@ const (
 	// "n=<failures in a row> max=<cap>". EvLaunchOK ends such a run of failures.
 	EvLaunchFailed = "launch.failed"
 	EvLaunchOK     = "launch.ok"
+	// EvLimit counts limit suspensions. The detail starts with
+	// "n=<in a row without agent output> total=<since the job was queued>";
+	// n=0 records that the agent produced output again.
+	EvLimit = "limit.count"
+	// EvStopFailed: the job's process tree could not be confirmed gone, so the job
+	// did not leave its state. Recorded once until the state changes.
+	EvStopFailed = "stop.failed"
 
 	// EvChildSelf is a child's event that its parent caused itself (it killed the
 	// child). It is on the parent's timeline like EvChild, but is never delivered
@@ -159,6 +177,15 @@ func (j *Job) Transition(to State, reason string, now time.Time) (Event, error) 
 		j.FinishedAt = time.Time{} // retried
 	}
 	return Event{JobID: j.ID, At: now, Kind: EvState, Detail: fmt.Sprintf("%s → %s: %s", from, to, reason)}, nil
+}
+
+// TransitionSource returns the state a state event's detail moved from.
+func TransitionSource(detail string) (State, bool) {
+	if _, ok := TransitionTarget(detail); !ok {
+		return "", false
+	}
+	from, _, _ := strings.Cut(detail, " → ")
+	return State(from), true
 }
 
 // TransitionTarget returns the state a state event's detail ("from → to:
