@@ -455,3 +455,29 @@ func TestIDRejectsDotNames(t *testing.T) {
 		}
 	}
 }
+
+func TestListenSweepsALeftoverPrivateDir(t *testing.T) {
+	dir := shortDir(t)
+	left := filepath.Join(dir, privPrefix+"123")
+	if err := os.MkdirAll(filepath.Join(left, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, privPrefix+"link")
+	if err := os.Symlink(t.TempDir(), other); err != nil {
+		t.Fatal(err)
+	}
+	l, err := ListenWith(filepath.Join(dir, "s.sock"), ListenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if _, err := os.Lstat(left); !os.IsNotExist(err) {
+		t.Fatalf("leftover private dir still there: %v", err)
+	}
+	if _, err := os.Lstat(other); err != nil {
+		t.Fatalf("a link with the prefix must be left alone: %v", err)
+	}
+	if !IsPrivateSocketDir(filepath.Base(left)) || IsPrivateSocketDir("s.sock") {
+		t.Fatal("IsPrivateSocketDir")
+	}
+}

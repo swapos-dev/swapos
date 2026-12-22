@@ -138,12 +138,9 @@ func TestRigReturnsOnlyWhenTheJobSocketIsServing(t *testing.T) {
 	}
 }
 
-// waitJobSocketServing waits until the daemon has opened its job socket. The admin
-// socket answers first, and api.ListenWith changes the umask of the whole process
-// while it creates a socket: a test that made a directory or a file in that moment
-// (the job's working dir, a script) would get it without the owner's execute bit,
-// and the job would fail to start with "fork/exec ...: permission denied". The log
-// line is written after ListenWith has restored the umask.
+// waitJobSocketServing waits until the daemon has opened its job socket, so a
+// test starts work only once the daemon is fully up (the admin socket answers
+// first).
 func waitJobSocketServing(t *testing.T, logs *syncBuf, done <-chan error) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)

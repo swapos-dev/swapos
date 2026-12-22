@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -110,10 +111,11 @@ func ListenWith(path string, opt ListenOptions) (net.Listener, error) {
 }
 
 // listenPrivate binds the socket inside a private 0700 directory next to path,
-// fixes its mode and group there, then renames it onto path. No process-wide
+// fixes its mode and group there, then links it onto path. No process-wide
 // state (umask) is touched: nobody else can reach the socket until it is final.
 func listenPrivate(path, dir string, mode os.FileMode, opt ListenOptions) (net.Listener, error) {
-	priv, err := os.MkdirTemp(dir, ".sock-*")
+	sweepPrivate(dir)
+	priv, err := os.MkdirTemp(dir, privPrefix+"*")
 	if err != nil {
 		return nil, fmt.Errorf("api: create private socket dir: %w", err)
 	}
@@ -124,7 +126,7 @@ func listenPrivate(path, dir string, mode os.FileMode, opt ListenOptions) (net.L
 	tmp := filepath.Join(priv, "s")
 	nl, err := net.Listen("unix", tmp)
 	if err != nil {
-		return nil, fmt.Errorf("api: listen %s: %w", path, err)
+		return nil, fmt.Errorf("api: listen %s (bound first at %s): %w", path, tmp, err)
 	}
 	ul := nl.(*net.UnixListener)
 	ul.SetUnlinkOnClose(false)
@@ -157,7 +159,9 @@ func listenPrivate(path, dir string, mode os.FileMode, opt ListenOptions) (net.L
 	if err != nil {
 		return fail("%w", err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	// A hard link, unlike a rename, fails when the path exists, so a second
+	// daemon that started at the same moment cannot take over the path.
+	if err := os.Link(tmp, path); err != nil {
 		return fail("api: install socket %s: %w", path, err)
 	}
 	fi, err := check(path)
@@ -326,3 +330,35 @@ func ServeWith(ctx context.Context, l net.Listener, h http.Handler, connContext 
 	srv.Close()
 	return err
 }
+
+// privPrefix names the private directories listenPrivate binds sockets in.
+const privPrefix = ".sock-"
+
+// sweepPrivate removes private socket directories left by a daemon that was
+// killed while it created a socket. dir is writable by the daemon only (checked
+// before), so only this uid can have made them; links and other owners are left
+// alone.
+func sweepPrivate(dir string) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if !strings.HasPrefix(e.Name(), privPrefix) {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		fi, err := os.Lstat(p)
+		if err != nil || !fi.IsDir() {
+			continue
+		}
+		if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Uid != uint32(os.Geteuid()) {
+			continue
+		}
+		os.RemoveAll(p)
+	}
+}
+
+// IsPrivateSocketDir reports whether name is a private directory ListenWith
+// uses while it creates a socket.
+func IsPrivateSocketDir(name string) bool { return strings.HasPrefix(name, privPrefix) }
