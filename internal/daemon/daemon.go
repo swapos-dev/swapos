@@ -177,6 +177,15 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 		rcfg.OnReleaseError = func(id, account string, err error) {
 			log.Error("release of the account run copy failed; the copy is kept", "job", id, "account", account, "error", err)
 		}
+		// Told when the reaper starts retrying a failed kill, and when it gives up:
+		// once each, on the log and on the job's timeline.
+		rcfg.OnReapEvent = func(id, account, detail string) {
+			log.Warn("job processes could not be killed; the account run copy is held", "job", id, "account", account, "detail", detail)
+			ev := job.Event{JobID: id, At: time.Now(), Kind: job.EvReapRetry, Detail: detail}
+			if err := store.AddEvents(ctx, ev); err != nil {
+				log.Warn("cannot record the reaper event", "job", id, "error", err)
+			}
+		}
 		iw := &insecureWatcher{src: mat, log: log}
 		insCtx, stopIns := context.WithCancel(ctx)
 		defer stopIns()
@@ -264,6 +273,10 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 			OpenHandoff:  rt.OpenHandoff,   // per-job state dir with job_user, else <state_dir>/handoff
 			Clock:        clock.Real{},
 			Ledger:       lstore,
+			// Told once per job and reason: the job's transcript went past a bound.
+			OnDegraded: func(id, reason string) {
+				log.Warn("transcript probe degraded for a job; the job is not failed", "job", id, "reason", reason)
+			},
 
 			WaitingOnChild: waitingOnChild(store, clock.Real{}, cfg.supervisorConfig().StallAfter, log),
 		}),

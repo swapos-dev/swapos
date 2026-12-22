@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"os"
 	"os/user"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -461,13 +462,55 @@ var lookupHome = func(uid int) (string, error) {
 	return u.HomeDir, nil
 }
 
+// JobHomeDir is where swaposd records the HOME of every job it starts, one file
+// <JobHomeDir>/<job-id> holding the path (ADR-0014 §4). The directory and the files
+// are root-owned and closed to the job user. A variable so tests can point
+// elsewhere; production code never changes it.
+var JobHomeDir = "/run/swapos/job-home"
+
+// procCgroupFile is the process's own cgroup membership; a variable for tests.
+var procCgroupFile = "/proc/self/cgroup"
+
+var jobIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// jobIDFromCgroup returns the job id of the process's cgroup: the last element of
+// the cgroup v2 path (<cgroup_root>/<job-id>). A job cannot leave or rename its
+// cgroup (ADR-0014 §6), so unlike $SWAPOS_JOB_ID it cannot be changed from inside.
+func jobIDFromCgroup() string {
+	f, err := os.Open(procCgroupFile)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, 64<<10))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if p, ok := strings.CutPrefix(line, "0::"); ok {
+			id := path.Base(path.Clean(strings.TrimSpace(p)))
+			if id != "/" && id != "." && !strings.Contains(id, "..") && jobIDRe.MatchString(id) {
+				return id
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
 // homeDir is the home directory `~` in path patterns stands for. In job mode it
-// is the passwd home of the euid: $HOME is job-controlled (a project settings
-// `env` key can set it), so honouring it would let a job move "~/.ssh/**" gates
-// to a directory of its choice. If the lookup fails in job mode, "~" stays
-// unexpanded and matches nothing. Outside job mode it is $HOME as before.
+// is the job's HOME as the daemon recorded it (registeredJobHome), else the passwd
+// home of the euid: $HOME is job-controlled (a project settings `env` key can set
+// it), so honouring it would let a job move "~/.ssh/**" gates to a directory of
+// its choice. If both fail in job mode, "~" stays unexpanded and matches nothing.
+// Outside job mode it is $HOME as before.
 func homeDir() string {
 	if JobMode() {
+		// The job's own HOME, as the daemon set it (SWAPOS-75): never read from the
+		// environment, which the job controls.
+		if h, ok := registeredJobHome(); ok {
+			return h
+		}
 		h, err := lookupHome(geteuid())
 		if err != nil {
 			return ""

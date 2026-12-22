@@ -50,6 +50,15 @@ type ProbeConfig struct {
 	// MaxWindow is the most of a transcript the probe reads: the last MaxWindow
 	// bytes (ADR-0014 §5). Default DefaultMaxWindow (64 MiB).
 	MaxWindow int64
+	// TickBudget is the most transcript bytes read for one job in one Observe,
+	// main file and sub-agent files together (SWAPOS-83): a job with a huge
+	// backlog cannot hold the supervisor tick. What is left is read on the next
+	// tick, where each file stopped. Default DefaultTickBudget (8 MiB).
+	TickBudget int64
+	// OnDegraded, when set, is told once per job and reason that the probe gave up
+	// part of its view of that job because the job's transcript exceeded a bound
+	// (Probe.Degraded lists them). The job is not failed for it.
+	OnDegraded func(jobID, reason string)
 	// StoreRoot is the session store directory ("projects"). When set, transcripts,
 	// sub-agent files and meta files are opened through os.Root below it, one
 	// directory at a time, so a symlinked <slug> or <session> directory cannot
@@ -109,6 +118,9 @@ func NewProbe(cfg ProbeConfig) *Probe {
 	if cfg.MaxWindow <= 0 {
 		cfg.MaxWindow = DefaultMaxWindow
 	}
+	if cfg.TickBudget <= 0 {
+		cfg.TickBudget = DefaultTickBudget
+	}
 	return &Probe{cfg: cfg, jobs: map[string]*jobState{}}
 }
 
@@ -124,6 +136,18 @@ type jobState struct {
 	subDir string
 	files  map[string]*fileState
 	stat   statSample
+	// agents maps the sub-agent files seen in the directory to the parent's
+	// tool_use id from their meta file (see followSubagents).
+	agents map[string]*agentInfo
+	// degraded holds the reasons the probe's view of this job is partial.
+	degraded map[string]bool
+}
+
+// agentInfo is what is known of one agent-<id>.jsonl: the Task tool_use id of the
+// parent that started it, once its meta file was read, and how often that failed.
+type agentInfo struct {
+	toolUseID string
+	tries     int
 }
 
 type fileState struct {
@@ -136,20 +160,26 @@ type fileState struct {
 	limit     bool
 	limitAt   time.Time
 	resetAt   time.Time
-	pending   map[string]time.Time // tool_use id -> timestamp, no result yet
-	ctxTokens int64                // latest main-chain usage seen (main file only)
+	pending   map[string]time.Time // tool_use id -> timestamp, no result yet (main file only)
+	// tasks holds the ids of the main file's Task (sub-agent) tool calls with the
+	// time they were made; followSubagents maps them to agent files.
+	tasks     map[string]time.Time
+	dropped   bool  // a tool_use id was not kept (cap or length): the probe is degraded
+	ctxTokens int64 // latest main-chain usage seen (main file only)
 	ctxModel  string
 	ctxTried  bool // ContextUsage fallback already ran for this file
 }
 
-func newFileState() *fileState { return &fileState{pending: map[string]time.Time{}} }
+func newFileState() *fileState {
+	return &fileState{pending: map[string]time.Time{}, tasks: map[string]time.Time{}}
+}
 
 func (p *Probe) state(id string) *jobState {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	js := p.jobs[id]
 	if js == nil {
-		js = &jobState{files: map[string]*fileState{}}
+		js = &jobState{files: map[string]*fileState{}, agents: map[string]*agentInfo{}, degraded: map[string]bool{}}
 		p.jobs[id] = js
 	}
 	return js
@@ -205,18 +235,28 @@ func (p *Probe) observe(j *job.Job) (supervisor.Observation, error) {
 		js.subDir = filepath.Join(strings.TrimSuffix(path, ".jsonl"), "subagents")
 	}
 	main := js.file(path)
-	if err := p.read(j.ID, main, path, true, now); err != nil {
+	// One budget for the job's transcripts per tick (SWAPOS-83): the main file may
+	// use three quarters of it, so that sub-agent files are never starved, and what
+	// it leaves goes on to them. Unread bytes wait for the next tick.
+	budget := p.cfg.TickBudget
+	mainBudget := budget - budget/4
+	left := mainBudget
+	if err := p.read(j.ID, main, path, true, now, &left); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return obs, nil
 		}
 		return obs, err
 	}
-	for _, n := range p.subagentNames(js) {
+	subBudget := budget - (mainBudget - left)
+	for _, n := range p.followSubagents(js, main) {
 		sp := filepath.Join(js.subDir, n)
 		if js.files[sp] == nil && len(js.files) > maxSubagentFiles {
 			break // the cap holds the memory a job can make us keep
 		}
-		_ = p.read(j.ID, js.file(sp), sp, false, now) // a sub-agent file vanishing is not an error
+		_ = p.read(j.ID, js.file(sp), sp, false, now, &subBudget) // a sub-agent file vanishing is not an error
+	}
+	if main.dropped {
+		p.markDegraded(j.ID, js, "tool calls over the tracking bounds: the tool timeout may be late")
 	}
 	if p.cfg.Ledger != nil {
 		_ = p.cfg.Ledger.Flush(j.ID) // errors reach Ledger.OnError; observing goes on
@@ -296,25 +336,69 @@ func (p *Probe) open(path string) (*os.File, os.FileInfo, error) {
 	return openUntrusted(path)
 }
 
+// markDegraded records, once per job and reason, that the probe's view of the job
+// is partial, and tells OnDegraded.
+func (p *Probe) markDegraded(jobID string, js *jobState, reason string) {
+	if js.degraded[reason] {
+		return
+	}
+	js.degraded[reason] = true
+	if p.cfg.OnDegraded != nil {
+		p.cfg.OnDegraded(jobID, reason)
+	}
+}
+
+// Degraded lists why the probe's view of the job is partial: a bound on what a
+// job's transcript can make the probe keep was hit. It is empty for a healthy job.
+func (p *Probe) Degraded(jobID string) []string {
+	p.mu.Lock()
+	js := p.jobs[jobID]
+	p.mu.Unlock()
+	if js == nil {
+		return nil
+	}
+	js.mu.Lock()
+	defer js.mu.Unlock()
+	out := make([]string, 0, len(js.degraded))
+	for r := range js.degraded {
+		out = append(out, r)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // subagentNames lists agent-*.jsonl regular files of the job's sub-agent
 // directory. The directory is job-writable: it is opened without following
 // symlinks, read in batches, and at most maxSubagentScan entries are examined
-// and maxSubagentFiles names returned. Entries that are not regular files
+// and maxSubagentIndex names returned. Entries that are not regular files
 // (FIFOs, symlinks, directories) are skipped without being opened.
 func (p *Probe) subagentNames(js *jobState) []string {
+	names, _ := p.scanSubagents(js)
+	return names
+}
+
+// scanSubagents is subagentNames that also returns the agent files (by their
+// agent-<id>.jsonl name) that have an agent-<id>.meta.json beside them.
+func (p *Probe) scanSubagents(js *jobState) (names []string, hasMeta map[string]bool) {
 	d, err := openDir(p.cfg.StoreRoot, js.subDir)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	defer d.Close()
-	var names []string
-	for scanned := 0; scanned < maxSubagentScan && len(names) < maxSubagentFiles; {
+	hasMeta = map[string]bool{}
+	for scanned := 0; scanned < maxSubagentScan && len(names) < maxSubagentIndex; {
 		ents, err := d.ReadDir(128)
 		for _, de := range ents {
 			scanned++
 			n := de.Name()
-			if de.Type().IsRegular() && strings.HasPrefix(n, "agent-") && strings.HasSuffix(n, ".jsonl") && len(names) < maxSubagentFiles {
+			if !de.Type().IsRegular() || !strings.HasPrefix(n, "agent-") {
+				continue
+			}
+			switch {
+			case strings.HasSuffix(n, ".jsonl") && len(names) < maxSubagentIndex:
 				names = append(names, n)
+			case strings.HasSuffix(n, ".meta.json") && len(hasMeta) < maxSubagentIndex:
+				hasMeta[strings.TrimSuffix(n, ".meta.json")+".jsonl"] = true
 			}
 		}
 		if err != nil { // io.EOF or a read error: stop either way
@@ -322,7 +406,69 @@ func (p *Probe) subagentNames(js *jobState) []string {
 		}
 	}
 	sort.Strings(names)
-	return names
+	return names, hasMeta
+}
+
+// followSubagents picks the sub-agent files to read this tick, at most
+// maxSubagentFiles. A job can make a directory far larger than that, so the first
+// names in alphabetical order are no choice: the files the probe follows are
+//
+//  1. those it already follows,
+//  2. then those whose meta file (agent-<id>.meta.json, "toolUseId") names a Task
+//     tool call of the main transcript, the newest call first: these are the
+//     sub-agents the parent is waiting for,
+//  3. then the rest, in name order.
+//
+// Meta files are read maxMetaReads at a time and remembered, so a big directory is
+// indexed over a few ticks, not opened every tick.
+func (p *Probe) followSubagents(js *jobState, main *fileState) []string {
+	names, hasMeta := p.scanSubagents(js)
+	if len(names) == 0 {
+		return nil
+	}
+	present := make(map[string]bool, len(names))
+	reads := 0
+	for _, n := range names {
+		present[n] = true
+		ai := js.agents[n]
+		if ai == nil {
+			if len(js.agents) >= maxSubagentIndex {
+				continue // the index holds the memory a job can make us keep
+			}
+			ai = &agentInfo{}
+			js.agents[n] = ai
+		}
+		if ai.toolUseID == "" && hasMeta[n] && ai.tries < maxMetaTries && reads < maxMetaReads {
+			reads++
+			ai.tries++
+			ai.toolUseID = p.readToolUseID(filepath.Join(js.subDir, strings.TrimSuffix(n, ".jsonl")+".meta.json"))
+		}
+	}
+	for n := range js.agents {
+		if !present[n] {
+			delete(js.agents, n)
+		}
+	}
+	var followed, mapped, rest []string
+	for _, n := range names {
+		switch ai := js.agents[n]; {
+		case js.files[filepath.Join(js.subDir, n)] != nil:
+			followed = append(followed, n)
+		case ai != nil && ai.toolUseID != "" && !main.tasks[ai.toolUseID].IsZero():
+			mapped = append(mapped, n)
+		default:
+			rest = append(rest, n)
+		}
+	}
+	sort.SliceStable(mapped, func(i, k int) bool {
+		return main.tasks[js.agents[mapped[i]].toolUseID].After(main.tasks[js.agents[mapped[k]].toolUseID])
+	})
+	out := append(followed, mapped...)
+	out = append(out, rest...)
+	if len(out) > maxSubagentFiles {
+		out = out[:maxSubagentFiles]
+	}
+	return out
 }
 
 func (js *jobState) file(path string) *fileState {
@@ -360,7 +506,15 @@ func (p *Probe) busy(js *jobState, j *job.Job, now time.Time) (busy, pending boo
 }
 
 // read consumes the bytes appended to path since the last call.
-func (p *Probe) read(jobID string, fs_ *fileState, path string, isMain bool, now time.Time) error {
+//
+// budget is the number of bytes this call may still read (shared by the job's
+// files for one Observe); it is lowered by what is read. When it is used up the
+// call returns and the next one continues at the stored offset. At least one chunk
+// is read per call, so a file always makes progress.
+func (p *Probe) read(jobID string, fs_ *fileState, path string, isMain bool, now time.Time, budget *int64) error {
+	if *budget <= 0 {
+		return nil
+	}
 	f, info, err := p.open(path)
 	if err != nil {
 		return err
@@ -388,7 +542,7 @@ func (p *Probe) read(jobID string, fs_ *fileState, path string, isMain bool, now
 	fs_.info = info
 	for {
 		remaining := info.Size() - fs_.off
-		if remaining <= 0 {
+		if remaining <= 0 || *budget <= 0 {
 			return nil
 		}
 		buf := make([]byte, min(maxTail, remaining))
@@ -399,6 +553,7 @@ func (p *Probe) read(jobID string, fs_ *fileState, path string, isMain bool, now
 			}
 			return nil
 		}
+		*budget -= int64(n)
 		chunk := buf[:n]
 		last := bytes.LastIndexByte(chunk, '\n')
 		if last < 0 {
@@ -469,10 +624,10 @@ func (f *fileState) apply(e *entry, isMain bool, now time.Time) {
 		if e.Message != nil && e.Message.Model != "<synthetic>" {
 			f.limit, f.resetAt = false, time.Time{}
 		}
-		for _, b := range blocks {
-			if b.Type == "tool_use" && b.ID != "" {
-				if len(f.pending) < maxPending { // a job could open calls without end
-					f.pending[b.ID] = ts
+		if isMain { // only the main file's open calls matter (ToolStartedAt)
+			for _, b := range blocks {
+				if b.Type == "tool_use" && b.ID != "" {
+					f.noteToolUse(&b, ts)
 				}
 			}
 		}
@@ -485,7 +640,35 @@ func (f *fileState) apply(e *entry, isMain bool, now time.Time) {
 	}
 }
 
-// readToolUseID reads the parent's tool_use id from agent-<id>.meta.json.
+// taskTools name the tool calls that start a sub-agent.
+var taskTools = map[string]bool{"Task": true, "Agent": true}
+
+// noteToolUse keeps the id of an open tool call, and of a Task call. A job writes
+// its own transcript, so the number and the length of ids are bounded: over a
+// bound the id is not kept, which is remembered in dropped (the probe is then
+// degraded for the job, see Probe.Degraded). The set kept stays bounded, and a
+// healthy job never reaches the bounds.
+func (f *fileState) noteToolUse(b *block, ts time.Time) {
+	if len(b.ID) > maxToolUseIDLen {
+		f.dropped = true
+		return
+	}
+	if _, known := f.pending[b.ID]; !known && len(f.pending) >= maxPending {
+		f.dropped = true
+		return
+	}
+	f.pending[b.ID] = ts
+	if taskTools[b.Name] {
+		if _, known := f.tasks[b.ID]; known || len(f.tasks) < maxTasks {
+			f.tasks[b.ID] = ts
+		} else {
+			f.dropped = true
+		}
+	}
+}
+
+// readToolUseID reads the parent's tool_use id from agent-<id>.meta.json. An id
+// longer than maxToolUseIDLen is ignored.
 func (p *Probe) readToolUseID(path string) string {
 	b, err := readUntrustedFile(func() (*os.File, os.FileInfo, error) { return p.open(path) }, maxMetaBytes)
 	if err != nil {
@@ -495,6 +678,9 @@ func (p *Probe) readToolUseID(path string) string {
 		ToolUseID string `json:"toolUseId"`
 	}
 	_ = json.Unmarshal(b, &m)
+	if len(m.ToolUseID) > maxToolUseIDLen {
+		return ""
+	}
 	return m.ToolUseID
 }
 

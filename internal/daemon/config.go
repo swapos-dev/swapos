@@ -18,6 +18,7 @@ import (
 
 	"github.com/swapos-dev/swapos/internal/api"
 	"github.com/swapos-dev/swapos/internal/notify"
+	"github.com/swapos-dev/swapos/internal/policy"
 )
 
 // DefaultConfigPath is read when --config is not given. It may be missing.
@@ -148,6 +149,10 @@ type Config struct {
 	// removed once the job is finished. Only used when JobUser is set.
 	JobHomeRoot string `yaml:"job_home_root"`
 	JobStateDir string `yaml:"job_state_dir"`
+	// JobHomeRegistry is the directory where the daemon records every job's HOME for
+	// the policy hook (policy.JobHomeDir). Not configurable: the hook looks in that
+	// one place. A field so tests can use a temporary directory.
+	JobHomeRegistry string `yaml:"-"`
 	// JobSocket is the socket jobs talk to (ADR-0014 §6): a small route set, the
 	// caller identified by its cgroup. It is SWAPOS_SOCKET in every job. Empty
 	// means the default (EffectiveJobSocket).
@@ -252,6 +257,9 @@ func (c *Config) resolve() error {
 	}
 	if c.LogsDir == "" {
 		c.LogsDir = filepath.Join(c.StateDir, "logs")
+	}
+	if c.JobHomeRegistry == "" {
+		c.JobHomeRegistry = policy.JobHomeDir
 	}
 	return nil
 }

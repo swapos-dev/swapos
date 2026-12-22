@@ -89,6 +89,46 @@ func markerState(path string, uid int) (listed, trusted bool) {
 	return false, true
 }
 
+// maxJobHomeFile bounds the recorded path.
+const maxJobHomeFile = 4096
+
+// registeredJobHome returns the HOME the daemon recorded for the job this process
+// runs in (JobHomeDir/<job-id>, the id taken from the process's cgroup). The
+// directory and the file must be trusted exactly like the job-mode policy files:
+// owned by trustedUID, closed to group and others, not a symlink, trusted
+// ancestors. The path must be absolute and clean. Anything else is "not found":
+// the caller falls back to the passwd home, never to the environment.
+func registeredJobHome() (string, bool) {
+	id := jobIDFromCgroup()
+	if id == "" {
+		return "", false
+	}
+	if fi, err := os.Lstat(JobHomeDir); err != nil || checkTrustedDir(JobHomeDir) != nil || !fi.IsDir() {
+		return "", false
+	}
+	p := filepath.Join(JobHomeDir, id)
+	if checkTrustedFile(p) != nil {
+		return "", false
+	}
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return "", false
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxJobHomeFile+1))
+	if err != nil || len(b) > maxJobHomeFile {
+		return "", false
+	}
+	home := strings.TrimSpace(string(b))
+	if home == "" || !filepath.IsAbs(home) || filepath.Clean(home) != home || strings.ContainsRune(home, 0) {
+		return "", false
+	}
+	return home, true
+}
+
 func ownedAndClosed(path string, fi os.FileInfo, ancestor bool) error {
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {
