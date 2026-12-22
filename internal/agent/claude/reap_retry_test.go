@@ -152,3 +152,110 @@ func TestReaperRetryNeverKillsANewRun(t *testing.T) {
 		t.Fatal("the reaper killed the new run")
 	}
 }
+
+// A retry for a job whose group is gone must not create a group: that would bring
+// the cgroup of a finished job back.
+func TestReaperRetryDoesNotRecreateAFinishedJobsCgroup(t *testing.T) {
+	f, lr, clk, _, _, _ := stubbornJob(t, 1<<30)
+	lr.pf.mu.Lock()
+	delete(lr.pf.groups, "job1") // the group was removed with the job
+	lr.pf.mu.Unlock()
+	f.rt.mu.Lock()
+	delete(f.rt.jobs, "job1")
+	delete(f.rt.leases, "job1") // finished: its lease went with it
+	f.rt.mu.Unlock()
+
+	clk.Advance(2 * time.Minute)
+	f.rt.Reap()
+
+	lr.pf.mu.Lock()
+	_, back := lr.pf.groups["job1"]
+	lr.pf.mu.Unlock()
+	if back {
+		t.Fatal("the retry created the cgroup of a finished job")
+	}
+	f.rt.mu.Lock()
+	_, left := f.rt.killRetries["job1"]
+	f.rt.mu.Unlock()
+	if left {
+		t.Fatal("the retry entry of a job without a group was kept")
+	}
+}
+
+// After the reaper gave up, a new Stop that fails starts the retries again.
+func TestReaperRetriesRestartAfterANewFailedStop(t *testing.T) {
+	f, _, clk, ev, _, j := stubbornJob(t, 1<<30)
+	f.rt.cfg.ReapKillTries = 1
+	for i := 0; i < 5; i++ {
+		clk.Advance(2 * time.Minute)
+		f.rt.Reap()
+	}
+	f.rt.mu.Lock()
+	gaveUp := f.rt.killRetries["job1"] != nil && f.rt.killRetries["job1"].gaveUp
+	f.rt.mu.Unlock()
+	if !gaveUp {
+		t.Fatalf("the reaper did not give up: %v", ev.list())
+	}
+	if err := f.rt.Stop(context.Background(), j); err == nil {
+		t.Fatal("Stop must fail again")
+	}
+	f.rt.mu.Lock()
+	k := f.rt.killRetries["job1"]
+	fresh := k != nil && !k.gaveUp && k.tries == 0
+	f.rt.mu.Unlock()
+	if !fresh {
+		t.Fatal("a new failed Stop did not reset the retries")
+	}
+	before := countOf(f.rec, "kill")
+	clk.Advance(2 * time.Minute)
+	f.rt.Reap()
+	if countOf(f.rec, "kill") == before {
+		t.Fatal("no retry after the reset")
+	}
+}
+
+// A launch marks the job before it takes the lease; no retry runs meanwhile.
+func TestReaperRetrySkipsWhileALaunchIsInProgress(t *testing.T) {
+	f, _ := leaseFixture(t)
+	var marked bool
+	inner := f.rt.cfg.Acquire
+	f.rt.cfg.Acquire = func(ctx context.Context, account string) (string, func() error, error) {
+		f.rt.mu.Lock()
+		marked = f.rt.starting["job1"] > 0
+		f.rt.mu.Unlock()
+		return inner(ctx, account)
+	}
+	j := &job.Job{ID: "job1"}
+	if err := f.rt.Start(context.Background(), j); err != nil {
+		t.Fatal(err)
+	}
+	if !marked {
+		t.Fatal("the job was not marked as starting before its lease was taken")
+	}
+	f.rt.mu.Lock()
+	n := len(f.rt.starting)
+	f.rt.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("the mark outlived the launch: %d", n)
+	}
+
+	// a retry due while a launch is in progress does not kill
+	f2, _, clk, _, _, _ := stubbornJob(t, 1<<30)
+	f2.rt.mu.Lock()
+	f2.rt.starting["job1"] = 1
+	f2.rt.mu.Unlock()
+	before := countOf(f2.rec, "kill")
+	clk.Advance(2 * time.Minute)
+	f2.rt.Reap()
+	if countOf(f2.rec, "kill") != before {
+		t.Fatal("killed while a launch was in progress")
+	}
+	f2.rt.mu.Lock()
+	delete(f2.rt.starting, "job1")
+	f2.rt.mu.Unlock()
+	clk.Advance(2 * time.Minute)
+	f2.rt.Reap()
+	if countOf(f2.rec, "kill") == before {
+		t.Fatal("no retry once the launch was over")
+	}
+}
