@@ -88,19 +88,23 @@ The data volume also holds the account policy, with the same trust as
 `/etc/swapos/accounts.yaml`; the daemon is unchanged and reads only the `/etc` file.
 
 - `swapos init apply` has a second, independent step. It loads the saved file with
-  the rules of `admin.json` (root-only directories and file, no symlink, a regular
-  file, size cap 64 KiB), checks the bytes with the daemon's own parser
+  the rules of `admin.json` (directories and file owned by root and not writable by
+  group or others, no symlink, a regular file with one link, size cap 64 KiB), checks the bytes with the daemon's own parser
   (`account.ParseConfig`), and writes `/etc/swapos/accounts.yaml` atomically as a
   root-owned 0644 file. It runs whether or not an admin is saved or could be set up,
   and an error in one step never undoes the other; the exit status is non-zero if
   either failed.
-- Precedence: `/etc` is fresh at every boot, so a file that is already there came
-  from user-data and is left alone. The console says so.
+- Precedence: `/etc` is fresh at every boot, so a regular file that is already
+  there came from user-data and is left alone; the console says so. This holds for
+  user-data applied in tiny-cloud's main stage or earlier (`swapos-admin` runs after
+  it); the install never replaces a file that appears meanwhile.
 - Trust: like `admin.json`, the file persists. An attacker who was root once can
-  save a policy that enables the pool with accounts of their choosing; the loader
-  refuses credential-like keys, and the credentials themselves stay in the separate
-  credential store. After a suspected root compromise, check `config/` as for
-  `admin.json`.
+  save a policy that turns the pool on, reorders, pins or excludes accounts, raises
+  concurrency, and allows paid (`api_key`) accounts that have a budget. It can only
+  select accounts whose credentials are already in the credential store, and it
+  cannot add any. With a static `account:` in `swaposd.yaml`, an installed policy
+  makes the daemon refuse to start. After a suspected root compromise, check
+  `config/` as for `admin.json`.
 - The wizard writes a minimal file (one account, pooling off) only if none exists.
 
 ## Alternatives

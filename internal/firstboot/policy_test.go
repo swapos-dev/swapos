@@ -6,11 +6,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 const goodPolicy = "accounts:\n  - name: main\n    kind: subscription\n"
@@ -272,5 +274,65 @@ func TestAgentStepKeepsAPolicyFromUserData(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "already exists") || !strings.Contains(out.String(), "name: main") {
 		t.Errorf("output:\n%s", out)
+	}
+}
+
+func TestApplyRefusesANonRegularEtcPolicy(t *testing.T) {
+	w := newApplyWorld(t)
+	w.savePolicy(t, goodPolicy, 0o600)
+	if err := os.MkdirAll(filepath.Dir(w.s.accountsFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(t.TempDir(), "elsewhere"), w.s.accountsFile); err != nil {
+		t.Fatal(err)
+	}
+	rc, out := w.boot(t)
+	if rc == 0 || !strings.Contains(out, "not a regular file") {
+		t.Errorf("rc %d:\n%s", rc, out)
+	}
+	if fi, err := os.Lstat(w.s.accountsFile); err != nil || fi.Mode()&fs.ModeSymlink == 0 {
+		t.Errorf("the link was touched: %v", err)
+	}
+}
+
+func TestInstallNeverReplacesAFileThatAppeared(t *testing.T) {
+	w := newApplyWorld(t)
+	if err := os.MkdirAll(filepath.Dir(w.s.accountsFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.Open(filepath.Dir(w.s.accountsFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	const mine = "pool:\n  enabled: false\n"
+	write(t, w.s.accountsFile, mine, 0o644)
+	// The check already ran; the write itself must not replace the file.
+	err = w.s.writeNew(dir, filepath.Base(w.s.accountsFile), []byte(goodPolicy), w.s.ownerUID, w.s.ownerGID, policyFileMode)
+	if !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("writeNew over an existing file: %v", err)
+	}
+	if got := read(t, w.s.accountsFile); got != mine {
+		t.Errorf("the file was replaced: %q", got)
+	}
+	ents, _ := os.ReadDir(filepath.Dir(w.s.accountsFile))
+	for _, e := range ents {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Errorf("temporary file left: %s", e.Name())
+		}
+	}
+}
+
+func TestPolicyReasonHidesFileContent(t *testing.T) {
+	cases := []string{
+		"yaml: unmarshal errors:\n  line 3: field secretvalue123 not found in type account.Config",
+		`account "secretvalue123": bad name`,
+		strings.Repeat("é", 150),
+	}
+	for _, c := range cases {
+		got := policyReason(errors.New(c))
+		if strings.Contains(got, "secretvalue123") || !utf8.ValidString(got) {
+			t.Errorf("policyReason(%q) = %q", c, got)
+		}
 	}
 }

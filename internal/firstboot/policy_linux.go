@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	acct "github.com/swapos-dev/swapos/internal/account"
 	"golang.org/x/sys/unix"
@@ -54,9 +56,21 @@ var quoted = regexp.MustCompile("`[^`]*`|\"(?:[^\"\\\\]|\\\\.)*\"|'[^']*'")
 // policyReason is a parse error that is safe to show: it never quotes a value of
 // the file, and it is short.
 func policyReason(err error) string {
-	msg := quoted.ReplaceAllString(err.Error(), "...")
+	msg := err.Error()
+	if i := strings.IndexByte(msg, '\n'); i >= 0 {
+		msg = msg[:i]
+	}
+	// yaml.v3 names an unknown field without quotes: drop that part.
+	if i := strings.Index(msg, "field "); i >= 0 && strings.Contains(msg[i:], " not found in type ") {
+		msg = msg[:i] + "unknown field"
+	}
+	msg = quoted.ReplaceAllString(msg, "...")
 	if len(msg) > 200 {
-		msg = msg[:200] + "..."
+		cut := 200
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = msg[:cut] + "..."
 	}
 	return msg
 }
@@ -97,10 +111,8 @@ func (s *system) installSavedPolicy(ctx context.Context) (out policyOutcome, n i
 // one is there. /etc is fresh at every boot, so an existing file came from this
 // boot's user-data (or from the operator since) and wins.
 func (s *system) installPolicyBytes(raw []byte) (policyOutcome, error) {
-	if _, err := os.Lstat(s.accountsFile); err == nil {
-		return policyKept, nil
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return policyNone, err
+	if kept, err := s.policyProvided(); err != nil || kept {
+		return policyKept, err
 	}
 	parent := filepath.Dir(s.accountsFile)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
@@ -111,11 +123,31 @@ func (s *system) installPolicyBytes(raw []byte) (policyOutcome, error) {
 		return policyNone, err
 	}
 	defer dir.Close()
-	err = s.writeAtomic(dir, filepath.Base(s.accountsFile), raw, s.ownerUID, s.ownerGID, policyFileMode, nil)
+	// Never replace a file that appeared since the check (user-data still wins).
+	err = s.writeNew(dir, filepath.Base(s.accountsFile), raw, s.ownerUID, s.ownerGID, policyFileMode)
+	if errors.Is(err, fs.ErrExist) {
+		return policyKept, nil
+	}
 	if err != nil {
 		return policyNone, err
 	}
 	return policyInstalled, nil
+}
+
+// policyProvided reports whether the accounts file is already there. Only a
+// regular file counts as one provided at boot; anything else (a symlink, a
+// directory) is an error, as the daemon could not use it either.
+func (s *system) policyProvided() (bool, error) {
+	fi, err := os.Lstat(s.accountsFile)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return false, err
+	case !fi.Mode().IsRegular():
+		return false, fmt.Errorf("%s exists but is not a regular file", s.accountsFile)
+	}
+	return true, nil
 }
 
 // minimalPolicy is the smallest valid accounts.yaml for one account: pooling
