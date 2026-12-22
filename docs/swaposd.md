@@ -189,7 +189,8 @@ checked on the open descriptor; the same rule covers the run copy, the session s
 small git files read from a job workdir (size capped). The daemon refuses to start when a parent
 directory of `session_store` is writable by the job user or by group or others (sticky
 directories excepted), because the job could then replace the store. A store whose
-parent is sticky and world-writable (like `/tmp`) is refused too, also before the store exists:
+parent is sticky and world-writable (like `/tmp`), or sticky and owned by or group-writable for
+the job user, is refused too, also before the store exists:
 it is handed to the job user, and the owner of an entry may rename it there. The registry's `.tmp-<job-id>` files are removed by the job-directory sweep when
 their job is gone. The transcript probe is
 bounded: at most 1024 pending tool-use ids per job and 128 bytes per id (beyond that it keeps a
@@ -202,7 +203,11 @@ those of a pending `Task` call first, then the most recently written ones. A fil
 call is answered, or that did not change for 6 ticks (unless it ended on a usage limit), is let go
 (its offset and progress are kept) and followed again only when it is written, at most 4 files
 count as the agents of one `Task` call, the state of files that are deleted is forgotten, so a long job that starts hundreds of sub-agents, or a
-job that pre-fills the directory, does not use up the slots. A backlog left after the tick budget
+job that pre-fills the directory, does not use up the slots. At most 128 let-go files keep their
+state, without id maps. Known limit: a job that forges up to 4 meta files for a pending `Task`
+id and touches them every tick can keep the real sub-agent file out of the read list, so its
+limit note and progress are not seen; the job writes its own main transcript anyway, so this
+gives it nothing it could not do directly. A backlog left after the tick budget
 and bytes skipped by the read window also mark the probe degraded (logged once). `job logs` returns at most the last 4 MiB. `job_user` needs the
 account pool: a static
 `account:` is refused at start. The daemon also refuses to start with `job_user` unless

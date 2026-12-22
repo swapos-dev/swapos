@@ -81,9 +81,22 @@ func TestCheckStoreParents(t *testing.T) {
 			t.Errorf("%s in a sticky world-writable directory: %v", s, err)
 		}
 	}
-	chmod(parent, 0o755|os.ModeSticky) // sticky but not world-writable: nothing to refuse
-	if err := checkStickyParent(store); err != nil {
-		t.Errorf("sticky, not world-writable parent: %v", err)
+	// sticky, not world-writable, and not the job user's: nothing to refuse
+	chmod(parent, 0o775|os.ModeSticky)
+	if err := checkStickyParent(store, fakeUID, fakeGID); err != nil {
+		t.Errorf("sticky parent the job cannot write: %v", err)
+	}
+	// F3: ... but one the job user can write is refused: group-writable for its
+	// group, or owned by it
+	if err := checkStickyParent(store, fakeUID, mygid); err == nil {
+		t.Error("sticky parent group-writable for the job's group was accepted")
+	}
+	chmod(parent, 0o755|os.ModeSticky)
+	if err := checkStickyParent(store, fakeUID, mygid); err != nil {
+		t.Errorf("sticky parent, not group-writable: %v", err)
+	}
+	if err := checkStickyParent(store, me, fakeGID); err == nil {
+		t.Error("sticky parent owned by the job user was accepted")
 	}
 	chmod(parent, 0o755)
 

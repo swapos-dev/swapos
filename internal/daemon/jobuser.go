@@ -286,7 +286,7 @@ func checkStoreParents(store string, uid, gid uint32) error {
 	if !filepath.IsAbs(store) {
 		return fmt.Errorf("%s is not an absolute path", store)
 	}
-	if err := checkStickyParent(store); err != nil {
+	if err := checkStickyParent(store, uid, gid); err != nil {
 		return err
 	}
 	existing := filepath.Dir(store)
@@ -322,7 +322,10 @@ func checkStoreParents(store string, uid, gid uint32) error {
 //
 // The store is job-owned from the moment the daemon hands it over, so the check does
 // not depend on who owns it now, or on whether it exists yet.
-func checkStickyParent(store string) error {
+//
+// A sticky parent that the job user itself can write (it owns it, or it is
+// group-writable for the job's group) is refused as well.
+func checkStickyParent(store string, uid, gid uint32) error {
 	parent := filepath.Dir(store)
 	pi, err := os.Stat(parent)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -331,9 +334,16 @@ func checkStickyParent(store string) error {
 	if err != nil {
 		return err
 	}
-	if pi.IsDir() && pi.Mode()&fs.ModeSticky != 0 && pi.Mode().Perm()&0o002 != 0 {
-		return fmt.Errorf("%s will be owned by the job user and its parent %s is sticky and world-writable: "+
-			"the job could rename or replace the store. Put it in a directory that only root can write", store, parent)
+	if !pi.IsDir() || pi.Mode()&fs.ModeSticky == 0 {
+		return nil
+	}
+	perm := pi.Mode().Perm()
+	st, ok := pi.Sys().(*syscall.Stat_t)
+	jobWrites := !ok || st.Uid == uid || (perm&0o020 != 0 && st.Gid == gid)
+	if perm&0o002 != 0 || jobWrites {
+		return fmt.Errorf("%s will be owned by the job user and its parent %s is sticky and writable by the job user "+
+			"(world-writable, or owned by or group-writable for the job user): the job could rename or replace the store. "+
+			"Put it in a directory that only root can write", store, parent)
 	}
 	return nil
 }
