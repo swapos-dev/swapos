@@ -118,7 +118,7 @@ func TestSubagentCapsAndSymlinkedDir(t *testing.T) {
 		}
 	}
 	e.observe()
-	if n := len(e.p.jobs["job-1"].files); n > maxSubagentFiles+1 {
+	if n := followedCount(e.p.jobs["job-1"]); n > maxSubagentFiles+1 {
 		t.Fatalf("tracked files = %d, cap %d", n, maxSubagentFiles+1)
 	}
 	// subagents replaced by a symlink: nothing is listed

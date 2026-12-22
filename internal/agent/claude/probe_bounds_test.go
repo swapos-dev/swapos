@@ -178,11 +178,11 @@ func TestSubagentsAreFoundByTheirTaskCall(t *testing.T) {
 	e.observe()
 	js := e.p.jobs["job-1"]
 	for _, id := range []string{"zz1", "zz2"} {
-		if js.files[e.subPath(id)] == nil {
+		if !isFollowed(js, e.subPath(id)) {
 			t.Fatalf("sub-agent %s of a Task call was not followed", id)
 		}
 	}
-	if n := len(js.files); n > maxSubagentFiles+1 {
+	if n := followedCount(js); n > maxSubagentFiles+1 {
 		t.Fatalf("tracked files = %d, cap %d", n, maxSubagentFiles+1)
 	}
 	got := e.p.EndedSubagents("job-1")
@@ -262,10 +262,10 @@ func TestManySubagentsOverTimeAreAllFollowed(t *testing.T) {
 		appendTo(t, e.main, toolUseLine(at, toolu, "Task"))
 		writeAgent(t, e, id, toolu, "sub_limit.jsonl")
 		e.observe()
-		if js.files[e.subPath(id)] == nil {
+		if !isFollowed(js, e.subPath(id)) {
 			t.Fatalf("agent %d (of %d) was not followed", i, total)
 		}
-		if n := len(js.files); n > maxSubagentFiles+1 {
+		if n := followedCount(js); n > maxSubagentFiles+1 {
 			t.Fatalf("tracked files = %d, cap %d", n, maxSubagentFiles+1)
 		}
 		appendTo(t, e.main, toolResultLine(at.Add(time.Second), toolu)) // the Task call is answered
@@ -285,18 +285,18 @@ func TestJunkPrefillDoesNotBlockANewSubagent(t *testing.T) {
 			e.observe()
 		}
 		js := e.p.jobs["job-1"]
-		if n := len(js.files); n < maxSubagentFiles/2 && ticks == 1 {
+		if n := followedCount(js); n < maxSubagentFiles/2 && ticks == 1 {
 			t.Fatalf("setup: only %d files followed", n)
 		}
 		writeAgent(t, e, "zz", "", "sub_limit.jsonl") // no meta: found by being new
 		e.observe()
-		if js.files[e.subPath("zz")] == nil {
+		if !isFollowed(js, e.subPath("zz")) {
 			t.Fatalf("ticks=%d: the real agent file was not followed", ticks)
 		}
 		if got := e.p.EndedSubagents("job-1"); len(got) != 1 || got[0].AgentID != "zz" {
 			t.Fatalf("ticks=%d: EndedSubagents = %+v", ticks, got)
 		}
-		if n := len(js.files); n > maxSubagentFiles+1 {
+		if n := followedCount(js); n > maxSubagentFiles+1 {
 			t.Fatalf("tracked files = %d, cap %d", n, maxSubagentFiles+1)
 		}
 	}
@@ -309,20 +309,154 @@ func TestQuietSubagentFileIsLetGoAndComesBackWhenWritten(t *testing.T) {
 	writeAgent(t, e, "q1", "", "user1.jsonl")
 	e.observe()
 	js := e.p.jobs["job-1"]
-	if js.files[e.subPath("q1")] == nil {
+	if !isFollowed(js, e.subPath("q1")) {
 		t.Fatal("not followed")
 	}
 	for i := 0; i < idleDropTicks+2; i++ {
 		e.observe()
 	}
-	if js.files[e.subPath("q1")] != nil {
+	if isFollowed(js, e.subPath("q1")) {
 		t.Fatal("a quiet file was kept")
 	}
+	// N2: its state is kept, so it is not read again from the start
+	st := js.files[e.subPath("q1")]
+	if st == nil || st.off == 0 {
+		t.Fatalf("the state of a let-go file was dropped: %+v", st)
+	}
+	off, prog := st.off, st.lastProg
 	appendTo(t, e.subPath("q1"), fixture(t, "sub_limit.jsonl"))
 	e.observe()
-	if js.files[e.subPath("q1")] == nil {
+	if !isFollowed(js, e.subPath("q1")) {
 		t.Fatal("a written file was not followed again")
 	}
+	if js.files[e.subPath("q1")] != st || st.off < off {
+		t.Fatal("the file was read again from the start")
+	}
+	_ = prog
+}
+
+// SWAPOS-83 N1: a job that makes many agent files and deletes them must not leave
+// entries behind that keep the probe from reading a real sub-agent.
+func TestDeletedAgentFilesDoNotBlockANewOne(t *testing.T) {
+	e := newEnv(t)
+	e.add("user1.jsonl")
+	for i := 0; i < maxSubagentFiles+10; i++ {
+		writeAgent(t, e, fmt.Sprintf("a%04d", i), "", "user1.jsonl")
+	}
+	e.observe()
+	js := e.p.jobs["job-1"]
+	if n := followedCount(js); n < maxSubagentFiles {
+		t.Fatalf("setup: %d files followed", n)
+	}
+	sub := filepath.Dir(e.subPath("x"))
+	ents, err := os.ReadDir(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, de := range ents {
+		if err := os.Remove(filepath.Join(sub, de.Name())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.observe()
+	if n := len(js.files); n != 1 {
+		t.Fatalf("%d entries kept for files that are gone, want only the main transcript", n)
+	}
+	writeAgent(t, e, "real", "", "sub_limit.jsonl")
+	e.observe()
+	if !isFollowed(js, e.subPath("real")) {
+		t.Fatal("a new sub-agent was not read after the old files were deleted")
+	}
+	if got := e.p.EndedSubagents("job-1"); len(got) != 1 || got[0].AgentID != "real" {
+		t.Fatalf("EndedSubagents = %+v", got)
+	}
+}
+
+// A sub-agent file that cannot be opened (a FIFO, a link) leaves no entry.
+func TestUnopenableAgentFileLeavesNoEntry(t *testing.T) {
+	e := newEnv(t)
+	e.add("user1.jsonl")
+	writeAgent(t, e, "real", "", "user1.jsonl")
+	// a link with an agent name: not a regular file, so it is not even listed; one
+	// that vanishes between the listing and the open is the case that matters
+	e.observe()
+	js := e.p.jobs["job-1"]
+	if err := os.Remove(e.subPath("real")); err != nil {
+		t.Fatal(err)
+	}
+	e.observe()
+	if js.files[e.subPath("real")] != nil {
+		t.Fatal("an entry was kept for a file that is gone")
+	}
+}
+
+// SWAPOS-83 N2: a file that is let go keeps its offset and its progress: it is not
+// read again from the start, and LastProgress never moves backwards.
+func TestLetGoFileKeepsItsProgress(t *testing.T) {
+	e := newEnv(t)
+	e.add("user1.jsonl")
+	writeAgent(t, e, "q1", "", "sub_assistant.jsonl")
+	first := e.observe().LastProgress
+	if first.IsZero() {
+		t.Fatal("setup: the sub-agent made no progress")
+	}
+	js := e.p.jobs["job-1"]
+	for i := 0; i < idleDropTicks+3; i++ {
+		if got := e.observe().LastProgress; !got.Equal(first) {
+			t.Fatalf("tick %d: LastProgress %v, was %v", i, got, first)
+		}
+	}
+	if isFollowed(js, e.subPath("q1")) {
+		t.Fatal("setup: the file was not let go")
+	}
+	appendTo(t, e.subPath("q1"), fixture(t, "user1.jsonl")) // a write that is no progress
+	if got := e.observe().LastProgress; got.Before(first) {
+		t.Fatalf("LastProgress moved back to %v from %v", got, first)
+	}
+}
+
+// SWAPOS-83 N3: forged meta files naming a real Task call cannot push the real
+// agent file out of the followed set.
+func TestForgedMetaFilesCannotPushTheRealAgentOut(t *testing.T) {
+	e := newEnv(t)
+	e.add("user1.jsonl")
+	// the real agent belongs to the older Task call; the forged files name a newer one
+	appendTo(t, e.main, toolUseLine(ts(10, 0, 0), "toolu_real", "Task"))
+	appendTo(t, e.main, toolUseLine(ts(10, 5, 0), "toolu_newer", "Task"))
+	for i := 0; i < maxSubagentFiles+44; i++ {
+		writeAgent(t, e, fmt.Sprintf("a%04d", i), "toolu_newer", "user1.jsonl")
+	}
+	writeAgent(t, e, "zreal", "toolu_real", "sub_limit.jsonl")
+	e.observe()
+	js := e.p.jobs["job-1"]
+	for i := 0; i < 15; i++ { // metas are read maxMetaReads at a time
+		e.observe()
+	}
+	if !isFollowed(js, e.subPath("zreal")) {
+		t.Fatal("the real agent file was pushed out by forged meta files")
+	}
+	if n := followedCount(js); n > maxSubagentFiles+1 {
+		t.Fatalf("followed = %d, cap %d", n, maxSubagentFiles+1)
+	}
+	if got := e.p.EndedSubagents("job-1"); len(got) != 1 || got[0].AgentID != "zreal" {
+		t.Fatalf("EndedSubagents = %+v", got)
+	}
+}
+
+// isFollowed: the probe reads the file this tick.
+func isFollowed(js *jobState, path string) bool {
+	f := js.files[path]
+	return f != nil && !f.parked
+}
+
+// followedCount counts the files read now (the main transcript included).
+func followedCount(js *jobState) (n int) {
+	for _, f := range js.files {
+		if !f.parked {
+			n++
+		}
+	}
+	return n
 }
 
 // SWAPOS-83 L1: a backlog left after the tick budget degrades the probe, once.
