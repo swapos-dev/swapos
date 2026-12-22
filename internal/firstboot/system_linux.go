@@ -56,6 +56,7 @@ type system struct {
 	devDir      string
 	homeBase    string
 	doasDir     string
+	secretDir   string // where the key file of the tailnet step is made; empty = /run
 
 	ownerUID int // who must own the config and the doas rule: root
 	ownerGID int

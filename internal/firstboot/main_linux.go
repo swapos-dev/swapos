@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-const usage = `usage: swapos init          first-boot wizard (data volume, admin user and SSH keys)
+const usage = `usage: swapos init          first-boot wizard (data volume, admin, agent login, tailnet)
        swapos init apply    set up the saved admin on this boot (run by the image at boot)`
 
 // Main runs "swapos init" and returns the exit status: 0 for success (also when
@@ -33,7 +33,7 @@ func (s *system) main(euid int, args []string, stdin io.Reader, stdout, stderr i
 	if applyOnly {
 		return s.bootApply(ctx, stdout)
 	}
-	w := &wizard{s: s, in: bufio.NewReader(stdin), out: stdout}
+	w := &wizard{s: s, in: bufio.NewReader(stdin), out: stdout, echoOff: echoOffFor(stdin)}
 	if err := w.run(ctx); err != nil {
 		fmt.Fprintf(stderr, "swapos init: %v\n", err)
 		return 1

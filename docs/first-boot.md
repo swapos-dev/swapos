@@ -1,8 +1,8 @@
 # First boot: `swapos init`
 
 `swapos init` is the first-boot wizard of the Alpine image. This version sets up
-the data volume and one admin user with SSH keys. Agent account login and joining
-a private network are not part of it yet.
+the data volume and one admin user with SSH keys, and can store an agent account
+login and join a private network. The last two are optional.
 
 `/etc`, `/root` and `/home` are rebuilt at every boot
 ([ADR-0016](adr/0016-volatile-etc-and-root-overlay.md)), so the wizard saves a few
@@ -175,6 +175,70 @@ For an account that user-data created, apply looks at the password field:
   `doas`, **that console password is equivalent to a root password**. Do not give
   the admin's account a password in user-data unless you want that.
 
+### 4. Agent account login (optional)
+
+Stores an existing Claude Code login (the `.credentials.json` that `claude login`
+wrote, made on another machine) for a named account in the credential store of
+`swaposd`: `/var/lib/swapos/accounts/<account>/`, the daemon's default
+`credentials_dir`, so it survives reboots. The wizard uses the same code and checks
+as the daemon (`internal/account/creds`, [accounts](accounts.md#credentials)): the
+account name is 1 to 32 characters of `a-z`, `0-9`, `_` and `-`; the file must be a
+JSON object with a non-empty `claudeAiOauth.accessToken` and at most 64 KiB; the
+directory is 0700 and the file 0600, owned by root, and a replaced login is kept as
+`.credentials.json.prev`. Only `.credentials.json` is imported. Not stored: the
+profile `.claude.json`.
+
+Give the path of the file (absolute, a regular file, not a symlink), or `-` to
+paste the JSON: one line, or the pretty printed file, read up to the end of the
+object. On a terminal the paste is not echoed. Nothing is taken on the command
+line, and neither the content nor any part of it is printed or logged, also not in
+an error. A paste that cannot be read stops the wizard, so that the rest of it is
+not taken as answers. Delete the source file afterwards. Do not run the same login
+on two machines: a token refresh on one logs out the other
+([token refresh](accounts.md#token-refresh)).
+
+An account that already has a login asks `Replace it? [y/N]`.
+
+**What the wizard does not do, and what is missing.** It writes no `accounts.yaml`.
+You still have to:
+
+1. create `/etc/swapos/accounts.yaml` with the account (`name`, `kind:
+   subscription`, see [accounts](accounts.md)); the wizard prints the lines. The
+   daemon runs the account pool only if this file exists, and then the static
+   `account:` of `swaposd.yaml` must be empty;
+2. restart `swaposd` (`doas rc-service swaposd restart`), which reads it at start.
+
+**Persistence is not solved.** `/etc` is rebuilt at every boot
+([ADR-0016](adr/0016-volatile-etc-and-root-overlay.md)); the image starts `swaposd`
+without options and the daemon reads `accounts.yaml` from `/etc/swapos/` unless
+`swaposd.yaml` names another file, and that file is fixed by the image too. No file
+on the data volume is read in its place today. The stored login survives a reboot,
+the pool does not: after each boot `accounts.yaml` has to be written again, before
+`swaposd` starts, by whatever configures the VM at boot. A persistent setting (for
+example an `accounts.yaml` on the data volume, applied at boot like the admin) is a
+separate change.
+
+### 5. Private network (optional)
+
+Joins this machine to a Tailscale or headscale network with `tailscale up`.
+`tailscaled` is enabled in the image and keeps its state on the data volume.
+
+- **Login server**: an `https://` URL of your headscale server, or empty for
+  Tailscale's own. A URL with a user name, password, query or fragment, or without
+  a host, is refused. Setting up the headscale server is not part of the wizard.
+- **Pre-auth key**: typed with echo off on a terminal; if the input is not a
+  terminal (a pipe), the line is read as it is. A single-use key that expires
+  soon is best. Its characters are `A-Z a-z 0-9 _ . -`, 8 to 256 of them.
+
+The key is written to a temporary file made by the wizard (mode 0600, root, in
+`/run`, which is memory), and `tailscale up` gets `--auth-key=file:<path>`. Tailscale
+documents that a value starting with `file:` is the path of a file with the key
+([`tailscale up`](https://tailscale.com/docs/reference/tailscale-cli/up)). The file is
+deleted when the command ends, whatever its result. So the key is never in the
+argument list, which other users can read, nor in a message: if `tailscale up`
+fails, its output is shown shortened and with the key removed. The command is given
+45 seconds (`--timeout`).
+
 ## When something is wrong
 
 `swapos init apply` is strict: the data volume's top directory, the config
@@ -223,6 +287,10 @@ a machine with one blank disk and nothing configured:
 printf '%s\n' /dev/vdb admin "$(cat ~/.ssh/id_ed25519.pub)" '' |
   ssh alpine@<vm> doas swapos init
 ```
+
+The two optional steps are answered the same way. Keep secrets out of your own
+command lines too (`printf` with a key shows it in the process list of the sending
+machine): put the answers in a file and use `ssh ... < answers.txt`.
 
 Which questions appear depends on what is already configured (an existing data
 volume asks nothing; an existing admin asks `Replace it? [y/N]`). Check the state
