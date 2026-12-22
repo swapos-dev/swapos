@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 )
 
 // DefaultRunDir is where Materializer puts config dirs when RunDir is empty.
@@ -37,6 +38,14 @@ type Materializer struct {
 	RunDir       string // default DefaultRunDir
 	Source       Source
 	RequireTmpfs bool
+	// OrphanUID, when set (>= 0), is the job uid whose ownership of a run copy that
+	// no job of this process holds is accepted by Prepare, EnsureRunDir and
+	// ReadConfigFile (SWAPOS-75). Such a copy is what an earlier daemon left while
+	// its job's cgroup was still populated: Reconcile restarts that job, and the
+	// pick that precedes the restart prepares the account. Everything in the copy
+	// is still checked as untrusted input (type, mode, links, size, content); only
+	// the owner rule widens, and only for a copy that is in fact owned by that uid.
+	OrphanUID *int
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
@@ -91,6 +100,27 @@ func (m *Materializer) jobUIDOf(account string) int {
 	defer m.mu.Unlock()
 	if st := m.acq[account]; st != nil {
 		return st.uid
+	}
+	return noJob
+}
+
+// ownerRule returns the job uid whose files count as ours for the account: the one
+// of the copy a job holds, else OrphanUID when the account's run directory is in
+// fact owned by that uid (a leftover of an earlier daemon), else noJob. rr is the
+// run root; the directory is looked at with Lstat, never followed.
+func (m *Materializer) ownerRule(rr *os.Root, account string) int {
+	if job := m.jobUIDOf(account); job != noJob {
+		return job
+	}
+	if m.OrphanUID == nil || *m.OrphanUID < 0 || *m.OrphanUID == euid() {
+		return noJob
+	}
+	fi, err := rr.Lstat(account)
+	if err != nil || !fi.IsDir() {
+		return noJob // missing, a link or a file: the normal checks report it
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) == *m.OrphanUID {
+		return *m.OrphanUID
 	}
 	return noJob
 }
@@ -413,7 +443,8 @@ func (m *Materializer) runNeeds(src Files, account string) (bool, error) {
 		return false, err
 	}
 	defer rr.Close()
-	ac, ar, err := m.openAccount(rr, account, false, m.jobUIDOf(account))
+	job := m.ownerRule(rr, account)
+	ac, ar, err := m.openAccount(rr, account, false, job)
 	if errors.Is(err, fs.ErrNotExist) {
 		return true, nil
 	}
@@ -422,7 +453,7 @@ func (m *Materializer) runNeeds(src Files, account string) (bool, error) {
 	}
 	defer ac.Close()
 	defer ar.Close()
-	rs, err := readRun(ar, m.ConfigDir(account), m.jobUIDOf(account))
+	rs, err := readRun(ar, m.ConfigDir(account), job)
 	if err != nil {
 		return false, err
 	}
@@ -455,7 +486,7 @@ func (m *Materializer) prepareLocked(ctx context.Context, account string) (dir s
 			_ = rr.Remove(account)
 		}
 	}()
-	job := m.jobUIDOf(account)
+	job := m.ownerRule(rr, account)
 	ac, ar, err := m.openAccount(rr, account, true, job)
 	if err != nil {
 		return "", err

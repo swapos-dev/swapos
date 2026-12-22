@@ -5,37 +5,23 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
+
+	"github.com/swapos-dev/swapos/internal/safeopen"
 )
 
-// openUntrustedIn opens a job-written file below root (O_NOFOLLOW, O_NONBLOCK,
-// regular files only; see openUntrusted) (e.g. a per-job state
-// dir the job controls): every component is resolved inside root, so a symlink
-// planted in a job-writable directory can never lead out of it.
+// openUntrustedIn opens a job-written file below root, e.g. in a per-job state dir
+// the job controls. Every component is opened on its own and none may be a
+// symlink, also not one that stays inside root (os.Root alone follows those even
+// with O_NOFOLLOW); the file must be a regular one and is opened without blocking
+// (safeopen.OpenFile).
 func openUntrustedIn(root, rel string) (*os.File, error) {
 	r, err := os.OpenRoot(root)
 	if err != nil {
 		return nil, err
 	}
 	defer r.Close()
-	f, err := r.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	return regularOrClose(f)
-}
-
-func regularOrClose(f *os.File) (*os.File, error) {
-	fi, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		f.Close()
-		return nil, fmt.Errorf("%s is not a regular file", f.Name())
-	}
-	return f, nil
+	f, _, err := safeopen.OpenFile(r, rel)
+	return f, err
 }
 
 // OpenHandoff opens the handoff file of session for the probe's "handoff ready"
