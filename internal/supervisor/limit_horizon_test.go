@@ -40,7 +40,7 @@ func realLimit(t *testing.T, lasts, stated, contradictAfter time.Duration) (*env
 	start := e.clk.Now()
 	end := start.Add(lasts)
 	o := e.obs("a")
-	for e.clk.Now().Before(end.Add(DefaultLimitHorizon+time.Hour)) && e.state("a") != job.Failed {
+	for e.clk.Now().Before(end.Add(AssumedLimitMax+time.Hour)) && e.state("a") != job.Failed {
 		if e.state("a") == job.Running {
 			if !e.clk.Now().Before(end) {
 				o.LimitHit = false
@@ -69,28 +69,80 @@ func TestRealLimitWithoutUsableResetSurvives(t *testing.T) {
 	}
 }
 
-// The default horizon is a claim: a limit that really lasts 6 h does not fail the
-// job, and the job is not resumed before the claim ends while the picker does not
-// contradict the limit.
-func TestDefaultHorizonParksTheJob(t *testing.T) {
+// The assumed wait grows: a limit that really lasts 6 h costs a few launches, not
+// one every probe, and does not use up the 8 in a row.
+func TestAssumedWaitGrows(t *testing.T) {
 	e, ran := realLimit(t, 6*time.Hour, 0, 0)
 	if ran.IsZero() {
 		t.Fatalf("never ran again: %s %q", e.state("a"), e.job("a").Reason)
 	}
-	if n := e.rt.count("start"); n > 4 {
+	if n := e.rt.count("start"); n > 7 {
 		t.Fatalf("%d starts in 6 h of limit", n)
 	}
 }
 
-// A reset in the past is a short claim: a limit that clears right after its
-// stated reset does not park the job for hours.
-func TestPastResetIsAShortClaim(t *testing.T) {
-	e, ran := realLimit(t, 20*time.Minute, -time.Minute, 0)
-	if ran.IsZero() {
-		t.Fatalf("never ran again: %s %q", e.state("a"), e.job("a").Reason)
+// A 429 or rate limit has no reset time and clears in minutes: the job is back
+// within about 15 minutes, whether the reset is missing or already past.
+func TestShortLimitWithoutResetResumesSoon(t *testing.T) {
+	for name, stated := range map[string]time.Duration{"missing": 0, "past": -time.Minute} {
+		t.Run(name, func(t *testing.T) {
+			e, ran := realLimit(t, 2*time.Minute, stated, 0)
+			if ran.IsZero() {
+				t.Fatalf("never ran again: %s %q", e.state("a"), e.job("a").Reason)
+			}
+			if d := ran.Sub(time.Unix(1_800_000_000, 0)); d > 20*time.Minute {
+				t.Fatalf("job ran again only after %s of a 2 min limit", d)
+			}
+		})
 	}
-	if d := ran.Sub(time.Unix(1_800_000_000, 0)); d > time.Hour {
-		t.Fatalf("job ran again only after %s of a 20 min limit", d)
+}
+
+func TestLimitResetAssumptions(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	stated := now.Add(3 * time.Hour)
+	if r, assumed := limitReset(stated, now, 5); !r.Equal(stated) || assumed {
+		t.Fatalf("stated reset: %s, %v", r, assumed)
+	}
+	var sum time.Duration
+	for n, want := range []time.Duration{15, 30, 60, 120, 240, 300, 300, 300} {
+		for _, in := range []time.Time{{}, now.Add(-time.Minute)} {
+			r, assumed := limitReset(in, now, n+1)
+			if !assumed || r.Sub(now) != want*time.Minute {
+				t.Fatalf("n=%d: %s %v, want %s", n+1, r.Sub(now), assumed, want*time.Minute)
+			}
+		}
+		if n < 7 {
+			sum += want * time.Minute
+		}
+	}
+	if sum < 17*time.Hour || sum > 18*time.Hour {
+		t.Fatalf("waits before the 8th in a row add up to %s", sum)
+	}
+}
+
+// The state reason says when the reset time is a guess.
+func TestAssumedResetIsSaidInTheReason(t *testing.T) {
+	for name, c := range map[string]struct {
+		stated time.Duration
+		want   string
+	}{
+		"missing": {0, "assumed limit end at"},
+		"stated":  {3 * time.Hour, "waiting for limit reset at"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.submit(Spec{ID: "a"})
+			o := e.obs("a")
+			o.LimitHit = true
+			if c.stated != 0 {
+				o.ResetAt = e.clk.Now().Add(c.stated)
+			}
+			e.step(30 * time.Second)
+			e.step(30 * time.Second)
+			if j := e.job("a"); j.State != job.WaitingReset || !strings.Contains(j.Reason, c.want) {
+				t.Fatalf("%s %q, want %q", j.State, j.Reason, c.want)
+			}
+		})
 	}
 }
 
@@ -118,14 +170,14 @@ func TestForgedLoopWithoutResetEndsAtTheCap(t *testing.T) {
 	}
 }
 
-// A usage reading that contradicts the limit releases a default-horizon claim
-// before its end.
-func TestContradictionReleasesADefaultClaim(t *testing.T) {
-	e, ran := realLimit(t, 30*time.Minute, 0, 20*time.Minute)
+// A usage reading that contradicts the limit releases an assumed claim before
+// its end: without the reading the third claim would run to about 111 minutes.
+func TestContradictionReleasesAnAssumedClaim(t *testing.T) {
+	e, ran := realLimit(t, 70*time.Minute, 0, 60*time.Minute)
 	if ran.IsZero() {
 		t.Fatalf("never ran again: %s %q", e.state("a"), e.job("a").Reason)
 	}
-	if d := ran.Sub(time.Unix(1_800_000_000, 0)); d > time.Hour {
-		t.Fatalf("released only after %s, claim lasts %s", d, DefaultLimitHorizon)
+	if d := ran.Sub(time.Unix(1_800_000_000, 0)); d > 100*time.Minute {
+		t.Fatalf("released only after %s", d)
 	}
 }

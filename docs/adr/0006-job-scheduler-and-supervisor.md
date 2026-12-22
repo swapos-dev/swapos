@@ -235,12 +235,16 @@ resume by the user):
 
 A reset time from a transcript is at most 7 days ahead (ADR-0014 §5). A limit
 always waits for a reset time, so that the account stays claimed (see below):
-a missing or unreadable one is replaced by 5 hours from the limit event
-(`DefaultLimitHorizon`), a past one by 15 minutes (`PastResetHorizon`), doubling
-with each suspension in a row up to 5 hours, so a real limit of a few hours does
-not use up the 8 in a row. Without this the job would be relaunched every
-`probe_every` into the same limit and fail within about an hour. The early
-resume below can still end such a wait; the bounds above still apply.
+a missing, unreadable or past one is replaced by an assumed one: 15 minutes
+from when the limit is seen (`AssumedLimitFirst`), doubling with each
+suspension in a row up to 5 hours (`AssumedLimitMax`). A rate limit or 429 has
+no reset time and clears in minutes, so the first wait is short; a real window
+keeps coming back and is waited out, and the waits before the 8th in a row add
+up to about 17.7 hours, so a real limit of a few hours does not use up the 8.
+Without this the job would be relaunched every `probe_every` into the same limit
+and fail within about an hour. The state reason says "assumed" and the limit
+event carries `assumed` for such a time. The early resume below can still end
+such a wait; the bounds above still apply.
 
 **Early resume needs a view.** Before the reset time, the account a job was
 suspended on counts as free for that job only when a usage source has a reading

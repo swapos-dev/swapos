@@ -570,6 +570,13 @@ func (s *Supervisor) tickWaiting(ctx context.Context, j *job.Job) error {
 		}
 		if !j.ResetAt.IsZero() {
 			reason = "waiting for limit reset at " + j.ResetAt.Format(time.RFC3339)
+			c, err := s.limits(ctx, j.ID)
+			if err != nil {
+				return err
+			}
+			if c.assumed {
+				reason = "waiting for assumed limit end at " + j.ResetAt.Format(time.RFC3339)
+			}
 		}
 		return s.move(ctx, j, job.WaitingReset, reason)
 	}

@@ -25,43 +25,39 @@ import (
 // They are separate from the count of failed launches.
 
 const (
-	// DefaultLimitHorizon is how long a limit without a usable reset time (none
-	// stated, or one that cannot be read) is assumed to last, from the limit event.
-	// It matches the shortest real window; a usage reading that contradicts the
-	// limit releases the job earlier.
-	DefaultLimitHorizon = 5 * time.Hour
-	// PastResetHorizon is the assumed length of a limit whose stated reset time has
-	// already passed: the server still limits, but probably not for long.
-	PastResetHorizon = 15 * time.Minute
+	// AssumedLimitFirst is how long the first limit in a row without a usable
+	// reset time (none stated, unreadable, or already past) is assumed to last,
+	// from when the limit is seen. Rate limits and 429s carry no reset time and
+	// clear in seconds or minutes, so the first guess is short.
+	AssumedLimitFirst = 15 * time.Minute
+	// AssumedLimitMax caps the assumed length. Each further limit in a row doubles
+	// it, because a limit that keeps coming back is a real window (5 hours, a
+	// week). A usage reading that contradicts the limit releases the job earlier.
+	AssumedLimitMax = 5 * time.Hour
 )
 
-// limitReset is the reset time a limit suspension waits for. A limit always has
-// one, so that the runtime records a claim on the account: without a stated
-// reset time the limit is assumed to last DefaultLimitHorizon, and with one that
-// is not in the future PastResetHorizon, both from now. The bound on a time read
-// from a transcript is MaxTranscriptReset, applied by the probe.
-//
-// A past reset time that keeps coming back means the server limits for longer
-// than it says, so its horizon doubles with every suspension in a row, up to
-// DefaultLimitHorizon: otherwise the 8 suspensions in a row would use up a real
-// limit of a few hours.
-func limitReset(stated, now time.Time, streak int) time.Time {
-	switch {
-	case stated.IsZero():
-		return now.Add(DefaultLimitHorizon)
-	case !stated.After(now):
-		d := PastResetHorizon
-		for n := streak; n > 1 && d < DefaultLimitHorizon; n-- {
-			d *= 2
-		}
-		return now.Add(min(d, DefaultLimitHorizon))
+// limitReset is the reset time a limit suspension waits for, and whether it is
+// assumed. A limit always has one, so that the runtime records a claim on the
+// account: a stated reset in the future is used as it is (the probe bounds a
+// time read from a transcript by MaxTranscriptReset); a missing, unreadable or
+// past one is replaced by AssumedLimitFirst after now, doubling with every limit
+// in a row up to AssumedLimitMax. Before the 8th in a row that waits about 17.7
+// hours in all.
+func limitReset(stated, now time.Time, streak int) (time.Time, bool) {
+	if stated.After(now) {
+		return stated, false
 	}
-	return stated
+	d := AssumedLimitFirst
+	for n := streak; n > 1 && d < AssumedLimitMax; n-- {
+		d *= 2
+	}
+	return now.Add(min(d, AssumedLimitMax)), true
 }
 
 type limitCount struct {
 	streak, total int
 	at            time.Time // of the newest record
+	assumed       bool      // the reset time of the newest suspension was not stated
 }
 
 func (s *Supervisor) limits(ctx context.Context, id string) (limitCount, error) {
@@ -71,6 +67,7 @@ func (s *Supervisor) limits(ctx context.Context, id string) (limitCount, error) 
 	}
 	c := limitCount{at: e.At}
 	f := strings.Fields(e.Detail)
+	c.assumed = len(f) > 2 && f[2] == "assumed"
 	if len(f) < 2 {
 		return limitCount{}, fmt.Errorf("job %s: event %d: bad limit count %q", id, e.ID, e.Detail)
 	}
@@ -84,8 +81,11 @@ func (s *Supervisor) limits(ctx context.Context, id string) (limitCount, error) 
 }
 
 func (s *Supervisor) limitEvent(id string, c limitCount) job.Event {
-	return job.Event{JobID: id, At: s.clock.Now(), Kind: job.EvLimit,
-		Detail: fmt.Sprintf("n=%d total=%d", c.streak, c.total)}
+	d := fmt.Sprintf("n=%d total=%d", c.streak, c.total)
+	if c.assumed {
+		d += " assumed"
+	}
+	return job.Event{JobID: id, At: s.clock.Now(), Kind: job.EvLimit, Detail: d}
 }
 
 // limitDelay is the least wait before the resume that follows the n-th limit
@@ -133,7 +133,7 @@ func (s *Supervisor) limitHit(ctx context.Context, j *job.Job, resetAt time.Time
 	}
 	c.streak++
 	c.total++
-	j.ResetAt = limitReset(resetAt, s.clock.Now(), c.streak)
+	j.ResetAt, c.assumed = limitReset(resetAt, s.clock.Now(), c.streak)
 	to, reason := job.SuspendedLimit, "usage limit"
 	switch {
 	case c.streak >= s.cfg.MaxLimitStreak:
