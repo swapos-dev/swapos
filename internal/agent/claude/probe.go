@@ -529,7 +529,11 @@ func (p *Probe) followSubagents(js *jobState, main *fileState) []string {
 	// contributed to LastProgress stays.
 	park := func(n string, ai *agentInfo) {
 		if f := js.files[filepath.Join(js.subDir, n)]; f != nil {
+			// Keep only what is needed later (info, off, skipFirst, mtime, lastProg,
+			// limit, inert); the id maps go, and start empty again if the file is
+			// followed again.
 			f.parked = true
+			f.pending, f.tasks = nil, nil
 		}
 		if ai != nil {
 			ai.parked, ai.parkedSig = true, ai.sig
@@ -604,9 +608,42 @@ func (p *Probe) followSubagents(js *jobState, main *fileState) []string {
 	for _, n := range out {
 		if f := js.files[filepath.Join(js.subDir, n)]; f != nil {
 			f.parked = false
+			if f.pending == nil {
+				f.pending, f.tasks = map[string]time.Time{}, map[string]time.Time{}
+			}
 		}
 	}
+	js.capParked()
 	return out
+}
+
+// capParked keeps at most maxParkedFiles parked entries: past that the least
+// recently active are forgotten (they start from the tail if followed again).
+func (js *jobState) capParked() {
+	var parked []string
+	for sp, f := range js.files {
+		if f.parked && sp != js.path {
+			parked = append(parked, sp)
+		}
+	}
+	if len(parked) <= maxParkedFiles {
+		return
+	}
+	active := func(sp string) uint64 {
+		if ai := js.agents[filepath.Base(sp)]; ai != nil {
+			return ai.lastActive
+		}
+		return 0
+	}
+	sort.Slice(parked, func(i, k int) bool {
+		if ai, ak := active(parked[i]), active(parked[k]); ai != ak {
+			return ai < ak
+		}
+		return parked[i] < parked[k]
+	})
+	for _, sp := range parked[:len(parked)-maxParkedFiles] {
+		delete(js.files, sp)
+	}
 }
 
 func (js *jobState) file(path string) *fileState {

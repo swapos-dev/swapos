@@ -443,6 +443,67 @@ func TestForgedMetaFilesCannotPushTheRealAgentOut(t *testing.T) {
 	}
 }
 
+// SWAPOS-83 F1: what a job can make the probe hold for let-go files is bounded:
+// the id maps are dropped when a file is parked, and so many parked entries are kept.
+func TestParkedFilesHoldNoIDMapsAndAreCapped(t *testing.T) {
+	e := newEnv(t)
+	e.add("user1.jsonl")
+	for i := 0; i < maxSubagentFiles+40; i++ {
+		writeAgent(t, e, fmt.Sprintf("a%04d", i), "", "user1.jsonl")
+	}
+	e.observe()
+	js := e.p.jobs["job-1"]
+	at := ts(10, 0, 0)
+	for sp, f := range js.files { // a job cannot make these (only the main file keeps ids), but bound them anyway
+		if sp == js.path {
+			continue
+		}
+		for i := 0; i < 1000; i++ {
+			id := fmt.Sprintf("toolu_%s_%d", strings.Repeat("x", 100), i)
+			f.pending[id], f.tasks[id] = at, at
+		}
+	}
+	for i := 0; i < idleDropTicks+3; i++ {
+		e.observe()
+	}
+	parked, ids := 0, 0
+	for sp, f := range js.files {
+		if sp == js.path {
+			continue
+		}
+		if f.parked {
+			parked++
+		}
+		ids += len(f.pending) + len(f.tasks)
+	}
+	if parked == 0 || parked > maxParkedFiles {
+		t.Fatalf("%d parked entries, want 1..%d", parked, maxParkedFiles)
+	}
+	if ids != 0 {
+		t.Fatalf("%d ids held by parked files", ids)
+	}
+	if n := len(js.files); n > maxParkedFiles+1 {
+		t.Fatalf("%d entries tracked, want at most %d", n, maxParkedFiles+1)
+	}
+	// a parked file that is written again starts with empty maps, from its offset
+	var sp string
+	for p, f := range js.files {
+		if f.parked && f.off > 0 {
+			sp = p
+			break
+		}
+	}
+	if sp == "" {
+		t.Fatal("no parked file with an offset")
+	}
+	st, off := js.files[sp], js.files[sp].off
+	appendTo(t, sp, fixture(t, "sub_limit.jsonl"))
+	e.observe()
+	if js.files[sp] != st || st.parked || st.pending == nil || st.tasks == nil || st.off < off {
+		t.Fatalf("a parked file written again: %+v", st)
+	}
+}
+
 // isFollowed: the probe reads the file this tick.
 func isFollowed(js *jobState, path string) bool {
 	f := js.files[path]

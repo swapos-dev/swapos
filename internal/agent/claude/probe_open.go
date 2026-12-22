@@ -27,6 +27,8 @@ const (
 	idleDropTicks = 6
 	// maxAgentsPerTask bounds how many agent files are followed for one Task call.
 	maxAgentsPerTask = 4
+	// maxParkedFiles bounds the parked agent files whose offset and progress are kept.
+	maxParkedFiles = 128
 	// maxSubagentScan bounds how many directory entries are examined per tick, and
 	// maxSubagentIndex how many agent files are remembered (their meta mapping).
 	maxSubagentScan  = 4096
