@@ -22,6 +22,9 @@ const (
 	maxMetaBytes = 64 << 10
 	// maxSubagentFiles bounds how many sub-agent transcripts one job's probe follows.
 	maxSubagentFiles = 256
+	// idleDropTicks is how many ticks a followed agent file may stay unchanged (size
+	// and mtime) before the probe lets it go to make room for others.
+	idleDropTicks = 6
 	// maxSubagentScan bounds how many directory entries are examined per tick, and
 	// maxSubagentIndex how many agent files are remembered (their meta mapping).
 	maxSubagentScan  = 4096

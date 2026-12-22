@@ -141,6 +141,8 @@ type jobState struct {
 	agents map[string]*agentInfo
 	// degraded holds the reasons the probe's view of this job is partial.
 	degraded map[string]bool
+	// tick counts the directory scans of followSubagents.
+	tick uint64
 }
 
 // agentInfo is what is known of one agent-<id>.jsonl: the Task tool_use id of the
@@ -148,6 +150,16 @@ type jobState struct {
 type agentInfo struct {
 	toolUseID string
 	tries     int
+	// sig is the size and mtime seen at the last scan; idle counts the ticks it did
+	// not change, lastActive is the tick it last did.
+	sig        agentSig
+	sigSet     bool
+	idle       int
+	lastActive uint64
+	// parked: the file was let go (quiet, answered or evicted) and is not followed
+	// again until its size or mtime differs from parkedSig.
+	parked    bool
+	parkedSig agentSig
 }
 
 type fileState struct {
@@ -165,6 +177,8 @@ type fileState struct {
 	// time they were made; followSubagents maps them to agent files.
 	tasks     map[string]time.Time
 	dropped   bool  // a tool_use id was not kept (cap or length): the probe is degraded
+	behind    bool  // the tick budget ran out with bytes left to read
+	skipped   bool  // bytes older than MaxWindow were skipped unread
 	ctxTokens int64 // latest main-chain usage seen (main file only)
 	ctxModel  string
 	ctxTried  bool // ContextUsage fallback already ran for this file
@@ -257,6 +271,14 @@ func (p *Probe) observe(j *job.Job) (supervisor.Observation, error) {
 	}
 	if main.dropped {
 		p.markDegraded(j.ID, js, "tool calls over the tracking bounds: the tool timeout may be late")
+	}
+	for _, f := range js.files {
+		if f.behind {
+			p.markDegraded(j.ID, js, "transcript backlog left after the per-tick read budget: detection may lag")
+		}
+		if f.skipped {
+			p.markDegraded(j.ID, js, "transcript bytes older than the read window were skipped unread")
+		}
 	}
 	if p.cfg.Ledger != nil {
 		_ = p.cfg.Ledger.Flush(j.ID) // errors reach Ledger.OnError; observing goes on
@@ -380,12 +402,25 @@ func (p *Probe) subagentNames(js *jobState) []string {
 // scanSubagents is subagentNames that also returns the agent files (by their
 // agent-<id>.jsonl name) that have an agent-<id>.meta.json beside them.
 func (p *Probe) scanSubagents(js *jobState) (names []string, hasMeta map[string]bool) {
+	names, hasMeta, _ = p.scanSubagentsSig(js)
+	return names, hasMeta
+}
+
+// agentSig is what a directory scan tells of an agent file: if it is the same on
+// two ticks, the file was not written in between.
+type agentSig struct {
+	size  int64
+	mtime time.Time
+}
+
+func (p *Probe) scanSubagentsSig(js *jobState) (names []string, hasMeta map[string]bool, sigs map[string]agentSig) {
 	d, err := openDir(p.cfg.StoreRoot, js.subDir)
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	defer d.Close()
 	hasMeta = map[string]bool{}
+	sigs = map[string]agentSig{}
 	for scanned := 0; scanned < maxSubagentScan && len(names) < maxSubagentIndex; {
 		ents, err := d.ReadDir(128)
 		for _, de := range ents {
@@ -397,6 +432,9 @@ func (p *Probe) scanSubagents(js *jobState) (names []string, hasMeta map[string]
 			switch {
 			case strings.HasSuffix(n, ".jsonl") && len(names) < maxSubagentIndex:
 				names = append(names, n)
+				if fi, ierr := de.Info(); ierr == nil {
+					sigs[n] = agentSig{fi.Size(), fi.ModTime()}
+				}
 			case strings.HasSuffix(n, ".meta.json") && len(hasMeta) < maxSubagentIndex:
 				hasMeta[strings.TrimSuffix(n, ".meta.json")+".jsonl"] = true
 			}
@@ -406,7 +444,7 @@ func (p *Probe) scanSubagents(js *jobState) (names []string, hasMeta map[string]
 		}
 	}
 	sort.Strings(names)
-	return names, hasMeta
+	return names, hasMeta, sigs
 }
 
 // followSubagents picks the sub-agent files to read this tick, at most
@@ -422,7 +460,8 @@ func (p *Probe) scanSubagents(js *jobState) (names []string, hasMeta map[string]
 // Meta files are read maxMetaReads at a time and remembered, so a big directory is
 // indexed over a few ticks, not opened every tick.
 func (p *Probe) followSubagents(js *jobState, main *fileState) []string {
-	names, hasMeta := p.scanSubagents(js)
+	names, hasMeta, sigs := p.scanSubagentsSig(js)
+	js.tick++
 	if len(names) == 0 {
 		return nil
 	}
@@ -435,8 +474,15 @@ func (p *Probe) followSubagents(js *jobState, main *fileState) []string {
 			if len(js.agents) >= maxSubagentIndex {
 				continue // the index holds the memory a job can make us keep
 			}
-			ai = &agentInfo{}
+			ai = &agentInfo{lastActive: js.tick}
 			js.agents[n] = ai
+		}
+		if sg, ok := sigs[n]; ok {
+			if !ai.sigSet || sg != ai.sig {
+				ai.sig, ai.sigSet, ai.idle, ai.lastActive = sg, true, 0, js.tick
+			} else {
+				ai.idle++
+			}
 		}
 		if ai.toolUseID == "" && hasMeta[n] && ai.tries < maxMetaTries && reads < maxMetaReads {
 			reads++
@@ -449,23 +495,61 @@ func (p *Probe) followSubagents(js *jobState, main *fileState) []string {
 			delete(js.agents, n)
 		}
 	}
-	var followed, mapped, rest []string
+	// pendingTask: the parent still waits for this agent's Task call.
+	pendingTask := func(ai *agentInfo) bool {
+		if ai == nil || ai.toolUseID == "" {
+			return false
+		}
+		_, open := main.pending[ai.toolUseID]
+		return open
+	}
+	var mapped, others []string
 	for _, n := range names {
-		switch ai := js.agents[n]; {
-		case js.files[filepath.Join(js.subDir, n)] != nil:
-			followed = append(followed, n)
-		case ai != nil && ai.toolUseID != "" && !main.tasks[ai.toolUseID].IsZero():
+		ai := js.agents[n]
+		sp := filepath.Join(js.subDir, n)
+		f := js.files[sp]
+		switch {
+		case ai == nil:
+			others = append(others, n)
+		case pendingTask(ai):
+			ai.parked = false
 			mapped = append(mapped, n)
+		case ai.parked && ai.sigSet && ai.sig == ai.parkedSig:
+			// dropped earlier and not written since: not followed again
+		case ai.toolUseID != "" && !main.tasks[ai.toolUseID].IsZero(),
+			f != nil && ai.idle >= idleDropTicks && !f.limit:
+			// its Task call is answered, or it was quiet for idleDropTicks ticks: let
+			// it go (an idle file that ended on a limit stays until the cap needs the room)
+			delete(js.files, sp)
+			ai.parked, ai.parkedSig = true, ai.sig
 		default:
-			rest = append(rest, n)
+			ai.parked = false
+			others = append(others, n)
 		}
 	}
 	sort.SliceStable(mapped, func(i, k int) bool {
 		return main.tasks[js.agents[mapped[i]].toolUseID].After(main.tasks[js.agents[mapped[k]].toolUseID])
 	})
-	out := append(followed, mapped...)
-	out = append(out, rest...)
+	// The rest: the most recently active first, so a new agent file wins over a
+	// pre-filled or finished one when the cap is reached.
+	sort.SliceStable(others, func(i, k int) bool {
+		a, b := js.agents[others[i]], js.agents[others[k]]
+		if a == nil || b == nil {
+			return a != nil
+		}
+		return a.lastActive > b.lastActive
+	})
+	out := append(mapped, others...)
 	if len(out) > maxSubagentFiles {
+		for _, n := range out[maxSubagentFiles:] { // evicted: the least recently active
+			sp := filepath.Join(js.subDir, n)
+			if js.files[sp] != nil {
+				delete(js.files, sp)
+			}
+			if ai := js.agents[n]; ai != nil {
+				ai.parked, ai.parkedSig = true, ai.sig
+			}
+		}
 		out = out[:maxSubagentFiles]
 	}
 	return out
@@ -513,6 +597,7 @@ func (p *Probe) busy(js *jobState, j *job.Job, now time.Time) (busy, pending boo
 // is read per call, so a file always makes progress.
 func (p *Probe) read(jobID string, fs_ *fileState, path string, isMain bool, now time.Time, budget *int64) error {
 	if *budget <= 0 {
+		fs_.behind = true // not read at all this tick
 		return nil
 	}
 	f, info, err := p.open(path)
@@ -538,11 +623,17 @@ func (p *Probe) read(jobID string, fs_ *fileState, path string, isMain bool, now
 	// A job can append without limit: never read more than the last MaxWindow bytes.
 	if info.Size()-fs_.off > p.cfg.MaxWindow {
 		fs_.off, fs_.skipFirst = info.Size()-p.cfg.MaxWindow, true
+		fs_.skipped = true
 	}
 	fs_.info = info
 	for {
 		remaining := info.Size() - fs_.off
-		if remaining <= 0 || *budget <= 0 {
+		if remaining <= 0 {
+			fs_.behind = false
+			return nil
+		}
+		if *budget <= 0 {
+			fs_.behind = true
 			return nil
 		}
 		buf := make([]byte, min(maxTail, remaining))

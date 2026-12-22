@@ -229,3 +229,144 @@ func TestSubagentMetaIsReadOnceAndBounded(t *testing.T) {
 		t.Fatalf("after five ticks %d of 100 metas were read", n)
 	}
 }
+
+// writeAgent makes agent-<id>.jsonl, with a meta file naming toolu when it is set.
+func writeAgent(t *testing.T, e *env, id, toolu, fixtureName string) {
+	t.Helper()
+	sub := filepath.Dir(e.subPath(id))
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.subPath(id), fixture(t, fixtureName), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if toolu != "" {
+		meta := fmt.Sprintf(`{"toolUseId":%q}`, toolu)
+		if err := os.WriteFile(filepath.Join(sub, "agent-"+id+".meta.json"), []byte(meta), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// SWAPOS-83 M1: a long orchestrating job makes far more sub-agents than the probe
+// follows at once. Finished ones must make room: every new agent is read.
+func TestManySubagentsOverTimeAreAllFollowed(t *testing.T) {
+	e := newEnv(t)
+	e.add("user1.jsonl")
+	e.observe()
+	js := e.p.jobs["job-1"]
+	total := maxSubagentFiles + 60
+	for i := 0; i < total; i++ {
+		id, toolu := fmt.Sprintf("h%04d", i), fmt.Sprintf("toolu_h%d", i)
+		at := ts(10, 0, 0).Add(time.Duration(i) * time.Second)
+		appendTo(t, e.main, toolUseLine(at, toolu, "Task"))
+		writeAgent(t, e, id, toolu, "sub_limit.jsonl")
+		e.observe()
+		if js.files[e.subPath(id)] == nil {
+			t.Fatalf("agent %d (of %d) was not followed", i, total)
+		}
+		if n := len(js.files); n > maxSubagentFiles+1 {
+			t.Fatalf("tracked files = %d, cap %d", n, maxSubagentFiles+1)
+		}
+		appendTo(t, e.main, toolResultLine(at.Add(time.Second), toolu)) // the Task call is answered
+	}
+}
+
+// A job pre-fills the directory with junk agent files to take every slot; a real
+// agent file that comes later is still followed.
+func TestJunkPrefillDoesNotBlockANewSubagent(t *testing.T) {
+	for _, ticks := range []int{1, idleDropTicks + 2} { // slots full, and junk gone quiet
+		e := newEnv(t)
+		e.add("user1.jsonl")
+		for i := 0; i < maxSubagentFiles+44; i++ {
+			writeAgent(t, e, fmt.Sprintf("a%04d", i), "", "user1.jsonl")
+		}
+		for i := 0; i < ticks; i++ {
+			e.observe()
+		}
+		js := e.p.jobs["job-1"]
+		if n := len(js.files); n < maxSubagentFiles/2 && ticks == 1 {
+			t.Fatalf("setup: only %d files followed", n)
+		}
+		writeAgent(t, e, "zz", "", "sub_limit.jsonl") // no meta: found by being new
+		e.observe()
+		if js.files[e.subPath("zz")] == nil {
+			t.Fatalf("ticks=%d: the real agent file was not followed", ticks)
+		}
+		if got := e.p.EndedSubagents("job-1"); len(got) != 1 || got[0].AgentID != "zz" {
+			t.Fatalf("ticks=%d: EndedSubagents = %+v", ticks, got)
+		}
+		if n := len(js.files); n > maxSubagentFiles+1 {
+			t.Fatalf("tracked files = %d, cap %d", n, maxSubagentFiles+1)
+		}
+	}
+}
+
+// A quiet file is let go and not followed again until it is written.
+func TestQuietSubagentFileIsLetGoAndComesBackWhenWritten(t *testing.T) {
+	e := newEnv(t)
+	e.add("user1.jsonl")
+	writeAgent(t, e, "q1", "", "user1.jsonl")
+	e.observe()
+	js := e.p.jobs["job-1"]
+	if js.files[e.subPath("q1")] == nil {
+		t.Fatal("not followed")
+	}
+	for i := 0; i < idleDropTicks+2; i++ {
+		e.observe()
+	}
+	if js.files[e.subPath("q1")] != nil {
+		t.Fatal("a quiet file was kept")
+	}
+	appendTo(t, e.subPath("q1"), fixture(t, "sub_limit.jsonl"))
+	e.observe()
+	if js.files[e.subPath("q1")] == nil {
+		t.Fatal("a written file was not followed again")
+	}
+}
+
+// SWAPOS-83 L1: a backlog left after the tick budget degrades the probe, once.
+func TestBacklogAfterTheBudgetDegradesTheProbe(t *testing.T) {
+	e := newEnv(t)
+	var got []string
+	e.p.cfg.OnDegraded = func(_, reason string) { got = append(got, reason) }
+	e.p.cfg.MaxTail = 4096
+	e.p.cfg.TickBudget = 64 << 10
+	e.add("user1.jsonl")
+	e.observe()
+	line := toolUseLine(ts(10, 0, 0), "toolu_x", "Bash")
+	var buf bytes.Buffer
+	for buf.Len() < 200<<10 {
+		buf.Write(line)
+	}
+	appendTo(t, e.main, buf.Bytes())
+	e.observe()
+	e.observe()
+	if len(got) != 1 || !strings.Contains(got[0], "backlog") {
+		t.Fatalf("OnDegraded = %v, want one backlog reason", got)
+	}
+}
+
+// SWAPOS-83 L1: skipping bytes older than MaxWindow degrades the probe.
+func TestWindowJumpDegradesTheProbe(t *testing.T) {
+	e := newEnv(t)
+	var got []string
+	e.p.cfg.OnDegraded = func(_, reason string) { got = append(got, reason) }
+	e.p.cfg.MaxTail = 1024
+	e.p.cfg.MaxWindow = 4096
+	e.add("user1.jsonl")
+	e.observe()
+	if len(got) != 0 {
+		t.Fatalf("degraded without cause: %v", got)
+	}
+	line := toolUseLine(ts(10, 0, 0), "toolu_x", "Bash")
+	var buf bytes.Buffer
+	for buf.Len() < 64<<10 {
+		buf.Write(line)
+	}
+	appendTo(t, e.main, buf.Bytes())
+	e.observe()
+	if len(got) == 0 || !strings.Contains(strings.Join(got, ";"), "window") {
+		t.Fatalf("OnDegraded = %v, want the window reason", got)
+	}
+}
