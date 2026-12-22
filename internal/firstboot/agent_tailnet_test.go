@@ -117,7 +117,7 @@ func writeLogin(t *testing.T, content string) string {
 
 func TestAgentFromPath(t *testing.T) {
 	p := writeLogin(t, loginJSON())
-	w, out := newWizard(t, "main\n"+p+"\n")
+	w, out := newWizard(t, "main\n"+p+"\ny\n")
 	if err := w.agentStep(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestAgentFromPath(t *testing.T) {
 func TestAgentPasteHidesInput(t *testing.T) {
 	// A pretty printed paste, and an answer behind it that must stay unread.
 	pretty := "{\n \"claudeAiOauth\": {\n  \"accessToken\": \"" + testToken + "\"\n }\n}\n"
-	w, out := newWizard(t, "main\n-\n"+pretty+"NEXT-ANSWER\n")
+	w, out := newWizard(t, "main\n-\n"+pretty+"y\nNEXT-ANSWER\n")
 	echo := &fakeEcho{}
 	w.echoOff = echo.fn()
 	if err := w.agentStep(context.Background()); err != nil {
@@ -231,7 +231,7 @@ func TestAgentRefusesBadInput(t *testing.T) {
 
 func TestAgentReplaceAsksFirst(t *testing.T) {
 	p := writeLogin(t, loginJSON())
-	w, _ := newWizard(t, "main\n"+p+"\n")
+	w, _ := newWizard(t, "main\n"+p+"\ny\n")
 	if err := w.agentStep(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +244,7 @@ func TestAgentReplaceAsksFirst(t *testing.T) {
 	if string(got) != loginJSON() {
 		t.Error("replaced without a yes")
 	}
-	w3 := &wizard{s: w.s, in: bufio.NewReader(strings.NewReader("main\ny\n" + other + "\n")), out: &bytes.Buffer{}}
+	w3 := &wizard{s: w.s, in: bufio.NewReader(strings.NewReader("main\ny\n" + other + "\ny\n")), out: &bytes.Buffer{}}
 	if err := w3.agentStep(context.Background()); err != nil {
 		t.Fatal(err)
 	}

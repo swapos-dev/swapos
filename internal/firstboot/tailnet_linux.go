@@ -5,7 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"strings"
+	"syscall"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -16,6 +21,7 @@ const (
 	// for a login that no key answers.
 	tailnetTimeout = "45s"
 	maxToolOutput  = 400
+	keyFilePrefix  = ".swapos-authkey-"
 )
 
 // --- Step E -----------------------------------------------------------------
@@ -94,8 +100,9 @@ func (s *system) tailscaleUp(ctx context.Context, server, key string) (err error
 		return fmt.Errorf("cannot use %s for the key file: %w", dir, err)
 	}
 	_ = d.Close()
+	s.removeStaleKeyFiles(dir)
 	// CreateTemp opens with O_EXCL and mode 0600.
-	f, err := os.CreateTemp(dir, ".swapos-authkey-*")
+	f, err := os.CreateTemp(dir, keyFilePrefix+"*")
 	if err != nil {
 		return errors.New("cannot create the key file")
 	}
@@ -124,6 +131,10 @@ func (s *system) tailscaleUp(ctx context.Context, server, key string) (err error
 	if server != "" {
 		argv = append(argv, "--login-server="+server)
 	}
+	// An interrupt or a hangup stops tailscale and lets the deferred removal of
+	// the key file run. Scoped to this command, so the prompts stay interruptible.
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	defer stop()
 	out, exit, err := s.run(ctx, nil, argv...)
 	switch {
 	case err != nil:
@@ -137,9 +148,44 @@ func (s *system) tailscaleUp(ctx context.Context, server, key string) (err error
 // redact removes the secret from text that is shown, and keeps it short.
 func redact(text, secret string) string {
 	text = strings.ReplaceAll(text, secret, "[removed]")
-	text = strings.TrimSpace(text)
+	text = strings.ToValidUTF8(text, "?")
+	text = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, text)
+	text = strings.TrimSpace(strings.ReplaceAll(text, secret, "[removed]"))
 	if len(text) > maxToolOutput {
-		text = text[:maxToolOutput] + "..."
+		cut := maxToolOutput
+		for cut > 0 && !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		text = text[:cut] + "..."
 	}
 	return text
+}
+
+// removeStaleKeyFiles deletes key files that an earlier run left behind (it was
+// killed before it could clean up). Only regular files owned by the owner of the
+// wizard are removed; links are never followed.
+func (s *system) removeStaleKeyFiles(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), keyFilePrefix) {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		fi, err := os.Lstat(path)
+		if err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		if uid, ok := s.fileOwner(fi); !ok || uid != s.ownerUID {
+			continue
+		}
+		_ = os.Remove(path)
+	}
 }

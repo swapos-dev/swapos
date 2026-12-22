@@ -188,11 +188,23 @@ directory is 0700 and the file 0600, owned by root, and a replaced login is kept
 `.credentials.json.prev`. Only `.credentials.json` is imported. Not stored: the
 profile `.claude.json`.
 
-Give the path of the file (absolute, a regular file, not a symlink), or `-` to
-paste the JSON: one line, or the pretty printed file, read up to the end of the
-object. On a terminal the paste is not echoed. Nothing is taken on the command
-line, and neither the content nor any part of it is printed or logged, also not in
-an error. A paste that cannot be read stops the wizard, so that the rest of it is
+Give the path of the file, or `-` to paste the JSON: one line, or the pretty
+printed file, read up to the end of the object. A path is accepted only if it is
+absolute and has no `.`, `..` or double slash; no part of it is a symlink; every
+directory on it belongs to root or the admin and is not writable by group or
+others (a sticky directory such as `/tmp` is fine); and the file is a regular file
+that belongs to root or the admin and has no write bit for group or others. If you
+type the JSON itself at the path prompt, the wizard refuses, reads the rest of it
+away and stops. On a terminal the paste is not echoed: the wizard says when to
+paste, and anything typed before that is discarded. If the terminal state cannot be
+read or changed, nothing is read. Ctrl-C, hangup and the other terminal signals put
+the echo back. Nothing is taken on the command line, and neither the content nor
+any part of it is printed or logged, also not in an error.
+
+Before storing, the wizard shows the subscription type and the expiry time of the
+access token (never a token) and asks `Store it for account "<name>"? [y/N]`.
+
+A paste that cannot be read stops the wizard, so that the rest of it is
 not taken as answers. Delete the source file afterwards. Do not run the same login
 on two machines: a token refresh on one logs out the other
 ([token refresh](accounts.md#token-refresh)).
@@ -234,9 +246,12 @@ The key is written to a temporary file made by the wizard (mode 0600, root, in
 `/run`, which is memory), and `tailscale up` gets `--auth-key=file:<path>`. Tailscale
 documents that a value starting with `file:` is the path of a file with the key
 ([`tailscale up`](https://tailscale.com/docs/reference/tailscale-cli/up)). The file is
-deleted when the command ends, whatever its result. So the key is never in the
+deleted when the command ends, whatever its result, also after Ctrl-C or a hangup
+(they stop `tailscale up` first). Files of this name that an earlier, killed run
+left in `/run` are removed at the start (regular files of root only). So the key is never in the
 argument list, which other users can read, nor in a message: if `tailscale up`
-fails, its output is shown shortened and with the key removed. The command is given
+fails, its output is shown shortened, without control characters and with the key
+removed. The command is given
 45 seconds (`--timeout`).
 
 ## When something is wrong
