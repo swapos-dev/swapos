@@ -123,9 +123,18 @@ func (s *system) installPolicyBytes(raw []byte) (policyOutcome, error) {
 		return policyNone, err
 	}
 	defer dir.Close()
-	// Never replace a file that appeared since the check (user-data still wins).
-	err = s.writeNew(dir, filepath.Base(s.accountsFile), raw, s.ownerUID, s.ownerGID, policyFileMode)
+	return s.writeNewPolicy(dir, raw)
+}
+
+// writeNewPolicy writes the accounts file in dir and never replaces a file that
+// appeared since the check: user-data still wins, but only with a regular file,
+// as in policyProvided.
+func (s *system) writeNewPolicy(dir *os.File, raw []byte) (policyOutcome, error) {
+	err := s.writeNew(dir, filepath.Base(s.accountsFile), raw, s.ownerUID, s.ownerGID, policyFileMode)
 	if errors.Is(err, fs.ErrExist) {
+		if _, err := s.policyProvided(); err != nil {
+			return policyNone, err
+		}
 		return policyKept, nil
 	}
 	if err != nil {
