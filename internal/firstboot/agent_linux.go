@@ -163,21 +163,41 @@ func (w *wizard) askAccountName() (string, error) {
 	return "", errors.New("no usable account name")
 }
 
-// agentNotes says what the wizard did not do, and why.
+// agentNotes saves a minimal account policy for the account if there is none on
+// the data volume, installs it for swaposd, and says what is left to do.
 func (w *wizard) agentNotes(name string) {
-	w.say("The login is stored; swaposd does not use it yet. What is still to do by hand:\n"+
-		"  1. List the account in /etc/swapos/accounts.yaml (docs/accounts.md):\n"+
-		"       accounts:\n"+
-		"         - name: %s\n"+
-		"           kind: subscription\n"+
-		"     swaposd runs the account pool only if that file exists, and then the static\n"+
-		"     \"account:\" of swaposd.yaml must be empty. credentials_dir needs no setting.\n"+
-		"  2. Restart swaposd (doas rc-service swaposd restart): it reads the file at start.\n"+
-		"Not solved yet: /etc is rebuilt at every boot (ADR-0016), and the daemon reads\n"+
-		"accounts.yaml only from /etc/swapos/ (the image starts it without options). Nothing on\n"+
-		"the data volume replaces that file today, so after a reboot it must be written again\n"+
-		"by whatever configures this VM at boot, before swaposd starts. The stored login itself\n"+
-		"survives reboots.", name)
+	lines := "       accounts:\n" +
+		"         - name: " + name + "\n" +
+		"           kind: subscription\n"
+	const restart = "Restart swaposd (doas rc-service swaposd restart): it reads the file at start.\n" +
+		"swaposd runs the account pool only if /etc/swapos/accounts.yaml exists, and then the static\n" +
+		"\"account:\" of swaposd.yaml must be empty."
+	exists, err := w.s.saveMinimalPolicy(name)
+	switch {
+	case err != nil:
+		w.say("The account policy was not saved: %v\n"+
+			"Add the account to config/accounts.yaml on the data volume by hand (docs/accounts.md):\n%s"+restart, err, lines)
+		return
+	case exists:
+		w.say("The account policy on the data volume (config/accounts.yaml) is kept as it is.\n"+
+			"Add the account to its accounts: list if it is not there (docs/accounts.md):\n%s"+
+			"After the next boot, or now in /etc/swapos/accounts.yaml:\n"+restart, lines)
+		return
+	}
+	w.say("Saved a minimal account policy for %q in config/accounts.yaml on the data volume;\n"+
+		"it is installed into /etc/swapos at every boot (docs/first-boot.md).", name)
+	switch res, _, err := w.s.installSavedPolicy(context.Background()); {
+	case err != nil:
+		w.say("Not installed now: %v\n"+restart, err)
+	case res == policyNone:
+		w.say("Not installed now: the data volume is not mounted.\n" + restart)
+	case res == policyKept:
+		w.say("%s already exists (from user-data or by hand), so the saved policy is not installed over it.\n"+
+			"The saved one is used when that file is absent at boot. List the account in the existing file:\n%s"+restart,
+			w.s.accountsFile, lines)
+	default:
+		w.say("Installed it as %s. "+restart, w.s.accountsFile)
+	}
 }
 
 // summarizeLogin describes a login without any secret: the subscription type and

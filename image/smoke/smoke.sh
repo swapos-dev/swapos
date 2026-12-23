@@ -14,6 +14,10 @@
 #        SMOKE_PERSIST           1: also run the "swapos init" scenario (two more
 #                                boots), for images that ship the wizard. Its
 #                                serial logs are <SMOKE_LOG>.init1 and .init2.
+#        SMOKE_PERSIST_ACCOUNTS  1: with SMOKE_PERSIST, boot 1 also leaves a
+#                                config/accounts.yaml and a placeholder login (no
+#                                real token) on the data volume, and boot 2 checks
+#                                that swaposd starts the account pool from it.
 # Needs: qemu-system-x86_64, qemu-img, mkfs.ext4, dumpe2fs, genisoimage (or
 #        xorriso), ssh, ssh-keygen, socat.
 # Exit:  0 pass, 1 assertion failed, 2 timeout / usage error.
@@ -518,6 +522,16 @@ persist_scenario() {
   else
     p_fail "the new admin cannot log in on the first boot"
   fi
+  if [ "${SMOKE_PERSIST_ACCOUNTS:-0}" = 1 ]; then
+    # What the wizard would leave: a policy and a login for the account "smoke".
+    # The login is a placeholder, never a real token.
+    printf 'accounts:\n  - name: smoke\n    kind: subscription\n' |
+      p_ssh "$seed_key" "$SSH_USER" "doas -n sh -c 'umask 077; cat > /var/lib/swapos/config/accounts.yaml'" || true
+    printf '{"claudeAiOauth":{"accessToken":"smoke-placeholder-not-a-token"}}\n' |
+      p_ssh "$seed_key" "$SSH_USER" "doas -n sh -c 'umask 077; mkdir -p /var/lib/swapos/accounts/smoke; cat > /var/lib/swapos/accounts/smoke/.credentials.json'" || true
+    got="$(p_ssh "$seed_key" "$SSH_USER" "doas -n stat -c '%a %u' /var/lib/swapos/config/accounts.yaml" 2>/dev/null </dev/null || true)"
+    if [ "$got" = "600 0" ]; then p_ok "a saved account policy is on the data volume"; else p_fail "saved policy is '$got'"; fi
+  fi
   p_power_off || return 1
 
   # --- boot 2: the same disks, no seed ---
@@ -547,6 +561,21 @@ persist_scenario() {
     p_ok "swaposd is serving on the new data volume"
   else
     p_fail "swaposd did not log 'serving' after the reboot"
+  fi
+  if [ "${SMOKE_PERSIST_ACCOUNTS:-0}" = 1 ]; then
+    if grep -a -q 'account policy installed from the data volume (1 accounts)' "$PLOG"; then
+      p_ok "the boot service installed the saved account policy"
+    else
+      p_fail "no 'account policy installed from the data volume' on the console"
+      grep -a 'swapos-admin' "$PLOG" >&2 || true
+    fi
+    got="$(p_ssh "$admin_key" "$ADMIN_USER" "stat -c '%a %u' /etc/swapos/accounts.yaml" 2>/dev/null </dev/null || true)"
+    if [ "$got" = "644 0" ]; then p_ok "/etc/swapos/accounts.yaml is root-owned 0644"; else p_fail "accounts.yaml is '$got'"; fi
+    if grep -a -q '"msg":"account pool enabled"' "$PLOG"; then
+      p_ok "swaposd started the account pool from the saved policy"
+    else
+      p_fail "swaposd did not log 'account pool enabled'"
+    fi
   fi
   # The same command line just worked with the admin's key, so these are refusals.
   p_refused "the first boot's key for '$ADMIN_USER'" -i "$seed_key" -o IdentitiesOnly=yes "$ADMIN_USER@127.0.0.1"

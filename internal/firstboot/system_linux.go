@@ -56,7 +56,9 @@ type system struct {
 	devDir      string
 	homeBase    string
 	doasDir     string
-	secretDir   string // where the key file of the tailnet step is made; empty = /run
+	// accountsFile is where swaposd reads the account policy.
+	accountsFile string
+	secretDir    string // where the key file of the tailnet step is made; empty = /run
 
 	ownerUID int // who must own the config and the doas rule: root
 	ownerGID int
@@ -86,6 +88,7 @@ func defaultSystem() *system {
 		devDir:       "/dev",
 		homeBase:     "/home",
 		doasDir:      "/etc/doas.d",
+		accountsFile: "/etc/swapos/accounts.yaml", // daemon.DefaultAccountsFile
 		run:          runCommand,
 		openDisk:     openBlockDevice,
 		deviceNumber: blockDeviceNumber,

@@ -137,7 +137,7 @@ func TestAgentFromPath(t *testing.T) {
 		t.Error("the stored content differs")
 	}
 	notContains(t, "output", out.String(), testToken, "REFRESH")
-	for _, want := range []string{"accounts.yaml", "name: main", "ADR-0016", "Restart swaposd", "Not solved yet"} {
+	for _, want := range []string{"accounts.yaml", "config/accounts.yaml", "Restart swaposd"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}

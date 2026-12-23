@@ -18,19 +18,20 @@ func testSystem(t *testing.T) *system {
 	root := t.TempDir()
 	p := func(name string) string { return filepath.Join(root, name) }
 	s := &system{
-		dataDir:     p("data"),
-		passwd:      p("etc/passwd"),
-		group:       p("etc/group"),
-		shadow:      p("etc/shadow"),
-		mountinfo:   p("proc/mountinfo"),
-		swaps:       p("proc/swaps"),
-		sysBlock:    p("sys/block"),
-		sysDevBlock: p("sys/dev/block"),
-		devDir:      p("dev"),
-		homeBase:    p("home"),
-		doasDir:     p("etc/doas.d"),
-		ownerUID:    os.Getuid(),
-		ownerGID:    os.Getgid(),
+		dataDir:      p("data"),
+		passwd:       p("etc/passwd"),
+		group:        p("etc/group"),
+		shadow:       p("etc/shadow"),
+		mountinfo:    p("proc/mountinfo"),
+		swaps:        p("proc/swaps"),
+		sysBlock:     p("sys/block"),
+		sysDevBlock:  p("sys/dev/block"),
+		devDir:       p("dev"),
+		homeBase:     p("home"),
+		doasDir:      p("etc/doas.d"),
+		accountsFile: p("etc/swapos/accounts.yaml"),
+		ownerUID:     os.Getuid(),
+		ownerGID:     os.Getgid(),
 		run: func(_ context.Context, _ []byte, argv ...string) ([]byte, int, error) {
 			t.Fatalf("unexpected command %q", argv)
 			return nil, -1, nil

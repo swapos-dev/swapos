@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"golang.org/x/sys/unix"
 	"io"
 	"io/fs"
 	"os"
@@ -102,6 +103,17 @@ func readRegular(dir *os.File, name string, limit int64, check func(path string,
 // takes it for a configuration file.
 func (s *system) writeAtomic(dir *os.File, name string, data []byte, uid, gid int, mode fs.FileMode,
 	validate func(tmpPath string) error) (err error) {
+	return s.writeAtomicFlags(dir, name, data, uid, gid, mode, validate, 0)
+}
+
+// writeNew is writeAtomic that never replaces an existing name: it fails with
+// EEXIST (errors.Is(err, fs.ErrExist)) when name appeared meanwhile.
+func (s *system) writeNew(dir *os.File, name string, data []byte, uid, gid int, mode fs.FileMode) error {
+	return s.writeAtomicFlags(dir, name, data, uid, gid, mode, nil, unix.RENAME_NOREPLACE)
+}
+
+func (s *system) writeAtomicFlags(dir *os.File, name string, data []byte, uid, gid int, mode fs.FileMode,
+	validate func(tmpPath string) error, renameFlags uint) (err error) {
 	var rnd [8]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return err
@@ -138,7 +150,7 @@ func (s *system) writeAtomic(dir *os.File, name string, data []byte, uid, gid in
 			return err
 		}
 	}
-	if err := syscall.Renameat(int(dir.Fd()), tmp, int(dir.Fd()), name); err != nil {
+	if err := unix.Renameat2(int(dir.Fd()), tmp, int(dir.Fd()), name, renameFlags); err != nil {
 		return &fs.PathError{Op: "renameat", Path: filepath.Join(dir.Name(), name), Err: err}
 	}
 	renamed = true

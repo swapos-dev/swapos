@@ -211,24 +211,42 @@ on two machines: a token refresh on one logs out the other
 
 An account that already has a login asks `Replace it? [y/N]`.
 
-**What the wizard does not do, and what is missing.** It writes no `accounts.yaml`.
-You still have to:
+**The account policy.** After the login is stored, the wizard looks for
+`/var/lib/swapos/config/accounts.yaml` on the data volume.
 
-1. create `/etc/swapos/accounts.yaml` with the account (`name`, `kind:
-   subscription`, see [accounts](accounts.md)); the wizard prints the lines. The
-   daemon runs the account pool only if this file exists, and then the static
-   `account:` of `swaposd.yaml` must be empty;
-2. restart `swaposd` (`doas rc-service swaposd restart`), which reads it at start.
+- If there is none, it writes a minimal one (mode 0600, directory 0700) that lists
+  the account (`name`, `kind: subscription`, see [accounts](accounts.md)) and
+  installs it into `/etc/swapos/accounts.yaml` right away.
+- If there is one, the wizard does not touch it. It prints the lines to add to
+  its `accounts:` list.
 
-**Persistence is not solved.** `/etc` is rebuilt at every boot
-([ADR-0016](adr/0016-volatile-etc-and-root-overlay.md)); the image starts `swaposd`
-without options and the daemon reads `accounts.yaml` from `/etc/swapos/` unless
-`swaposd.yaml` names another file, and that file is fixed by the image too. No file
-on the data volume is read in its place today. The stored login survives a reboot,
-the pool does not: after each boot `accounts.yaml` has to be written again, before
-`swaposd` starts, by whatever configures the VM at boot. A persistent setting (for
-example an `accounts.yaml` on the data volume, applied at boot like the admin) is a
-separate change.
+You still have to restart `swaposd` (`doas rc-service swaposd restart`), which reads
+the file at start. The daemon runs the account pool only if `/etc/swapos/accounts.yaml`
+exists, and then the static `account:` of `swaposd.yaml` must be empty.
+
+**Persistence.** `/etc` is rebuilt at every boot
+([ADR-0016](adr/0016-volatile-etc-and-root-overlay.md)) and the daemon reads
+`accounts.yaml` only from `/etc/swapos/`. So `swapos init apply` (service
+`swapos-admin`, which runs before `swaposd`) copies the saved
+`config/accounts.yaml` there at every boot, independent of the admin: it runs
+also when no admin is saved or setting it up failed, and a failure of one never
+undoes the other. The file gets the same checks as `admin.json` (root-owned, not
+writable by group or others, no symlink, a regular file of at most 64 KiB) and
+must parse with the daemon's own loader (unknown keys and keys that look like
+credentials are refused); it is installed as a root-owned 0644 file, like the
+others in `/etc/swapos`.
+
+- **User-data wins.** `/etc` is empty at boot, so an existing
+  `/etc/swapos/accounts.yaml` came from user-data. It is left alone; the console
+  says that the saved policy was not installed. The saved one is used on a boot
+  where user-data does not provide the file.
+- No saved file: nothing happens.
+- A rejected file is not installed. The console shows
+  `swapos-admin: FAILED: "the account policy was not installed: ..."` with the
+  reason, never the content, and `swapos init apply` exits with status 1.
+
+Edit the saved file as root on the data volume; the change takes effect at the next
+boot, or copy it to `/etc/swapos/accounts.yaml` and restart `swaposd`.
 
 ### 5. Private network (optional)
 
@@ -273,6 +291,11 @@ own (`ssh-keygen -lf key.pub`):
 ```
 swapos-admin: ok user=<name> keys=SHA256:...,SHA256:...
 ```
+
+The saved account policy has its own console lines (see
+[the account policy](#4-agent-account-login-optional)): `account policy installed
+from the data volume`, `the saved account policy was not installed: ... was
+provided at boot`, or the `FAILED` line above with the account policy as the reason.
 
 Other lines are `swapos-admin: warning: ...` (a key that already has options),
 `swapos-admin: no admin is configured` and

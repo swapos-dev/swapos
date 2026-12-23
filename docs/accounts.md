@@ -1,7 +1,10 @@
 # accounts.yaml and the account switching policy
 
 `/etc/swapos/accounts.yaml` tells `swaposd` which accounts exist and when work
-moves between them. The rules are in
+moves between them. On the Alpine image `/etc` is rebuilt at every boot, so the
+file comes from user-data or, if there is none, from the saved copy at
+`/var/lib/swapos/config/accounts.yaml` on the data volume, which `swapos init apply`
+installs before `swaposd` starts ([first boot](first-boot.md#4-agent-account-login-optional)). The rules are in
 [ADR-0005](adr/0005-account-switching-policy.md); this page is the file format.
 The file holds no credentials: those live in the credential store. A key named
 like `token`, `secret`, `password` or `credential` anywhere in the file is
