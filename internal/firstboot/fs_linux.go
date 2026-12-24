@@ -5,12 +5,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"golang.org/x/sys/unix"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // All file access in directories that somebody else could write (a user's home)
@@ -107,10 +108,16 @@ func (s *system) writeAtomic(dir *os.File, name string, data []byte, uid, gid in
 }
 
 // writeNew is writeAtomic that never replaces an existing name: it fails with
-// EEXIST (errors.Is(err, fs.ErrExist)) when name appeared meanwhile.
+// EEXIST (errors.Is(err, fs.ErrExist)) when name appeared meanwhile. Where the
+// file system does not support RENAME_NOREPLACE, a hard link of the temporary
+// file onto name gives the same guarantee: link(2) never replaces either.
 func (s *system) writeNew(dir *os.File, name string, data []byte, uid, gid int, mode fs.FileMode) error {
 	return s.writeAtomicFlags(dir, name, data, uid, gid, mode, nil, unix.RENAME_NOREPLACE)
 }
+
+// renameat2 is unix.Renameat2; tests replace it to act as a file system without
+// RENAME_NOREPLACE.
+var renameat2 = unix.Renameat2
 
 func (s *system) writeAtomicFlags(dir *os.File, name string, data []byte, uid, gid int, mode fs.FileMode,
 	validate func(tmpPath string) error, renameFlags uint) (err error) {
@@ -150,7 +157,20 @@ func (s *system) writeAtomicFlags(dir *os.File, name string, data []byte, uid, g
 			return err
 		}
 	}
-	if err := unix.Renameat2(int(dir.Fd()), tmp, int(dir.Fd()), name, renameFlags); err != nil {
+	err = renameat2(int(dir.Fd()), tmp, int(dir.Fd()), name, renameFlags)
+	if renameFlags&unix.RENAME_NOREPLACE != 0 && (errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS)) {
+		// No RENAME_NOREPLACE here: link the temporary file onto name (EEXIST
+		// if name exists); the deferred unlink then drops the temporary name.
+		if err := unix.Linkat(int(dir.Fd()), tmp, int(dir.Fd()), name, 0); err != nil {
+			return &fs.PathError{Op: "linkat", Path: filepath.Join(dir.Name(), name), Err: err}
+		}
+		// name is in place; a temporary name that cannot be removed is no
+		// reason to report the write as failed.
+		_ = syscall.Unlinkat(int(dir.Fd()), tmp)
+		renamed = true
+		return dir.Sync()
+	}
+	if err != nil {
 		return &fs.PathError{Op: "renameat", Path: filepath.Join(dir.Name(), name), Err: err}
 	}
 	renamed = true

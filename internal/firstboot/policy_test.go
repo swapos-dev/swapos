@@ -7,12 +7,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
 )
 
 const goodPolicy = "accounts:\n  - name: main\n    kind: subscription\n"
@@ -334,5 +338,91 @@ func TestPolicyReasonHidesFileContent(t *testing.T) {
 		if strings.Contains(got, "secretvalue123") || !utf8.ValidString(got) {
 			t.Errorf("policyReason(%q) = %q", c, got)
 		}
+	}
+}
+
+// noNoreplace makes renameat2 act as on a file system without RENAME_NOREPLACE.
+func noNoreplace(t *testing.T) {
+	t.Helper()
+	orig := renameat2
+	renameat2 = func(olddirfd int, oldpath string, newdirfd int, newpath string, flags uint) error {
+		if flags&unix.RENAME_NOREPLACE != 0 {
+			return unix.EINVAL
+		}
+		return orig(olddirfd, oldpath, newdirfd, newpath, flags)
+	}
+	t.Cleanup(func() { renameat2 = orig })
+}
+
+func TestWriteNewWithoutRenameNoreplace(t *testing.T) {
+	noNoreplace(t)
+	w := newApplyWorld(t)
+	parent := filepath.Dir(w.s.accountsFile)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.Open(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	name := filepath.Base(w.s.accountsFile)
+	if err := w.s.writeNew(dir, name, []byte(goodPolicy), w.s.ownerUID, w.s.ownerGID, policyFileMode); err != nil {
+		t.Fatalf("writeNew with the link fallback: %v", err)
+	}
+	if got := read(t, w.s.accountsFile); got != goodPolicy {
+		t.Errorf("content %q", got)
+	}
+	fi, err := os.Stat(w.s.accountsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := fi.Sys().(*syscall.Stat_t); st.Nlink != 1 || fi.Mode().Perm() != policyFileMode {
+		t.Errorf("links %d, mode %v", st.Nlink, fi.Mode().Perm())
+	}
+	// The fallback never replaces either.
+	err = w.s.writeNew(dir, name, []byte("accounts: []\n"), w.s.ownerUID, w.s.ownerGID, policyFileMode)
+	if !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("second writeNew: %v", err)
+	}
+	if got := read(t, w.s.accountsFile); got != goodPolicy {
+		t.Errorf("the file was replaced: %q", got)
+	}
+	ents, _ := os.ReadDir(parent)
+	for _, e := range ents {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Errorf("temporary file left: %s", e.Name())
+		}
+	}
+}
+
+func TestWriteNewPolicyRefusesANonRegularFileThatAppeared(t *testing.T) {
+	for _, fallback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fallback=%v", fallback), func(t *testing.T) {
+			if fallback {
+				noNoreplace(t)
+			}
+			w := newApplyWorld(t)
+			parent := filepath.Dir(w.s.accountsFile)
+			if err := os.MkdirAll(parent, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			dir, err := os.Open(parent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dir.Close()
+			// A symlink appeared after policyProvided ran.
+			if err := os.Symlink(filepath.Join(t.TempDir(), "elsewhere"), w.s.accountsFile); err != nil {
+				t.Fatal(err)
+			}
+			out, err := w.s.writeNewPolicy(dir, []byte(goodPolicy))
+			if err == nil || out == policyKept {
+				t.Fatalf("writeNewPolicy over a symlink: outcome %v, err %v", out, err)
+			}
+			if fi, err := os.Lstat(w.s.accountsFile); err != nil || fi.Mode()&fs.ModeSymlink == 0 {
+				t.Errorf("the symlink was replaced: %v %v", fi, err)
+			}
+		})
 	}
 }
